@@ -80,11 +80,11 @@ cd eecs206a-final-project && ./run.sh
 
 | 步骤 | 操作 | 通过标准 |
 |---|---|---|
-| **1 Connect** | 点 `Connect` | 6 个状态全是 ✓（joint states / trajectory controller / robot program / colour / aligned depth / gripper service）。左侧出现相机实时画面。 |
+| **1 Connect** | 点 `Connect` | 6 个状态全是 ✓（joint states / trajectory controller / robot program / colour / aligned depth / gripper service）。左侧出现相机实时画面。底部日志里 `kinematics check vs TF` 应 < 3 mm（> 6 mm 会拒绝运动：说明 DH 参数和这台机器人不符，改 `config/local.yaml` 的 `robot.dh`）。 |
 | **2 Gripper** | ① 看一眼真实夹爪是开还是合，如果和网页上的 pill 不一致就点 pill 改过来（实验室夹爪只有 toggle，软件需要知道初始状态）。② 展开 *Finger geometry*，用尺子量：张开时两指内侧间距、手指厚度（开合方向）、手指宽度、手指伸出夹爪本体的长度，填入并 Save。③ 点 `Check finger direction`，机器人会原地转手腕；按提示回答 Yes / No（No 会把开合轴转 90°，再点一次确认）。 | pill 与实际一致；回答 Yes 后圆点变绿。 |
 | **3 Observe pose** | 终端里 `ros2 run ur7e_utils tuck`（或 freedrive）让夹爪朝正下方、离桌面约 35 cm、位于供料区和搭建区中间上方 → 点 `Save current pose`。 | 相机画面能同时看到两个区域的大部分。 |
 | **4 Camera calibration** | 把 tag 平放在相机正下方（画面里被绿色框出）→ 点 `Calibrate camera`。机械臂自动走约 20 个视角（≈1 分钟），**手放在 E-stop 上**。tag 边长留空会用深度自动量；知道准确值就填。 | 日志里 reprojection RMS < 1 px、spread < 2 mm。完成后画面上会出现绿色 build / 蓝色 supply 两个框。 |
-| **5 Fingertip touch-off** | 夹爪下方桌面清空 → `Approach`（指尖停在桌面上方约 3 cm）→ 垫一张纸，用 `↓5 / ↓1 / ↓0.2` 一点点往下，直到纸刚好被指尖压住抽不动 → `Set`。 | 显示的 gripper length 合理（约 150–165 mm）。这一步决定能不能夹起 10 mm 厚的平躺块，请认真做。 |
+| **5 Fingertip touch-off** | 夹爪下方桌面清空 → `Approach`（指尖停在桌面上方约 4–5 cm）→ 垫一张纸，用 `↓5 / ↓1 / ↓0.2` 一点点往下，直到纸刚好被指尖压住抽不动 → `Set`。 | 显示的 gripper length 合理（约 150–165 mm）。这一步决定能不能夹起 10 mm 厚的平躺块，请认真做。 |
 | **6 Work areas** | 选 `build plate` 或 `supply area`，在相机画面上点击想要的中心位置；框会跟着动。有 “out of reach” 警告就往机器人方向挪一点。 | 供料区的框罩住所有积木；搭建区的框里是空桌面；两框不重叠。 |
 | **7 Build** | ① `Scan the table`：机械臂去看供料区和搭建区，画面上给每块积木画框，右侧显示找到几块。② `Simulate with the scanned blocks`：用真实扫描到的积木位置做数字孪生 rollout，看视频确认。③ 调速度（第一次建议 20–30%）→ `EXECUTE ON THE ROBOT`。 | 仿真成功后 Execute 才会放行。执行中右上角红色 **■ STOP** 随时可停（取消当前轨迹，机械臂保持不动）。 |
 

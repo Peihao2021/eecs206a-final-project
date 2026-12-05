@@ -668,7 +668,7 @@ function renderStatus(st) {
 $('#connectBtn').addEventListener('click', async () => {
   const b = $('#connectBtn'); b.disabled = true; b.textContent = 'Connecting…';
   const r = await act('/api/real/connect', {});
-  if (r) { $('#camStream').src = `/api/stream/camera?t=${Date.now()}`; if (r.fk_check_mm !== null && r.fk_check_mm !== undefined) logLine(`kinematics check vs TF: ${r.fk_check_mm.toFixed(2)} mm`, r.fk_check_mm < 2 ? 'g' : 'e'); }
+  if (r) { $('#camStream').src = `/api/stream/camera?t=${Date.now()}`; if (r.fk_check_mm !== null && r.fk_check_mm !== undefined) { logLine(`kinematics check vs TF (base_link → wrist_3_link): ${r.fk_check_mm.toFixed(2)} mm`, r.fk_check_mm < 3 ? 'g' : 'e'); if (r.fk_check_mm > 6) toast(`Kinematic model is off by ${r.fk_check_mm.toFixed(1)} mm vs the robot TF — motions are blocked. See README.`, true, 12000); } else logLine('kinematics check skipped (TF base_link → wrist_3_link not available)'); }
   b.disabled = false; refreshStatus();
 });
 $('#gripToggle').addEventListener('click', () => act('/api/real/gripper', { action: 'toggle' }));

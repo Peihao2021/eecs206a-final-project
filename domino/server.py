@@ -55,6 +55,7 @@ class AppState:
         self.touch_ex: Executor | None = None
         self.llm_key: str | None = None
         self.last_sim_ok: str | None = None    # structure fingerprint of the last successful sim rollout
+        self.fk_err_mm: float | None = None    # |our FK - TF(base_link -> wrist_3_link)| measured at connect
 
     def reload(self):
         with self.lock:
@@ -287,11 +288,20 @@ def _idle():
         _bad(f"'{ST.jobs.current.title}' is running - wait or press Stop", 409)
 
 
+FK_LIMIT_MM = 6.0
+
+
 def _executor(log=print, on_event=None) -> Executor:
     r = _robot()
+    if ST.fk_err_mm is not None and ST.fk_err_mm > FK_LIMIT_MM:
+        _bad(f"refusing to move: our kinematic model disagrees with the robot's TF by {ST.fk_err_mm:.1f} mm "
+             f"(base_link -> wrist_3_link). Check `robot.dh` in config (see README).", 409)
     r.stop_event.clear()
     ex = Executor(ST.cfg, r, log=log, on_event=on_event)
     ex.set_speed(min(ST.cfg["motion"]["speed"], ST.cfg["real"]["max_speed"]))
+    if ST.cfg["workspace"].get("observe_q") is None:
+        # no observe pose saved yet: plan around wherever the arm is right now
+        ex.world.set_seed(r.get_q())
     return ex
 
 
@@ -382,7 +392,7 @@ def api_real_connect():
     try:
         from .kinematics import UR
         d = ST.robot.fk_check(UR.from_config(ST.cfg))
-        out["fk_check_mm"] = None if d is None else d * 1000
+        out["fk_check_mm"] = ST.fk_err_mm = None if d is None else d * 1000
     except Exception:  # noqa: BLE001
         out["fk_check_mm"] = None
     return out
@@ -480,6 +490,12 @@ def api_calib_handeye(data: dict = Body(default={})):
     size = float(data["tag_size_mm"]) / 1000.0 if data.get("tag_size_mm") else None
 
     def run(job: Job):
+        if ST.cfg["workspace"].get("observe_q") is None:
+            q = _robot().get_q()
+            Config.write_calibration(robot_name(), {"workspace": {"observe_q": [float(v) for v in q]},
+                                                    "robot": {"seed_q": [float(np.degrees(v)) for v in q]}}, step="observe")
+            ST.reload()
+            job.log("no observe pose was saved - using the current pose as the observe pose")
         ex = _executor(job.log)
         ex.bk.stop_event = job.stop_event
         ex.set_speed(min(0.35, ST.cfg["real"]["max_speed"]))
@@ -535,14 +551,14 @@ def api_calib_touch(data: dict = Body(...)):
         if act == "approach":
             plane = C.measure_table(ex)
             ST.plane = plane
-            z = plane.z_at(T[:2, 3]) + 0.03
+            z = plane.z_at(T[:2, 3]) + 0.045
             x_t = T[:3, 0] * [1, 1, 0]                      # make the tool exactly vertical, keep its heading
             x_t /= np.linalg.norm(x_t)
             z_t = np.array([0, 0, -1.0])
             Tg = g.make_T(np.column_stack([x_t, np.cross(z_t, x_t), z_t]), [T[0, 3], T[1, 3], z])
             path = P.plan_cartesian(ex.world, q, Tg, **ex._kw(clearance=0.004, finger_clearance=0.004))
             ex.run_actions([Action("traj", ex._traj(path, fine=True))])
-            return {"ok": True, "msg": "fingertips are ~30 mm above the table (if the gripper length guess is right). "
+            return {"ok": True, "msg": "fingertips are ~45 mm above the table (if the gripper length guess is right). "
                                        "Now jog down until they just touch."}
         if act == "jog":
             dz = float(np.clip(float(data.get("dz_mm", 0.0)), -10.0, 20.0)) / 1000.0

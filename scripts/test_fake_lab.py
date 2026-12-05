@@ -150,6 +150,7 @@ def main():
         return 0 if ok else 1
     finally:
         srv.terminate()
+        (CALIB_DIR / "fakelab.json").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
