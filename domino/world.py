@@ -1,0 +1,271 @@
+"""Planning world: the robot's *belief* about the scene + collision checking.
+
+Used identically for the simulated and the real robot.  It never runs physics - it only places
+geometry (MuJoCo kinematics) and queries exact signed distances between convex shapes
+(``mj_geomDistance``) for the pairs that pass a bounding-sphere broad phase.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from . import geometry as g
+from . import scene as S
+from .config import Config
+from .kinematics import UR
+
+_ROBOT = (S.K_ARM, S.K_GRIPPER, S.K_FINGER, S.K_CAMERA)
+_NAME = {S.K_FINGER: "fingers", S.K_GRIPPER: "gripper body", S.K_CAMERA: "camera", S.K_ARM: "arm"}
+
+
+def _compatible(m, g1: int, g2: int) -> bool:
+    return bool((m.geom_contype[g1] & m.geom_conaffinity[g2]) or (m.geom_contype[g2] & m.geom_conaffinity[g1]))
+
+
+class _Dist:
+    """Shared distance machinery for the two worlds."""
+
+    def _init_dist(self):
+        m, sc = self.m, self.sc
+        kind = sc.geom_kind
+        self.table_gid = int(np.where(kind == S.K_TABLE)[0][0])
+        self.robot_g = np.array([i for i in range(m.ngeom) if kind[i] in _ROBOT], int)
+        self.robot_k = kind[self.robot_g]
+        self.block_g = sc.block_gid.copy()
+        self.rb = m.geom_rbound.copy()
+        self.robot_table_ok = np.array([_compatible(m, i, self.table_gid) for i in self.robot_g])
+
+    def _dist(self, g1: int, g2: int, dmax: float) -> float:
+        return float(self.mj.mj_geomDistance(self.m, self.d, int(g1), int(g2), dmax, None))
+
+
+class PlanningWorld(_Dist):
+    def __init__(self, cfg: Config, n_blocks: int = 12):
+        self.cfg = cfg
+        self.sc = S.build(cfg, n_blocks, "plan")
+        self.mj = self.sc.mj
+        self.m = self.sc.model
+        self.d = self.sc.new_data()
+        self.ur = UR.from_config(cfg)
+        self.n_blocks = n_blocks
+        self.block_T: dict[int, np.ndarray] = {}
+        self.held: tuple[int, np.ndarray] | None = None       # (block index, T_tcp_block)
+        self.open_width = cfg["gripper"]["open_width"]
+        self.seed = cfg.seed_q.copy()
+        self.set_seed(self.seed)
+        for i in range(n_blocks):
+            self.sc.park_block(self.d, i)
+        self.checks = 0
+        self._init_dist()
+        # self-collision pairs: robot geoms on different, non-adjacent, non-excluded bodies
+        m = self.m
+        excl = set()
+        for s in m.exclude_signature:
+            b1, b2 = int(s) >> 16, int(s) & 0xFFFF
+            excl.add((b1, b2))
+            excl.add((b2, b1))
+        pairs = []
+        for a in range(len(self.robot_g)):
+            for b in range(a + 1, len(self.robot_g)):
+                g1, g2 = self.robot_g[a], self.robot_g[b]
+                b1, b2 = m.geom_bodyid[g1], m.geom_bodyid[g2]
+                if b1 == b2 or m.body_parentid[b1] == b2 or m.body_parentid[b2] == b1 or (b1, b2) in excl:
+                    continue
+                if self.robot_k[a] in (S.K_FINGER, S.K_GRIPPER, S.K_CAMERA) and \
+                   self.robot_k[b] in (S.K_FINGER, S.K_GRIPPER, S.K_CAMERA):
+                    continue                              # all rigidly mounted on the flange
+                if not _compatible(m, g1, g2):
+                    continue
+                pairs.append((g1, g2))
+        self.self_pairs = np.array(pairs, int).reshape(-1, 2)
+
+    # ------------------------------------------------------------------ joint limits
+    def set_seed(self, seed):
+        """Nominal posture; IK solutions and planner samples stay inside seed +- joint_window."""
+        self.seed = np.asarray(seed, float).copy()
+        win = np.asarray(self.cfg["robot"]["joint_window"], float)
+        self.lo = np.maximum(self.sc.joint_lo, self.seed - win)
+        self.hi = np.minimum(self.sc.joint_hi, self.seed + win)
+
+    def in_limits(self, q) -> bool:
+        return bool(np.all(q >= self.lo - 1e-6) and np.all(q <= self.hi + 1e-6))
+
+    # ------------------------------------------------------------------ belief
+    def set_block(self, i: int, T: np.ndarray | None):
+        if T is None:
+            self.block_T.pop(i, None)
+            self.sc.park_block(self.d, i)
+        else:
+            self.block_T[i] = np.array(T, float)
+            self.sc.set_block(self.d, i, T)
+
+    def clear_blocks(self):
+        for i in list(self.block_T):
+            self.set_block(i, None)
+        self.held = None
+
+    def attach(self, i: int, T_tcp_block: np.ndarray):
+        self.held = (i, np.array(T_tcp_block, float))
+
+    def detach(self, T_world: np.ndarray | None = None):
+        if self.held is None:
+            return
+        i, _ = self.held
+        self.held = None
+        if T_world is not None:
+            self.set_block(i, T_world)
+        else:
+            self.sc.park_block(self.d, i)
+
+    # ------------------------------------------------------------------ kinematics
+    def fk(self, q) -> np.ndarray:
+        return self.ur.fk(q)
+
+    def ik(self, T_tcp: np.ndarray, seed=None) -> list[np.ndarray]:
+        seed = self.seed if seed is None else np.asarray(seed, float)
+        return self.ur.ik(T_tcp, seed=seed, limits=(self.lo, self.hi))
+
+    # ------------------------------------------------------------------ collision checking
+    def violation(self, q, opening: float | None = None, clearance: float | None = None,
+                  finger_clearance: float | None = None, held_clearance: float = 0.002,
+                  ignore: tuple = (), held_ignore: tuple = (), held_table: bool = True, soft: tuple = (),
+                  soft_clearance: float = 0.0005) -> str | None:
+        """Return a human readable description of the first collision, or None if ``q`` is free.
+
+        clearance         min distance between the arm/gripper body/camera and anything
+        finger_clearance  min distance between the fingers and the table / blocks
+        held_clearance    min distance between the block in the hand and the scene
+        ignore            block indices the robot is allowed to touch (grasp / push target)
+        held_ignore       block indices the held block may touch (its supports when placing)
+        held_table        whether held block <-> table contact counts
+        soft              blocks (and 'table') the fingertips may come within ``soft_clearance`` of
+        """
+        clearance = self.cfg["motion"]["clearance"] if clearance is None else clearance
+        finger_clearance = clearance if finger_clearance is None else finger_clearance
+        if not self.in_limits(q):
+            return "joint limits"
+        sc, d, m = self.sc, self.d, self.m
+        sc.set_arm(d, q)
+        sc.set_opening(d, self.open_width if opening is None else opening)
+        held_i = -1
+        if self.held is not None:
+            held_i, T_tb = self.held
+            sc.set_block(d, held_i, self.ur.fk(q) @ T_tb)
+        self.mj.mj_kinematics(m, d)
+        self.checks += 1
+        X = d.geom_xpos
+        rb = self.rb
+        dmax = max(clearance, finger_clearance, held_clearance, 0.002) + 2e-4
+        Xr = X[self.robot_g]
+        rr = rb[self.robot_g]
+        tz = self.cfg.table_z
+        # --- robot vs table
+        soft_table = "table" in soft
+        low = np.nonzero(self.robot_table_ok & (Xr[:, 2] - rr < tz + dmax))[0]
+        for a in low:
+            k = self.robot_k[a]
+            lim = finger_clearance if k == S.K_FINGER else clearance
+            if k == S.K_FINGER and soft_table:
+                lim = min(lim, soft_clearance)
+            if self._dist(self.robot_g[a], self.table_gid, dmax) < lim:
+                return _NAME[k] + " hit the table"
+        # --- robot vs blocks
+        active = [i for i in self.block_T if i not in ignore and i != held_i]
+        if active:
+            gb = self.block_g[active]
+            D = np.linalg.norm(Xr[:, None, :] - X[gb][None, :, :], axis=2) - rr[:, None] - rb[gb][None, :]
+            for a, b in zip(*np.nonzero(D < dmax)):
+                k = self.robot_k[a]
+                bi = active[b]
+                lim = finger_clearance if k == S.K_FINGER else clearance
+                if k == S.K_FINGER and bi in soft:
+                    lim = min(lim, soft_clearance)
+                if self._dist(self.robot_g[a], gb[b], dmax) < lim:
+                    return _NAME[k] + f" hit block {bi}"
+        # --- held block vs scene / robot
+        if held_i >= 0:
+            gh = self.block_g[held_i]
+            xh, rh = X[gh], rb[gh]
+            if held_table and xh[2] - rh < tz + dmax:
+                if self._dist(gh, self.table_gid, dmax) < held_clearance:
+                    return "held block hits the table"
+            for i in self.block_T:
+                if i == held_i:
+                    continue
+                go = self.block_g[i]
+                if np.linalg.norm(xh - X[go]) - rh - rb[go] > dmax:
+                    continue
+                dist = self._dist(gh, go, dmax)
+                if i in held_ignore:
+                    if dist < -0.0015:
+                        return f"held block penetrates block {i}"
+                elif dist < held_clearance:
+                    return f"held block hits block {i}"
+            Dh = np.linalg.norm(Xr - xh, axis=1) - rr - rh
+            for a in np.nonzero(Dh < 0.0)[0]:
+                if self.robot_k[a] == S.K_FINGER:
+                    continue
+                if self._dist(self.robot_g[a], gh, 0.002) < -0.0005:
+                    return "held block hits the " + _NAME[self.robot_k[a]]
+        # --- self collision
+        if len(self.self_pairs):
+            p1, p2 = self.self_pairs[:, 0], self.self_pairs[:, 1]
+            Ds = np.linalg.norm(X[p1] - X[p2], axis=1) - rb[p1] - rb[p2]
+            for k in np.nonzero(Ds < 0.004)[0]:
+                if self._dist(p1[k], p2[k], 0.004) < 0.002:
+                    return "self collision"
+        return None
+
+    def free(self, q, **kw) -> bool:
+        return self.violation(q, **kw) is None
+
+
+class GripperWorld(_Dist):
+    """Free-flying gripper + blocks: fast feasibility checks for grasps / placements (no IK)."""
+
+    def __init__(self, cfg: Config, n_blocks: int = 12):
+        self.cfg = cfg
+        self.sc = S.build(cfg, n_blocks, "gripper")
+        self.mj = self.sc.mj
+        self.m = self.sc.model
+        self.d = self.sc.new_data()
+        self.n_blocks = n_blocks
+        for i in range(n_blocks):
+            self.sc.park_block(self.d, i)
+        self.n_active = 0
+        self._init_dist()
+
+    def set_blocks(self, poses: list[np.ndarray]):
+        for i in range(self.n_blocks):
+            if i < len(poses):
+                self.sc.set_block(self.d, i, poses[i])
+            else:
+                self.sc.park_block(self.d, i)
+        self.n_active = len(poses)
+
+    def violation(self, T_tcp: np.ndarray, opening: float, ignore: tuple = (), clearance: float = 0.003,
+                  finger_clearance: float = 0.002, table_clearance: float = 0.0005, soft: tuple = ()) -> str | None:
+        """``soft`` = blocks the fingertips may hover just above (the supports of the block in hand)."""
+        sc, d = self.sc, self.d
+        sc.set_gripper_pose(d, T_tcp)
+        sc.set_opening(d, opening)
+        self.mj.mj_kinematics(self.m, d)
+        X, rb = d.geom_xpos, self.rb
+        dmax = max(clearance, finger_clearance) + 2e-4
+        tz = self.cfg.table_z
+        for a, gr in enumerate(self.robot_g):
+            k = self.robot_k[a]
+            if X[gr][2] - rb[gr] < tz + dmax:
+                if self._dist(gr, self.table_gid, dmax) < (table_clearance if k == S.K_FINGER else clearance):
+                    return "table"
+            for bi in range(self.n_active):
+                if bi in ignore:
+                    continue
+                gb = self.block_g[bi]
+                if np.linalg.norm(X[gr] - X[gb]) - rb[gr] - rb[gb] > dmax:
+                    continue
+                lim = finger_clearance if k == S.K_FINGER else clearance
+                if k == S.K_FINGER and bi in soft:
+                    lim = table_clearance
+                if self._dist(gr, gb, dmax) < lim:
+                    return f"block {bi}"
+        return None

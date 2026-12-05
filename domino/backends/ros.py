@@ -1,0 +1,319 @@
+"""Real UR7e backend: talks to bridge/ros2_bridge.py (which talks ROS 2) over a localhost socket."""
+from __future__ import annotations
+
+import glob
+import os
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+from .. import wire
+from ..config import ROOT, RUNS_DIR, Config
+from .base import Frame, RobotBackend, RobotError, Stopped
+
+
+# ----------------------------------------------------------------------------- bridge process
+def _ros_setup() -> str | None:
+    cands = []
+    if os.environ.get("ROS_DISTRO"):
+        cands.append(f"/opt/ros/{os.environ['ROS_DISTRO']}/setup.bash")
+    cands += sorted(glob.glob("/opt/ros/*/setup.bash"), reverse=True)
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def ros_available() -> bool:
+    return _ros_setup() is not None or bool(os.environ.get("AMENT_PREFIX_PATH")) or bool(os.environ.get("DOMINO_BRIDGE_PYTHON"))
+
+
+class BridgeProcess:
+    """Starts bridge/ros2_bridge.py with the system Python that owns rclpy (if it is not running yet)."""
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.port = int(os.environ.get("DOMINO_BRIDGE_PORT", cfg["real"]["bridge_port"]))
+        self.proc: subprocess.Popen | None = None
+        self.log_path = RUNS_DIR / "bridge.log"
+
+    def alive(self) -> bool:
+        try:
+            hdr, _ = wire.request("127.0.0.1", self.port, "status", timeout=1.5)
+            return bool(hdr.get("ok"))
+        except Exception:
+            return False
+
+    def ensure(self, log=print, timeout: float = 20.0) -> None:
+        if self.alive():
+            return
+        r = self.cfg["real"]
+        setup = _ros_setup()
+        py = os.environ.get("DOMINO_BRIDGE_PYTHON") or ("/usr/bin/python3" if setup and os.path.exists("/usr/bin/python3") else "python3")
+        args = [py, "-u", str(ROOT / "bridge" / "ros2_bridge.py"), "--port", str(self.port),
+                "--joint-states", r["joint_states"], "--action", r["controller_action"],
+                "--gripper", r["gripper_service"], "--color", r["color_topic"], "--depth", r["depth_topic"],
+                "--info", r["info_topic"], "--wrench", r["wrench_topic"],
+                "--base-frame", r["base_frame"], "--tool-frame", r["tool_frame"]]
+        cmd = " ".join(f"'{a}'" for a in args)
+        if setup:
+            cmd = f"source '{setup}' && exec {cmd}"
+        else:
+            cmd = f"exec {cmd}"
+        env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONHOME", "MUJOCO_GL", "PYOPENGL_PLATFORM")}
+        RUNS_DIR.mkdir(exist_ok=True)
+        log(f"starting the ROS 2 bridge ({'ROS setup: ' + setup if setup else 'ROS from the current environment'})")
+        self.proc = subprocess.Popen(["bash", "-c", cmd], env=env, cwd=str(ROOT), stdout=open(self.log_path, "w"),
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if self.alive():
+                return
+            if self.proc.poll() is not None:
+                tail = self.log_path.read_text()[-600:] if self.log_path.exists() else ""
+                raise RobotError("the ROS 2 bridge exited immediately - is ROS 2 sourced in this terminal?\n" + tail)
+            time.sleep(0.3)
+        raise RobotError("the ROS 2 bridge did not come up (see runs/bridge.log)")
+
+    def stop(self):
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, 15)
+            except Exception:
+                pass
+        self.proc = None
+
+
+# ----------------------------------------------------------------------------- image decoding
+def decode_color(hdr: dict, blob: bytes) -> np.ndarray:
+    h, w, enc, step = hdr["height"], hdr["width"], hdr["encoding"].lower(), hdr["step"]
+    a = np.frombuffer(blob, np.uint8).reshape(h, step)
+    if enc in ("rgb8", "bgr8"):
+        img = a[:, :w * 3].reshape(h, w, 3)
+        return img[:, :, ::-1].copy() if enc == "bgr8" else img.copy()
+    if enc in ("rgba8", "bgra8"):
+        img = a[:, :w * 4].reshape(h, w, 4)[:, :, :3]
+        return img[:, :, ::-1].copy() if enc == "bgra8" else img.copy()
+    if enc in ("mono8", "8uc1"):
+        return np.repeat(a[:, :w, None], 3, axis=2).copy()
+    if enc in ("yuv422_yuy2", "yuyv", "yuv422"):
+        import cv2
+        return cv2.cvtColor(a[:, :w * 2].reshape(h, w, 2), cv2.COLOR_YUV2RGB_YUY2)
+    raise RobotError(f"unsupported colour encoding '{hdr['encoding']}'")
+
+
+def decode_depth(d: dict, blob: bytes) -> np.ndarray:
+    h, w, enc = d["height"], d["width"], d["encoding"].lower()
+    if enc in ("16uc1", "mono16"):
+        a = np.frombuffer(blob, ">u2" if d.get("bigendian") else "<u2").reshape(h, d["step"] // 2)[:, :w]
+        return a.astype(np.float32) * 0.001
+    if enc == "32fc1":
+        a = np.frombuffer(blob, np.float32).reshape(h, d["step"] // 4)[:, :w].copy()
+        a[~np.isfinite(a)] = 0.0
+        return a
+    raise RobotError(f"unsupported depth encoding '{d['encoding']}'")
+
+
+def register_depth(depth: np.ndarray, K_d: np.ndarray, K_c: np.ndarray, T_color_depth: np.ndarray, shape_c) -> np.ndarray:
+    """Re-project an un-aligned depth image into the colour camera (z-buffered forward warp)."""
+    import cv2
+    v, u = np.nonzero(depth > 0)
+    z = depth[v, u].astype(np.float64)
+    P = np.column_stack([(u - K_d[0, 2]) / K_d[0, 0] * z, (v - K_d[1, 2]) / K_d[1, 1] * z, z])
+    P = P @ T_color_depth[:3, :3].T + T_color_depth[:3, 3]
+    ok = P[:, 2] > 0.05
+    P = P[ok]
+    uc = np.round(K_c[0, 0] * P[:, 0] / P[:, 2] + K_c[0, 2]).astype(int)
+    vc = np.round(K_c[1, 1] * P[:, 1] / P[:, 2] + K_c[1, 2]).astype(int)
+    H, W = shape_c
+    ok = (uc >= 0) & (uc < W) & (vc >= 0) & (vc < H)
+    out = np.full((H, W), np.inf, np.float32)
+    np.minimum.at(out, (vc[ok], uc[ok]), P[ok, 2].astype(np.float32))
+    out[~np.isfinite(out)] = 0.0
+    # fill the pin holes left by up-sampling
+    holes = out == 0
+    if holes.any():
+        big = np.where(out > 0, out, np.float32(1e6))
+        filled = cv2.erode(big, np.ones((3, 3), np.uint8))
+        out = np.where(holes & (filled < 1e5), filled, out)
+    return out
+
+
+def _quat_T(v) -> np.ndarray:
+    from .. import geometry as g
+    return g.make_T(g.R_from_quat(v[3:7]), v[:3])
+
+
+# ----------------------------------------------------------------------------- backend
+class RosRobot(RobotBackend):
+    name = "real"
+
+    def __init__(self, cfg: Config, port: int | None = None):
+        super().__init__()
+        self.cfg = cfg
+        self.port = int(port or os.environ.get("DOMINO_BRIDGE_PORT", cfg["real"]["bridge_port"]))
+        self.label = ""
+        self.sub = ""
+        self.debug_image: np.ndarray | None = None
+        self.debug_until = 0.0
+        self.vmax = np.array(cfg["robot"]["vmax"]) * cfg["real"]["max_speed"] * 1.15
+        self._exec_lock = threading.Lock()
+
+    # ------------------------------------------------------------------ plumbing
+    def req(self, op: str, timeout: float = 5.0, **params) -> tuple[dict, list]:
+        try:
+            hdr, blobs = wire.request("127.0.0.1", self.port, op, timeout=timeout, **params)
+        except (OSError, ConnectionError) as e:
+            raise RobotError(f"lost the connection to the ROS 2 bridge ({e})") from None
+        if not hdr.get("ok"):
+            if hdr.get("canceled"):
+                raise Stopped()
+            raise RobotError(hdr.get("error") or f"bridge request '{op}' failed")
+        return hdr, blobs
+
+    def status(self) -> dict:
+        return self.req("status")[0]
+
+    # ------------------------------------------------------------------ arm
+    def get_q(self) -> np.ndarray:
+        hdr, _ = self.req("joints")
+        if hdr["age"] > 1.0:
+            raise RobotError("joint states are stale - is the robot driver (enable_comms) still running?")
+        return np.array(hdr["q"], float)
+
+    def execute(self, traj) -> None:
+        self.check_stop()
+        q_now = self.get_q()
+        err = float(np.abs(q_now - traj.q[0]).max())
+        if err > 0.035:
+            raise RobotError(f"the robot is not where the plan starts ({np.degrees(err):.1f} deg off) - it was moved "
+                             f"or the last motion did not finish")
+        if (np.abs(traj.qd).max(axis=0) > self.vmax).any():
+            raise RobotError("planned joint speed exceeds the safety cap - refusing to execute")
+        dt = 0.04
+        n = max(int(np.ceil(traj.duration / dt)), 1)
+        ts = [min((k + 1) * dt, traj.duration) for k in range(n)]
+        if traj.duration - (ts[-2] if n > 1 else 0.0) < 0.012 and n > 1:
+            ts.pop(-2)
+        qs, qds = [], []
+        for t in ts:
+            q, qd = traj.sample(t)
+            qs.append([float(v) for v in q])
+            qds.append([float(v) for v in qd])
+        qds[-1] = [0.0] * 6
+        done = threading.Event()
+
+        def watch():
+            while not done.wait(0.05):
+                if self.stop_event.is_set():
+                    try:
+                        wire.request("127.0.0.1", self.port, "stop", timeout=2.0)
+                    except Exception:
+                        pass
+                    return
+
+        threading.Thread(target=watch, daemon=True).start()
+        try:
+            with self._exec_lock:
+                self.req("execute", timeout=traj.duration * 6 + 25.0, t=ts, q=qs, qd=qds,
+                         timeout_s=traj.duration * 6 + 20.0)
+        except RobotError:
+            if self.stop_event.is_set():
+                raise Stopped() from None
+            raise
+        finally:
+            done.set()
+        self.check_stop()
+        time.sleep(0.05)
+        err = float(np.abs(self.get_q() - traj.q[-1]).max())
+        if err > 0.02:
+            raise RobotError(f"the arm stopped {np.degrees(err):.1f} deg short of the goal (protective stop?)")
+
+    # ------------------------------------------------------------------ gripper
+    def toggle_gripper(self) -> None:
+        self.req("toggle", timeout=12.0)
+        self.gripper_closed = not self.gripper_closed
+        self.wait(self.cfg["gripper"]["toggle_time"])
+
+    def set_gripper(self, closed: bool) -> None:
+        if closed != self.gripper_closed:
+            self.toggle_gripper()
+
+    # ------------------------------------------------------------------ camera
+    def _frame(self, after: float, depth: bool, wait: float) -> Frame:
+        hdr, blobs = self.req("frame", timeout=wait + 3.0, after=after, depth=depth, wait=wait)
+        color = decode_color(hdr, blobs[0])
+        K = np.array(hdr["K"], float).reshape(3, 3)
+        D = np.array(hdr.get("D") or [], float)
+        dimg = np.zeros(color.shape[:2], np.float32)
+        if depth and hdr.get("depth"):
+            dh = hdr["depth"]
+            dimg = decode_depth(dh, blobs[1])
+            if not dh.get("aligned", True):
+                if dh.get("K") is None or dh.get("T_color_depth") is None:
+                    raise RobotError("depth is not aligned to colour and the bridge has no depth->colour transform. "
+                                     "Restart the camera with align_depth.enable:=true")
+                dimg = register_depth(dimg, np.array(dh["K"], float).reshape(3, 3), K, _quat_T(dh["T_color_depth"]),
+                                      color.shape[:2])
+            elif dimg.shape != color.shape[:2]:
+                raise RobotError("aligned depth and colour images have different sizes")
+            c = self.cfg["camera"]
+            dimg[(dimg < c["depth_min"]) | (dimg > c["depth_max"])] = 0.0
+        q = np.array(hdr["q"], float) if hdr.get("q") else self.get_q()
+        return Frame(color=color, depth=dimg, K=K, q=q, stamp=float(hdr["t"]),
+                     dist=D if D.size and np.abs(D).max() > 1e-6 else None)
+
+    def capture(self) -> Frame:
+        """A frame taken after the robot has come to rest (median of a few depth frames to cut noise)."""
+        self.check_stop()
+        t0 = time.time()
+        f = self._frame(t0, True, 4.0)
+        stack = [f.depth]
+        for _ in range(2):
+            try:
+                g2 = self._frame(f.stamp + 1e-3, True, 1.0)
+            except RobotError:
+                break
+            stack.append(g2.depth)
+            f.stamp = g2.stamp
+        if len(stack) > 1:
+            S = np.stack(stack)
+            valid = (S > 0).sum(0)
+            S = np.where(S > 0, S, np.nan)
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                med = np.nanmedian(S, axis=0)
+            f.depth = np.where(valid >= 2, np.nan_to_num(med), 0.0).astype(np.float32)
+        return f
+
+    def preview(self) -> Frame:
+        return self._frame(0.0, False, 1.0)
+
+    # ------------------------------------------------------------------ misc
+    def wait(self, seconds: float) -> None:
+        t_end = time.time() + seconds
+        while time.time() < t_end:
+            self.check_stop()
+            time.sleep(min(0.05, max(t_end - time.time(), 0.0)))
+
+    def annotate(self, text: str, sub: str | None = None) -> None:
+        self.label = text
+        if sub is not None:
+            self.sub = sub
+
+    def show_debug(self, image: np.ndarray, seconds: float = 2.0) -> None:
+        self.debug_image = image
+        self.debug_until = time.time() + max(seconds, 3.0)
+
+    def fk_check(self, ur) -> float | None:
+        """|FK(model) - TF(base_link -> wrist_3_link)| in metres, or None if TF is unavailable."""
+        try:
+            hdr, _ = self.req("tf", timeout=2.0)
+        except (RobotError, Stopped):
+            return None
+        T = _quat_T(hdr["tf"])
+        return float(np.linalg.norm(ur.fk_flange(self.get_q())[:3, 3] - T[:3, 3]))

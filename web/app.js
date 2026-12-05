@@ -1,0 +1,747 @@
+import * as THREE from 'three';
+import { OrbitControls } from './vendor/OrbitControls.js';
+
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+  const r = await fetch(path, opt);
+  let data = null;
+  try { data = await r.json(); } catch (e) { /* no body */ }
+  if (!r.ok) throw new Error((data && data.detail) || `${r.status} ${r.statusText}`);
+  return data;
+}
+
+let toastTimer = null;
+function toast(msg, isErr = false, ms = 3800) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = isErr ? 'err' : '';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add('hidden'), ms);
+}
+const logEl = $('#log');
+function logLine(text, cls = '') {
+  const s = document.createElement('span');
+  if (cls) s.className = cls;
+  s.textContent = text + '\n';
+  logEl.appendChild(s);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// ------------------------------------------------------------------ state
+let CFG = null;
+let DIM = [50, 25, 10];
+let PLATE = [240, 200];
+const SNAP = 5;
+const S = {
+  blocks: [], sel: null, tool: null, yaw: 0, history: [], check: null, tab: 'design',
+  jobId: null, logNext: 0, jobState: 'idle', simVideo: null, status: null, connected: false, geomFilled: false,
+};
+
+const EXT = () => ({ flat: [DIM[0], DIM[1], DIM[2]], side: [DIM[0], DIM[2], DIM[1]], upright: [DIM[1], DIM[2], DIM[0]] });
+function ext(orient, yaw) {
+  const e = EXT()[orient];
+  return yaw === 90 ? [e[1], e[0], e[2]] : [e[0], e[1], e[2]];
+}
+const lo = (b) => { const e = ext(b.orient, b.yaw); return [b.x - e[0] / 2, b.y - e[1] / 2, b.z - e[2] / 2]; };
+const hi = (b) => { const e = ext(b.orient, b.yaw); return [b.x + e[0] / 2, b.y + e[1] / 2, b.z + e[2] / 2]; };
+
+function dropZ(orient, yaw, x, y, ignore) {
+  const e = ext(orient, yaw);
+  let top = 0;
+  for (const b of S.blocks) {
+    if (b.id === ignore) continue;
+    const l = lo(b), h = hi(b);
+    if (Math.min(x + e[0] / 2, h[0]) - Math.max(x - e[0] / 2, l[0]) > 1e-3 &&
+        Math.min(y + e[1] / 2, h[1]) - Math.max(y - e[1] / 2, l[1]) > 1e-3) top = Math.max(top, h[2]);
+  }
+  return top + e[2] / 2;
+}
+
+function snapXY(orient, yaw, x, y, ignore) {
+  const e = ext(orient, yaw);
+  const out = [x, y];
+  for (const ax of [0, 1]) {
+    const o = 1 - ax;
+    let v = Math.round((out[ax] - e[ax] / 2) / SNAP) * SNAP + e[ax] / 2;         // lattice
+    let best = 4.5;
+    for (const b of S.blocks) {
+      if (b.id === ignore) continue;
+      const eb = ext(b.orient, b.yaw), c = [b.x, b.y];
+      if (Math.abs(c[o] - out[o]) > (eb[o] + e[o]) / 2 + 12) continue;             // only nearby blocks attract
+      const cands = [c[ax], c[ax] - eb[ax] / 2 + e[ax] / 2, c[ax] + eb[ax] / 2 - e[ax] / 2,
+                     c[ax] + eb[ax] / 2 + e[ax] / 2, c[ax] - eb[ax] / 2 - e[ax] / 2];
+      for (const cnd of cands) {
+        const d = Math.abs(cnd - out[ax]);
+        if (d < best) { best = d; v = cnd; }
+      }
+    }
+    const lim = PLATE[ax] / 2 - e[ax] / 2;
+    out[ax] = Math.max(-lim, Math.min(lim, v));
+  }
+  return out;
+}
+
+const hasOnTop = (id) => {
+  const a = S.blocks.find((b) => b.id === id);
+  if (!a) return false;
+  const la = lo(a), ha = hi(a);
+  return S.blocks.some((b) => {
+    if (b.id === id) return false;
+    const l = lo(b), h = hi(b);
+    return Math.abs(l[2] - ha[2]) < 0.01 && Math.min(ha[0], h[0]) - Math.max(la[0], l[0]) > 1e-3 &&
+           Math.min(ha[1], h[1]) - Math.max(la[1], l[1]) > 1e-3;
+  });
+};
+
+// ------------------------------------------------------------------ three.js scene (z up, millimetres)
+const canvas = $('#three');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(36, 1, 5, 6000);
+camera.up.set(0, 0, 1);
+camera.position.set(150, -300, 235);
+const controls = new OrbitControls(camera, canvas);
+controls.target.set(0, 0, 30);
+controls.maxPolarAngle = Math.PI / 2 - 0.03;
+controls.minDistance = 120; controls.maxDistance = 1400;
+controls.update();
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x39424f, 1.15));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(160, -220, 420);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -220, right: 220, top: 220, bottom: -220, near: 50, far: 900 });
+scene.add(sun);
+
+let plate = null;
+const plateGroup = new THREE.Group();
+scene.add(plateGroup);
+function groundText(text, color = '#d9cdb8', px = 64, height = 13) {
+  // text painted flat on the table (never hides the blocks)
+  const c = document.createElement('canvas');
+  const ctx = c.getContext('2d');
+  ctx.font = `700 ${px}px sans-serif`;
+  c.width = Math.ceil(ctx.measureText(text).width) + 24; c.height = px + 24;
+  ctx.font = `700 ${px}px sans-serif`; ctx.fillStyle = color; ctx.textBaseline = 'middle';
+  ctx.fillText(text, 12, c.height / 2);
+  const tex = new THREE.CanvasTexture(c);
+  tex.anisotropy = 8;
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(height * c.width / c.height, height),
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.8, depthWrite: false }));
+  m.raycast = () => {};
+  return m;
+}
+function buildPlate() {
+  plateGroup.clear();
+  const [w, h] = PLATE;
+  plate = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({ color: 0x232a33, roughness: 0.95 }));
+  plate.receiveShadow = true;
+  plate.position.z = -0.05;
+  plateGroup.add(plate);
+  const table = new THREE.Mesh(new THREE.PlaneGeometry(w + 700, h + 700), new THREE.MeshStandardMaterial({ color: 0x7c6a52, roughness: 1 }));
+  table.position.z = -0.4; table.receiveShadow = true;
+  plateGroup.add(table);
+  const mk = (step, color, op) => {
+    const pts = [];
+    for (let x = -w / 2; x <= w / 2 + 1e-6; x += step) pts.push(x, -h / 2, 0.05, x, h / 2, 0.05);
+    for (let y = -h / 2; y <= h / 2 + 1e-6; y += step) pts.push(-w / 2, y, 0.05, w / 2, y, 0.05);
+    const gm = new THREE.BufferGeometry();
+    gm.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    plateGroup.add(new THREE.LineSegments(gm, new THREE.LineBasicMaterial({ color, transparent: true, opacity: op })));
+  };
+  mk(10, 0x55616f, 0.35); mk(50, 0x7d8b9c, 0.6);
+  const lbl = groundText('▲  ROBOT  ▲');
+  lbl.position.set(0, h / 2 + 14, -0.2);
+  plateGroup.add(lbl);
+  const l2 = groundText('front (you)', '#c9bda6', 64, 10);
+  l2.position.set(0, -h / 2 - 11, -0.2);
+  plateGroup.add(l2);
+}
+
+const blockGroup = new THREE.Group();
+scene.add(blockGroup);
+const MAT = {
+  block: () => new THREE.MeshStandardMaterial({ color: 0xf2efe6, roughness: 0.55, metalness: 0.0 }),
+  edge: new THREE.LineBasicMaterial({ color: 0x4b5563 }),
+  edgeSel: new THREE.LineBasicMaterial({ color: 0x4f9cf9 }),
+};
+function makeMesh(b) {
+  const e = ext(b.orient, b.yaw);
+  const gm = new THREE.BoxGeometry(e[0], e[1], e[2]);
+  const m = new THREE.Mesh(gm, MAT.block());
+  m.castShadow = true; m.receiveShadow = true;
+  m.position.set(b.x, b.y, b.z);
+  m.userData.id = b.id;
+  const ed = new THREE.LineSegments(new THREE.EdgesGeometry(gm), MAT.edge);
+  ed.raycast = () => {};
+  m.add(ed);
+  return m;
+}
+const ghost = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0x4f9cf9, transparent: true, opacity: 0.55 }));
+ghost.visible = false;
+scene.add(ghost);
+let ghostSpec = null;
+function showGhost(spec, ok = true) {
+  ghostSpec = spec;
+  if (!spec) { ghost.visible = false; return; }
+  const e = ext(spec.orient, spec.yaw);
+  ghost.scale.set(e[0], e[1], e[2]);
+  ghost.position.set(spec.x, spec.y, spec.z);
+  ghost.material.color.set(ok ? 0x4f9cf9 : 0xf2545b);
+  ghost.visible = true;
+}
+
+function rebuildMeshes() {
+  blockGroup.clear();
+  for (const b of S.blocks) blockGroup.add(makeMesh(b));
+  paintBlocks();
+  const lab = $('#labels');
+  lab.innerHTML = '';
+  for (const b of S.blocks) { const d = document.createElement('div'); d.dataset.id = b.id; d.textContent = b.id; lab.appendChild(d); }
+  $('#countLbl').textContent = CFG ? `${S.blocks.length} / ${CFG.max_blocks}` : '';
+}
+function paintBlocks(hover = null) {
+  const bad = new Set((S.check && S.check.errors || []).map((e) => e.block).filter((v) => v !== null && v !== undefined));
+  for (const m of blockGroup.children) {
+    const id = m.userData.id;
+    const sel = id === S.sel, isBad = bad.has(id), hov = id === hover;
+    m.material.color.set(isBad ? 0xf7b0b3 : 0xf2efe6);
+    m.material.emissive.set(hov ? 0x2d6fd0 : sel ? 0x173a6b : 0x000000);
+    m.children[0].material = sel || hov ? MAT.edgeSel : MAT.edge;
+    m.material.opacity = (S.drag && S.drag.moved && S.drag.id === id) ? 0.25 : 1;
+    m.material.transparent = m.material.opacity < 1;
+  }
+  for (const d of $$('#labels div')) d.className = bad.has(+d.dataset.id) ? 'err' : '';
+}
+
+function resize() {
+  const r = $('#view').getBoundingClientRect();
+  renderer.setSize(r.width, r.height, false);
+  camera.aspect = r.width / Math.max(r.height, 1);
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+const v3 = new THREE.Vector3();
+function frame() {
+  controls.update();
+  renderer.render(scene, camera);
+  if (S.tab === 'design' || !isMediaVisible()) {
+    const r = canvas.getBoundingClientRect();
+    for (const d of $$('#labels div')) {
+      const b = S.blocks.find((q) => q.id === +d.dataset.id);
+      if (!b) continue;
+      v3.set(b.x, b.y, hi(b)[2]).project(camera);
+      d.style.left = `${(v3.x * 0.5 + 0.5) * r.width}px`;
+      d.style.top = `${(-v3.y * 0.5 + 0.5) * r.height - 9}px`;
+      d.style.display = v3.z < 1 ? '' : 'none';
+    }
+  }
+  requestAnimationFrame(frame);
+}
+const isMediaVisible = () => $$('.media').some((m) => !m.classList.contains('hidden'));
+
+$$('#viewBar button').forEach((b) => b.addEventListener('click', () => {
+  const v = b.dataset.view;
+  controls.target.set(0, 0, 30);
+  if (v === 'top') camera.position.set(0, -1, 520);
+  else if (v === 'front') camera.position.set(0, -480, 60);
+  else camera.position.set(150, -300, 235);
+  controls.update();
+}));
+
+// ------------------------------------------------------------------ editing
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+function pick(ev, excludeId = null) {
+  const r = canvas.getBoundingClientRect();
+  ndc.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const objs = blockGroup.children.filter((m) => m.userData.id !== excludeId);
+  objs.push(plate);
+  return raycaster.intersectObjects(objs, false)[0] || null;
+}
+function specFromHit(hit, orient, yaw, ignore) {
+  const e = ext(orient, yaw);
+  let x = hit.point.x, y = hit.point.y;
+  const n = hit.face ? hit.face.normal : { x: 0, y: 0, z: 1 };
+  if (hit.object !== plate && Math.abs(n.z) < 0.5) { x += n.x * (e[0] / 2 + 0.01); y += n.y * (e[1] / 2 + 0.01); }
+  [x, y] = snapXY(orient, yaw, x, y, ignore);
+  return { orient, yaw, x, y, z: dropZ(orient, yaw, x, y, ignore) };
+}
+function pushHistory() {
+  S.history.push(JSON.stringify(S.blocks));
+  if (S.history.length > 80) S.history.shift();
+}
+function setBlocks(blocks, record = true) {
+  if (record) pushHistory();
+  S.blocks = blocks.map((b, i) => ({ id: i, orient: b.orient, yaw: +b.yaw, x: +b.x, y: +b.y, z: +b.z }));
+  if (S.sel !== null && S.sel >= S.blocks.length) S.sel = null;
+  rebuildMeshes();
+  scheduleValidate();
+}
+function setTool(orient) {
+  S.tool = orient;
+  S.sel = null;
+  $$('.tool').forEach((t) => t.classList.toggle('active', t.dataset.orient === orient));
+  if (!orient) showGhost(null);
+  paintBlocks();
+  hint();
+}
+function hint() {
+  const h = $('#viewHint');
+  if (S.tab !== 'design') { h.textContent = ''; return; }
+  h.textContent = S.tool ? `Placing “${S.tool}” blocks — click to drop, R rotates, Esc to finish`
+    : 'Left-drag: orbit · right-drag: pan · wheel: zoom · drag a block to move it';
+}
+
+let down = null;
+canvas.addEventListener('pointerdown', (ev) => {
+  if (ev.button !== 0 || S.tab !== 'design') return;
+  down = { x: ev.clientX, y: ev.clientY };
+  if (!S.tool) {
+    const hit = pick(ev);
+    if (hit && hit.object !== plate) {
+      S.sel = hit.object.userData.id;
+      S.drag = { id: S.sel, moved: false, locked: hasOnTop(S.sel) };
+      controls.enabled = false;
+      canvas.setPointerCapture(ev.pointerId);
+    }
+    paintBlocks();
+  }
+});
+canvas.addEventListener('pointermove', (ev) => {
+  if (S.tab !== 'design') return;
+  if (S.drag) {
+    if (!S.drag.moved && Math.hypot(ev.clientX - down.x, ev.clientY - down.y) > 5) {
+      if (S.drag.locked) { toast('This block carries other blocks — move those first.', true); S.drag = null; controls.enabled = true; return; }
+      S.drag.moved = true;
+      paintBlocks();
+    }
+    if (S.drag.moved) {
+      const b = S.blocks.find((q) => q.id === S.drag.id);
+      const hit = pick(ev, b.id);
+      showGhost(hit ? specFromHit(hit, b.orient, b.yaw, b.id) : null);
+    }
+  } else if (S.tool) {
+    const hit = pick(ev);
+    const full = CFG && S.blocks.length >= CFG.max_blocks;
+    showGhost(hit ? specFromHit(hit, S.tool, S.yaw, null) : null, !full);
+  }
+});
+canvas.addEventListener('pointerup', (ev) => {
+  if (ev.button !== 0 || S.tab !== 'design') return;
+  const click = down && Math.hypot(ev.clientX - down.x, ev.clientY - down.y) <= 5;
+  if (S.drag) {
+    const d = S.drag;
+    S.drag = null;
+    controls.enabled = true;
+    if (d.moved && ghostSpec) {
+      const nb = S.blocks.map((b) => (b.id === d.id ? { ...b, ...ghostSpec } : b));
+      showGhost(null);
+      setBlocks(nb);
+      S.sel = d.id;
+    }
+    showGhost(null);
+    paintBlocks();
+  } else if (S.tool && click && ghostSpec) {
+    if (S.blocks.length >= CFG.max_blocks) { toast(`Only ${CFG.max_blocks} blocks are available.`, true); return; }
+    setBlocks([...S.blocks, { ...ghostSpec }]);
+    const hit = pick(ev);
+    showGhost(hit ? specFromHit(hit, S.tool, S.yaw, null) : null);
+  } else if (!S.tool && click) {
+    const hit = pick(ev);
+    if (!hit || hit.object === plate) { S.sel = null; paintBlocks(); }
+  }
+  down = null;
+});
+canvas.addEventListener('pointerleave', () => { if (S.tool) showGhost(null); });
+
+function rotate() {
+  if (S.tool) { S.yaw = S.yaw === 90 ? 0 : 90; if (ghostSpec) showGhost({ ...ghostSpec, yaw: S.yaw, z: dropZ(S.tool, S.yaw, ghostSpec.x, ghostSpec.y, null) }); return; }
+  if (S.sel === null) { S.yaw = S.yaw === 90 ? 0 : 90; return; }
+  if (hasOnTop(S.sel)) { toast('This block carries other blocks — move those first.', true); return; }
+  const b = S.blocks.find((q) => q.id === S.sel);
+  const yaw = b.yaw === 90 ? 0 : 90;
+  const [x, y] = snapXY(b.orient, yaw, b.x, b.y, b.id);
+  const sel = S.sel;
+  setBlocks(S.blocks.map((q) => (q.id === b.id ? { ...q, yaw, x, y, z: dropZ(b.orient, yaw, x, y, b.id) } : q)));
+  S.sel = sel; paintBlocks();
+}
+function removeSel() {
+  if (S.sel === null) return;
+  if (hasOnTop(S.sel)) { toast('Remove the blocks resting on it first.', true); return; }
+  const id = S.sel;
+  S.sel = null;
+  setBlocks(S.blocks.filter((b) => b.id !== id));
+}
+function undo() {
+  if (!S.history.length) return;
+  const prev = JSON.parse(S.history.pop());
+  S.sel = null;
+  setBlocks(prev, false);
+}
+$$('.tool').forEach((t) => t.addEventListener('click', () => setTool(S.tool === t.dataset.orient ? null : t.dataset.orient)));
+$('#rotBtn').addEventListener('click', rotate);
+$('#delBtn').addEventListener('click', removeSel);
+$('#undoBtn').addEventListener('click', undo);
+$('#clearBtn').addEventListener('click', () => { S.sel = null; setBlocks([]); });
+window.addEventListener('keydown', (ev) => {
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) || S.tab !== 'design') return;
+  const k = ev.key.toLowerCase();
+  if (k === 'u') setTool('upright'); else if (k === 's') setTool('side'); else if (k === 'f') setTool('flat');
+  else if (k === 'r') rotate();
+  else if (k === 'escape') { setTool(null); S.sel = null; paintBlocks(); }
+  else if (k === 'delete' || k === 'backspace') { removeSel(); ev.preventDefault(); }
+  else if (k === 'z' && (ev.ctrlKey || ev.metaKey)) { undo(); ev.preventDefault(); }
+});
+
+// ------------------------------------------------------------------ validation / plan
+let valTimer = null, valSeq = 0;
+function scheduleValidate() { clearTimeout(valTimer); valTimer = setTimeout(validate, 120); }
+const structure = () => ({ name: S.name || '', blocks: S.blocks });
+async function validate() {
+  const seq = ++valSeq;
+  if (!S.blocks.length) { S.check = null; renderVerdict(); return; }
+  try {
+    const res = await api('/api/validate', { structure: structure() });
+    if (seq !== valSeq) return;
+    S.check = res;
+  } catch (e) { S.check = { ok: false, errors: [{ block: null, msg: String(e.message) }], warnings: [] }; }
+  renderVerdict();
+}
+const MODE = { upright: 'top-down pick', side: 'side pick + flip', flat: 'knock down + pinch' };
+function renderVerdict() {
+  const v = $('#verdict'), pl = $('#planList');
+  pl.innerHTML = '';
+  const c = S.check;
+  if (!c) { v.className = 'verdict'; v.innerHTML = '<span class="muted">Add blocks, pick a preset or generate a structure.</span>'; paintBlocks(); return; }
+  if (c.ok) {
+    v.className = 'verdict ok';
+    const warn = (c.warnings || []).map((w) => `<li>${w.msg}</li>`).join('');
+    v.innerHTML = `<div class="t">✓ Buildable</div>${c.rules.count} blocks · ${c.rules.height_mm.toFixed(0)} mm tall · stable at every stage (physics check).` + (warn ? `<ul>${warn}</ul>` : '');
+    for (const st of c.plan) {
+      const li = document.createElement('li');
+      li.innerHTML = `<span class="o">#${st.block} ${st.orient}</span><span class="m">${MODE[st.orient]}</span>`;
+      li.addEventListener('mouseenter', () => paintBlocks(st.block));
+      li.addEventListener('mouseleave', () => paintBlocks());
+      pl.appendChild(li);
+    }
+  } else {
+    v.className = 'verdict bad';
+    v.innerHTML = `<div class="t">✗ Not buildable yet</div><ul>${c.errors.slice(0, 6).map((e) => `<li>${e.msg}</li>`).join('')}</ul>`;
+  }
+  paintBlocks();
+}
+
+// ------------------------------------------------------------------ presets / generate / files
+async function loadPreset(id) {
+  try { const s = await api(`/api/preset/${id}`); S.name = s.name; S.sel = null; setTool(null); setBlocks(s.blocks); } catch (e) { toast(e.message, true); }
+}
+$('#randBtn').addEventListener('click', async () => {
+  const b = $('#randBtn'); b.disabled = true;
+  try {
+    const n = $('#randN').value ? +$('#randN').value : null;
+    const r = await api('/api/random', { n, seed: Math.floor(Math.random() * 1e9) });
+    S.name = 'Random'; S.sel = null; setTool(null); setBlocks(r.structure.blocks);
+  } catch (e) { toast(e.message, true); }
+  b.disabled = false;
+});
+$('#agentBtn').addEventListener('click', async () => {
+  const b = $('#agentBtn'); b.disabled = true; b.textContent = '✨ thinking…';
+  $('#agentNote').textContent = '';
+  try {
+    const r = await api('/api/agent', { prompt: $('#agentPrompt').value, api_key: $('#agentKey').value });
+    (r.log || []).forEach((l) => logLine('[agent] ' + l));
+    if (!r.ok) { toast(r.error, true, 7000); $('#agentNote').textContent = r.error; } else {
+      S.name = r.structure.name; S.sel = null; setTool(null); setBlocks(r.structure.blocks);
+      $('#agentNote').textContent = `“${r.structure.name}” — ${r.info.note || ''} (${r.info.model}, ${r.info.rounds} round${r.info.rounds > 1 ? 's' : ''})`;
+      $('#agentKey').classList.add('hidden');
+    }
+  } catch (e) { toast(e.message, true, 7000); }
+  b.disabled = false; b.textContent = '✨ Agent design';
+});
+$('#saveBtn').addEventListener('click', () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(structure(), null, 1)], { type: 'application/json' }));
+  a.download = `${(S.name || 'structure').replace(/\W+/g, '_')}.json`;
+  a.click();
+});
+$('#loadBtn').addEventListener('click', () => $('#fileIn').click());
+$('#fileIn').addEventListener('change', async (ev) => {
+  const f = ev.target.files[0];
+  if (!f) return;
+  try { const s = JSON.parse(await f.text()); S.name = s.name || ''; setBlocks(s.blocks); } catch (e) { toast('Could not read that file.', true); }
+  ev.target.value = '';
+});
+
+// ------------------------------------------------------------------ tabs
+function setTab(tab) {
+  S.tab = tab;
+  $$('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  $$('.tab').forEach((t) => t.classList.toggle('hidden', t.id !== `tab-${tab}`));
+  updateView();
+  hint();
+  if (tab === 'robot') refreshStatus();
+}
+function updateView() {
+  const sim = S.tab === 'sim', rob = S.tab === 'robot';
+  const simRunning = S.jobKind === 'sim' && S.jobState === 'running';
+  $('#simStream').classList.toggle('hidden', !(sim && simRunning));
+  $('#simVideo').classList.toggle('hidden', !(sim && !simRunning && S.simVideo));
+  $('#camStream').classList.toggle('hidden', !(rob && S.connected));
+  const media = isMediaVisible();
+  $('#labels').classList.toggle('hidden', media);
+  $('#viewBar').classList.toggle('hidden', media);
+  if (!$('#simVideo').classList.contains('hidden')) $('#simVideo').play().catch(() => {});
+  else $('#simVideo').pause();
+}
+$$('#tabs button').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
+$('#toSimBtn').addEventListener('click', () => { if (!S.check || !S.check.ok) { toast('Make the structure buildable first.', true); return; } setTab('sim'); });
+$('#toRobotBtn').addEventListener('click', () => setTab('robot'));
+
+// ------------------------------------------------------------------ simulation
+$('#simSpeed').addEventListener('input', () => { $('#simSpeedLbl').textContent = `${$('#simSpeed').value}%`; });
+async function startSim(twin = false) {
+  if (!S.check || !S.check.ok) { toast('The structure is not buildable.', true); setTab('design'); return; }
+  try {
+    S.simVideo = null;
+    $('#simResult').innerHTML = ''; $('#simSteps').innerHTML = ''; $('#toRobotBtn').classList.add('hidden');
+    await api('/api/sim/start', { structure: structure(), speed: +$('#simSpeed').value / 100, seed: +$('#simSeed').value,
+      blocks: +$('#simBlocks').value, source: twin || $('#simTwin').checked ? 'scan' : 'random' });
+    S.jobKind = 'sim'; S.jobState = 'running';
+    $('#simStream').src = `/api/stream/sim?t=${Date.now()}`;
+    updateView();
+    pollJob();
+  } catch (e) { toast(e.message, true, 6000); }
+}
+$('#simRun').addEventListener('click', () => startSim(false));
+
+function renderSteps(el, steps, cur) {
+  el.innerHTML = '';
+  (steps || []).forEach((st) => {
+    const li = document.createElement('li');
+    li.className = st.state || '';
+    const t = st.info ? `${st.info.robot_s}s` : '';
+    li.innerHTML = `<span class="o">#${st.block} ${st.orient}</span><span class="m">${MODE[st.orient]}</span><span class="muted">${t}</span>`;
+    el.appendChild(li);
+  });
+}
+function updateSim(j) {
+  const st = $('#simStatus');
+  const p = j.progress || {};
+  if (j.state === 'running') {
+    st.className = 'verdict run';
+    const stage = p.steps ? `step ${Math.min((p.current ?? 0) + 1, p.steps.length)} / ${p.steps.length}${p.phase ? ' · ' + p.phase : ''}` : (p.stage || 'starting');
+    st.innerHTML = `<div class="t">Simulating… ${stage}</div>`;
+  }
+  renderSteps($('#simSteps'), p.steps, p.current);
+}
+function finishSim(j) {
+  const st = $('#simStatus');
+  const r = j.result;
+  if (r && r.ok) {
+    st.className = 'verdict ok';
+    st.innerHTML = `<div class="t">✓ Simulation succeeded</div>${r.placement.length} blocks placed · robot time ${r.report.robot_time.toFixed(0)} s` + (r.twin ? ' · digital twin of the real table' : '');
+    $('#toRobotBtn').classList.remove('hidden');
+  } else {
+    st.className = 'verdict bad';
+    st.innerHTML = `<div class="t">✗ ${j.state === 'stopped' ? 'Stopped' : 'Simulation failed'}</div>${j.error || (r && r.report && r.report.error) || ''}`;
+  }
+  if (r && r.placement && r.placement.length) {
+    $('#simResult').innerHTML = '<table class="res"><tr><th>block</th><th>position error</th><th>angle error</th></tr>' +
+      r.placement.map((e) => `<tr><td>#${e.block}</td><td>${e.pos_mm === null ? '–' : e.pos_mm.toFixed(2) + ' mm'}</td><td>${e.ang_deg === null ? '–' : e.ang_deg.toFixed(2) + '°'}</td></tr>`).join('') + '</table>';
+  }
+  if (r && r.video) { S.simVideo = r.video; $('#simVideo').src = `${r.video}?t=${Date.now()}`; }
+  updateView();
+}
+
+// ------------------------------------------------------------------ jobs / log
+let pollTimer = null;
+function pollJob() { if (!pollTimer) pollTimer = setInterval(tickJob, 400); tickJob(); }
+async function tickJob() {
+  let j;
+  try { j = await api(`/api/job?since=${S.logNext}`); } catch (e) { return; }
+  if (j.state === 'idle') { clearInterval(pollTimer); pollTimer = null; return; }
+  if (j.id !== S.jobId) { S.jobId = j.id; S.logNext = 0; logLine(`── ${j.title} ──`, 'g'); return tickJob(); }
+  for (const l of j.log) logLine(`${String(l.t.toFixed(1)).padStart(6)}s  ${l.text}`, /ERROR|FAILED/.test(l.text) ? 'e' : '');
+  S.logNext = j.log_next;
+  const was = S.jobState;
+  S.jobKind = j.kind; S.jobState = j.state;
+  const chip = $('#jobChip');
+  chip.classList.remove('hidden');
+  chip.className = 'chip ' + (j.state === 'running' ? 'run' : j.state === 'done' ? 'ok' : 'bad');
+  chip.textContent = `${j.title}: ${j.state}${j.state === 'running' ? ` (${j.elapsed.toFixed(0)} s)` : ''}`;
+  $('#stopBtn').classList.toggle('hidden', j.state !== 'running');
+  $('#logState').textContent = j.state === 'running' ? `· ${j.title}` : '';
+  if (j.kind === 'sim') updateSim(j);
+  if (j.kind === 'real') updateReal(j);
+  if (j.kind === 'calib' && j.state === 'running') {
+    const p = j.progress || {};
+    $('#calibInfo').textContent = p.total ? `moving… view ${Math.min((p.done || 0) + 1, p.total)} / ${p.total}` : 'starting…';
+  }
+  if (j.state !== 'running') {
+    clearInterval(pollTimer); pollTimer = null;
+    if (was === 'running' || j.result || j.error) {
+      if (j.kind === 'sim') finishSim(j);
+      if (j.kind === 'real') finishReal(j);
+      if (j.kind === 'calib') { $('#calibInfo').textContent = j.result ? `done: reprojection ${j.result.rms_px.toFixed(2)} px, spread ${j.result.spread_mm.toFixed(2)} mm, ${j.result.views} views` : `failed: ${j.error}`; if (j.error) toast(j.error, true, 8000); }
+      if (j.kind === 'scan') { if (j.error) toast(j.error, true, 8000); }
+      refreshStatus();
+    }
+    updateView();
+  }
+}
+$('#stopBtn').addEventListener('click', async () => { try { await api('/api/stop', {}); toast('Stop requested.'); } catch (e) { toast(e.message, true); } });
+
+// ------------------------------------------------------------------ real robot
+async function act(path, body, okMsg) {
+  try { const r = await api(path, body); if (okMsg) toast(okMsg); if (r && r.connected !== undefined) renderStatus(r); return r; } catch (e) { toast(e.message, true, 8000); logLine('ERROR: ' + e.message, 'e'); return null; }
+}
+async function refreshStatus() {
+  try { renderStatus(await api('/api/real/status')); } catch (e) { /* server down */ }
+}
+function tick(id, state) { const t = $(`#tk-${id}`); if (t) t.className = 'tick' + (state ? ` ${state}` : ''); }
+function renderStatus(st) {
+  S.status = st;
+  S.connected = !!st.connected;
+  const done = (st.calibration && st.calibration.done) || {};
+  const info = (st.calibration && st.calibration.info) || {};
+  const b = st.bridge || {};
+  const chips = [];
+  const chip = (ok, text) => chips.push(`<span class="chip ${ok ? 'ok' : 'bad'}">${ok ? '✓' : '✗'} ${text}</span>`);
+  if (!st.ros) chips.push('<span class="chip bad">ROS 2 not found in this terminal</span>');
+  if (st.connected) {
+    if (b.ok === false) chip(false, b.error || 'bridge error');
+    else {
+      chip(b.joint_age !== null && b.joint_age < 1, 'joint states');
+      chip(!!b.controller, 'trajectory controller');
+      chip(b.program_running !== false, b.program_running === null ? 'robot program (unknown)' : 'robot program running');
+      chip(b.color_age !== null && b.color_age < 2, 'colour image');
+      chip(b.depth_age !== null && b.depth_age < 2, b.depth_aligned ? 'aligned depth' : 'depth (not aligned)');
+      chip(!!b.gripper, 'gripper service');
+    }
+  }
+  $('#connChips').innerHTML = chips.join('');
+  $('#connectBtn').textContent = st.connected ? 'Reconnect' : 'Connect';
+  const healthy = st.connected && b.ok !== false && b.joint_age !== null && b.joint_age < 1 && b.controller && b.color_age !== null;
+  tick('connect', healthy ? 'ok' : st.connected ? 'warn' : '');
+  tick('gripper', done.gripper_axis ? 'ok' : done.gripper ? 'warn' : '');
+  tick('observe', done.observe ? 'ok' : '');
+  tick('handeye', done.handeye ? 'ok' : '');
+  tick('touch', done.touch ? 'ok' : '');
+  tick('work', done.workspace ? 'ok' : done.table ? 'warn' : '');
+  const pill = $('#gripState');
+  pill.textContent = st.gripper_closed ? 'closed' : 'open';
+  pill.classList.toggle('closed', !!st.gripper_closed);
+  if (!S.geomFilled && st.gripper) {
+    $('#g_open').value = (st.gripper.open_width * 1000).toFixed(1);
+    $('#g_thick').value = (st.gripper.finger_thickness * 1000).toFixed(1);
+    $('#g_width').value = (st.gripper.finger_width * 1000).toFixed(1);
+    $('#g_len').value = (st.gripper.finger_length * 1000).toFixed(1);
+    S.geomFilled = true;
+  }
+  if (info.handeye && !/moving|starting/.test($('#calibInfo').textContent)) {
+    $('#calibInfo').textContent = `calibrated: reprojection ${info.handeye.rms_px.toFixed(2)} px, spread ${info.handeye.spread_mm.toFixed(2)} mm (${info.handeye.views} views, tag ${info.handeye.tag.size ? (info.handeye.tag.size * 1000).toFixed(0) + ' mm' : ''})`;
+  }
+  if (info.touch) $('#touchInfo').textContent = `gripper length flange → fingertip: ${info.touch.gripper_length_mm.toFixed(1)} mm`;
+  const ws = st.workspace;
+  if (ws) {
+    const f = (c) => `(${c[0].toFixed(3)}, ${c[1].toFixed(3)})`;
+    $('#workInfo').innerHTML = `build ${f(ws.build.center)} · supply ${f(ws.supply.center)} · table z ${(ws.table_z * 1000).toFixed(1)} mm` +
+      ((st.warnings || []).length ? `<br><span style="color:var(--warn)">${st.warnings.join('<br>')}</span>` : '');
+  }
+  if (st.scan) {
+    $('#scanInfo').textContent = `${st.scan.count} blocks found (${st.scan.detections.filter((d) => d.orient === 'upright').length} upright) · ${st.scan.age.toFixed(0)} s ago`;
+    $('#twinRow').classList.remove('hidden');
+  }
+  $('#realSpeed').max = Math.round((st.max_speed || 0.6) * 100);
+  if (st.connected && !$('#camStream').src.includes('/api/stream/camera')) $('#camStream').src = `/api/stream/camera?t=${Date.now()}`;
+  updateView();
+}
+$('#connectBtn').addEventListener('click', async () => {
+  const b = $('#connectBtn'); b.disabled = true; b.textContent = 'Connecting…';
+  const r = await act('/api/real/connect', {});
+  if (r) { $('#camStream').src = `/api/stream/camera?t=${Date.now()}`; if (r.fk_check_mm !== null && r.fk_check_mm !== undefined) logLine(`kinematics check vs TF: ${r.fk_check_mm.toFixed(2)} mm`, r.fk_check_mm < 2 ? 'g' : 'e'); }
+  b.disabled = false; refreshStatus();
+});
+$('#gripToggle').addEventListener('click', () => act('/api/real/gripper', { action: 'toggle' }));
+$('#gripState').addEventListener('click', () => act('/api/real/gripper', { action: 'set', closed: !(S.status && S.status.gripper_closed) }));
+$('#gripSave').addEventListener('click', () => act('/api/real/gripper', { action: 'geometry', open_width_mm: +$('#g_open').value,
+  finger_thickness_mm: +$('#g_thick').value, finger_width_mm: +$('#g_width').value, finger_length_mm: +$('#g_len').value }, 'Gripper geometry saved.'));
+$('#alignBtn').addEventListener('click', async () => { if (await act('/api/real/gripper', { action: 'align' })) $('#alignAsk').classList.remove('hidden'); });
+$('#alignYes').addEventListener('click', async () => { await act('/api/real/gripper', { action: 'axis_ok' }, 'Finger direction confirmed.'); $('#alignAsk').classList.add('hidden'); });
+$('#alignNo').addEventListener('click', async () => { await act('/api/real/gripper', { action: 'rotate90' }, 'Closing axis rotated by 90°. Press “Check finger direction” again to verify.'); $('#alignAsk').classList.add('hidden'); });
+$('#obsSave').addEventListener('click', () => act('/api/real/observe', { action: 'save' }, 'Observe pose saved.'));
+$('#obsGo').addEventListener('click', () => act('/api/real/observe', { action: 'goto' }));
+$('#calibBtn').addEventListener('click', async () => {
+  const body = $('#tagSize').value ? { tag_size_mm: +$('#tagSize').value } : {};
+  if (await act('/api/real/calib/handeye', body)) { $('#calibInfo').textContent = 'starting…'; pollJob(); }
+});
+$('#tApproach').addEventListener('click', async () => { const r = await act('/api/real/calib/touch', { action: 'approach' }); if (r) toast(r.msg, false, 6000); });
+$$('.jog button').forEach((b) => b.addEventListener('click', () => act('/api/real/calib/touch', { action: 'jog', dz_mm: +b.dataset.dz })));
+$('#tSet').addEventListener('click', async () => { const r = await act('/api/real/calib/touch', { action: 'set' }); if (r) { toast(`Gripper length ${r.gripper_length_mm.toFixed(1)} mm saved.`); refreshStatus(); } });
+$('#areaDefault').addEventListener('click', () => act('/api/real/workspace', { action: 'default' }, 'Areas reset around the camera view.'));
+$('#camStream').addEventListener('click', async (ev) => {
+  const img = ev.currentTarget;
+  if (!img.naturalWidth) return;
+  const r = img.getBoundingClientRect();
+  const sc = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
+  const w = img.naturalWidth * sc, h = img.naturalHeight * sc;
+  const u = (ev.clientX - r.left - (r.width - w) / 2) / w, v = (ev.clientY - r.top - (r.height - h) / 2) / h;
+  if (u < 0 || u > 1 || v < 0 || v > 1) return;
+  const target = document.querySelector('input[name=area]:checked').value;
+  const res = await act('/api/real/workspace', { action: 'click', target, u, v }, `${target} area moved.`);
+  if (res && res.warnings && res.warnings.length) toast(res.warnings.join(' · '), true, 7000);
+});
+$('#scanBtn').addEventListener('click', async () => { if (await act('/api/real/scan', {})) pollJob(); });
+$('#twinBtn').addEventListener('click', () => {
+  if (!S.status || !S.status.scan) { toast('Scan the table first.', true); return; }
+  $('#simTwin').checked = true; setTab('sim'); startSim(true);
+});
+$('#realSpeed').addEventListener('input', () => { $('#realSpeedLbl').textContent = `${$('#realSpeed').value}%`; });
+$('#execBtn').addEventListener('click', async () => {
+  if (!S.check || !S.check.ok) { toast('The structure is not buildable.', true); return; }
+  if (!window.confirm('The real robot will start moving.\n\n• supply blocks upright, build plate empty\n• nobody inside the workspace\n• one hand on the E-stop\n\nStart?')) return;
+  $('#realResult').innerHTML = '';
+  if (await act('/api/real/execute', { structure: structure(), speed: +$('#realSpeed').value / 100, verify: $('#realVerify').checked })) pollJob();
+});
+function updateReal(j) { renderSteps($('#realSteps'), (j.progress || {}).steps, (j.progress || {}).current); }
+function finishReal(j) {
+  const ok = j.result && j.result.ok;
+  $('#realResult').innerHTML = `<div class="verdict ${ok ? 'ok' : 'bad'}"><div class="t">${ok ? '✓ Structure built' : '✗ ' + (j.state === 'stopped' ? 'Stopped' : 'Failed')}</div>${ok ? `robot time ${j.result.report.robot_time.toFixed(0)} s` : (j.error || '')}</div>`;
+}
+setInterval(() => { if (S.tab === 'robot' && S.connected && S.jobState !== 'running') refreshStatus(); }, 2500);
+
+// ------------------------------------------------------------------ boot
+(async function boot() {
+  try {
+    CFG = await api('/api/config');
+  } catch (e) { toast('Cannot reach the server.', true, 10000); return; }
+  DIM = CFG.block_mm; PLATE = CFG.build_size_mm;
+  buildPlate();
+  resize();
+  frame();
+  const pr = $('#presets');
+  for (const p of CFG.presets) {
+    const b = document.createElement('button');
+    b.textContent = `${p.title} (${p.count})`;
+    b.addEventListener('click', () => loadPreset(p.id));
+    pr.appendChild(b);
+  }
+  if (CFG.llm) $('#agentKey').classList.add('hidden');
+  $('#simSpeed').value = Math.round(CFG.motion.speed * 100); $('#simSpeedLbl').textContent = `${$('#simSpeed').value}%`;
+  $('#simBlocks').value = CFG.max_blocks;
+  logLine(`ready · OpenGL backend: ${CFG.gl || 'n/a'} · ROS 2: ${CFG.ros ? 'found' : 'not found (simulation only)'} · robot: ${CFG.robot_name}`);
+  hint(); renderVerdict();
+  await loadPreset('bridge');
+  S.history = [];
+  if (CFG.connected) refreshStatus();
+  pollJob();
+})();

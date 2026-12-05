@@ -1,0 +1,80 @@
+"""One background job at a time (simulation rollout, calibration, real execution) with a pollable log."""
+from __future__ import annotations
+
+import threading
+import time
+import traceback
+
+
+class Job:
+    def __init__(self, kind: str, title: str = ""):
+        self.id = f"{time.strftime('%Y%m%d_%H%M%S')}_{kind}"
+        self.kind = kind
+        self.title = title or kind
+        self.state = "running"            # running | done | failed | stopped
+        self.error = ""
+        self.started = time.time()
+        self.ended: float | None = None
+        self.stop_event = threading.Event()
+        self.progress: dict = {}
+        self.result: dict | None = None
+        self._log: list[tuple[int, float, str]] = []
+        self._lock = threading.Lock()
+        self.thread: threading.Thread | None = None
+
+    def log(self, text: str):
+        with self._lock:
+            self._log.append((len(self._log), time.time() - self.started, str(text)))
+        print(f"[{self.kind}] {text}", flush=True)
+
+    def set(self, **kw):
+        with self._lock:
+            self.progress.update(kw)
+
+    def snapshot(self, since: int = 0) -> dict:
+        with self._lock:
+            return {
+                "id": self.id, "kind": self.kind, "title": self.title, "state": self.state, "error": self.error,
+                "elapsed": (self.ended or time.time()) - self.started, "progress": dict(self.progress),
+                "result": self.result, "log": [{"i": i, "t": round(t, 1), "text": s} for i, t, s in self._log[since:]],
+                "log_next": len(self._log),
+            }
+
+
+class Jobs:
+    def __init__(self):
+        self.current: Job | None = None
+        self._lock = threading.Lock()
+
+    def busy(self) -> bool:
+        return self.current is not None and self.current.state == "running"
+
+    def start(self, kind: str, fn, title: str = "") -> Job:
+        with self._lock:
+            if self.busy():
+                raise RuntimeError(f"'{self.current.title}' is still running - stop it first")
+            job = Job(kind, title)
+            self.current = job
+
+        def run():
+            try:
+                fn(job)
+                if job.state == "running":
+                    job.state = "stopped" if job.stop_event.is_set() else "done"
+            except Exception as e:                      # noqa: BLE001 - report everything to the UI
+                job.error = str(e) or e.__class__.__name__
+                job.state = "stopped" if job.stop_event.is_set() else "failed"
+                job.log(f"ERROR: {job.error}")
+                traceback.print_exc()
+            finally:
+                job.ended = time.time()
+
+        job.thread = threading.Thread(target=run, name=f"job-{kind}", daemon=True)
+        job.thread.start()
+        return job
+
+    def stop(self):
+        job = self.current
+        if job is not None and job.state == "running":
+            job.stop_event.set()
+            job.log("stop requested")

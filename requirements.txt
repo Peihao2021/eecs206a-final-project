@@ -1,0 +1,9 @@
+numpy<2.3
+mujoco>=3.2,<4
+opencv-contrib-python-headless>=4.8,<5
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pyyaml
+pillow
+imageio
+imageio-ffmpeg

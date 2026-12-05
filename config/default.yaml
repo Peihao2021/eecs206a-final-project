@@ -1,0 +1,121 @@
+# ---------------------------------------------------------------------------------------------
+# Domino assembly - default configuration.  All lengths in metres, angles in degrees.
+# Per-robot calibration results are written to  calibration/<robot>.json  and override the
+# `gripper`, `camera`, `workspace` entries below, so you normally never edit this file by hand.
+# ---------------------------------------------------------------------------------------------
+
+block:
+  L: 0.050            # measured from assets/domino.stl  (50 x 25 x 10 mm)
+  W: 0.025
+  T: 0.010
+  mass: 0.008         # ~8 g white PLA
+  friction: 0.40
+  max_count: 10       # how many physical blocks we own
+
+# Robotiq Hand-E on the UR7e flange.  Only an open/close toggle is available in the lab
+# (/toggle_gripper), so every grasp is "fully open (50 mm) -> close until contact".
+gripper:
+  body_radius: 0.0375
+  body_length: 0.114        # flange -> bottom face of the gripper body
+  finger_length: 0.041      # how far the fingers stick out below the body
+  finger_thickness: 0.014   # along the closing direction
+  finger_width: 0.022       # across the closing direction
+  open_width: 0.050         # gap between the fingers when open
+  closed_width: 0.000       # gap when closed on nothing
+  closing_axis_deg: 0.0     # heading of the closing axis about the tool z axis, 0 = flange +y
+  tcp_z_trim: 0.0           # extra flange->fingertip length found by the table touch-off
+  toggle_time: 0.9          # seconds to wait after a toggle
+  sim_force: 40.0
+
+# Wrist RGB-D camera (RealSense).  `mount` is T_flange_camera (OpenCV optical frame: z forward,
+# x right, y down).  It is only a starting guess - the hand-eye calibration replaces it.
+camera:
+  width: 640
+  height: 480
+  fx: 615.0
+  fy: 615.0
+  cx: 320.0
+  cy: 240.0
+  mount:
+    xyz: [0.0, -0.085, 0.030]
+    rpy: [0.0, 0.0, 0.0]
+  depth_min: 0.12
+  depth_max: 1.20
+
+robot:
+  joint_names: [shoulder_pan_joint, shoulder_lift_joint, elbow_joint, wrist_1_joint, wrist_2_joint, wrist_3_joint]
+  # UR7e shares the UR5e kinematics (850 mm reach)
+  dh:
+    d: [0.1625, 0.0, 0.0, 0.1333, 0.0997, 0.0996]
+    a: [0.0, -0.425, -0.3922, 0.0, 0.0, 0.0]
+    alpha: [90, 0, 0, 90, -90, 0]
+  vmax: [1.6, 1.6, 2.0, 2.4, 2.4, 2.8]      # rad/s at speed 100 %
+  amax: [3.0, 3.0, 4.0, 5.0, 5.0, 6.0]      # rad/s^2 at speed 100 %
+  seed_q: [0.0, -90, 90, -90, -90, 0]       # elbow-up posture used to pick the IK branch (degrees)
+  joint_window: [2.6, 1.5, 1.6, 2.6, 1.3, 6.2]   # planner may leave seed_q by at most this [rad]
+
+# Everything below is expressed in the robot `base_link` frame (same as `tf2_echo base_link ...`).
+workspace:
+  table_z: 0.0                 # height of the table top
+  observe_height: 0.42         # camera height above the table for scans
+  build:
+    center: [0.50, 0.18]
+    yaw_deg: 90.0              # heading of the design grid x axis (design +y points towards the robot)
+    size: [0.24, 0.20]         # designer build plate (x, y)
+  supply:
+    center: [0.50, -0.18]
+    yaw_deg: 90.0
+    size: [0.26, 0.30]
+  keepout_radius: 0.22         # the table collision model starts this far from the base axis
+
+motion:
+  speed: 0.5                   # 0..1 scale on vmax / amax
+  tcp_speed_fine: 0.06         # m/s for approach / place / push moves
+  tcp_speed_carry: 0.25        # m/s cap while a block is in the hand
+  clearance: 0.004             # min distance to obstacles for transfer motions
+  travel_height: 0.13          # fingertip height above the table for transfers
+  pregrasp_up: 0.035           # hover above a block before descending
+  lift: 0.07
+  upright_grasp_depth: 0.022   # how deep the fingertips go below the top of an upright block
+  side_insert: 0.015          # finger insertion past the near face for the side grasp
+  side_tilts_deg: [25, 35, 18, 45]
+  side_heights: [0.034, 0.030, 0.038]
+  flat_tip_clearance: 0.0025   # fingertip height above the surface when pinching a flat block
+  place_drop: 0.0010           # release this far above the support
+  push_height: 0.040
+  push_standoff: 0.012
+  push_travel: 0.030
+  settle: 0.35
+
+perception:
+  cell: 0.001                  # height-map resolution
+  h_tol: 0.007
+  min_fill: 0.45
+  max_fill: 2.2
+  depth_noise: 0.0008          # sim only: gaussian sigma at 0.4 m
+  edge_dropout: 1              # sim only: invalidate this many pixels around depth edges
+
+sim:
+  timestep: 0.002
+  video_fps: 30
+  video_size: [1280, 720]
+  video_speedup: 3.0
+  supply_seed: 7
+
+real:
+  bridge_port: 5760
+  controller_action: /scaled_joint_trajectory_controller/follow_joint_trajectory
+  joint_states: /joint_states
+  gripper_service: /toggle_gripper
+  color_topic: auto
+  depth_topic: auto
+  info_topic: auto
+  wrench_topic: /force_torque_sensor_broadcaster/wrench
+  base_frame: base_link
+  tool_frame: wrist_3_link
+  max_speed: 0.6               # hard cap on motion.speed for the real robot
+  camera_launch: >-
+    ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true
+    rgb_camera.color_profile:=640x480x30 depth_module.depth_profile:=640x480x30
+    pointcloud.enable:=false
+  robot_launch: ros2 run ur7e_utils enable_comms

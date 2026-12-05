@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Domino Builder · UR7e</title>
+<link rel="stylesheet" href="style.css">
+<script type="importmap">{"imports": {"three": "./vendor/three.module.min.js"}}</script>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo">▮▬</span> Domino Builder <small>UR7e · Hand-E · wrist RGB-D</small></div>
+  <nav id="tabs">
+    <button data-tab="design" class="active"><b>1</b> Design</button>
+    <button data-tab="sim"><b>2</b> Simulate</button>
+    <button data-tab="robot"><b>3</b> Real robot</button>
+  </nav>
+  <div class="right">
+    <span id="jobChip" class="chip hidden"></span>
+    <button id="stopBtn" class="danger hidden" title="Stop the running job (the robot holds its position)">■ STOP</button>
+  </div>
+</header>
+
+<main>
+  <section id="view">
+    <canvas id="three"></canvas>
+    <div id="labels"></div>
+    <img id="simStream" class="media hidden" alt="simulation">
+    <video id="simVideo" class="media hidden" controls loop muted playsinline></video>
+    <img id="camStream" class="media hidden" alt="wrist camera">
+    <div id="viewHint" class="hint"></div>
+    <div id="viewBar">
+      <button data-view="iso">3D</button><button data-view="top">Top</button><button data-view="front">Front</button>
+    </div>
+    <div id="toast" class="hidden"></div>
+  </section>
+
+  <aside id="panel">
+    <!-- ================================ DESIGN ================================ -->
+    <div class="tab" id="tab-design">
+      <h3>Add a block <span class="muted" id="countLbl"></span></h3>
+      <div class="tools">
+        <button class="tool" data-orient="upright" title="U"><svg viewBox="0 0 40 40"><path d="M14 8h9l4 3v22l-4-3h-9z M23 8v22 M14 30h9" /></svg>Upright<kbd>U</kbd></button>
+        <button class="tool" data-orient="side" title="S"><svg viewBox="0 0 40 40"><path d="M5 16h24l4 3v11l-4-3H5z M29 16v11 M5 27h24"/></svg>On edge<kbd>S</kbd></button>
+        <button class="tool" data-orient="flat" title="F"><svg viewBox="0 0 40 40"><path d="M4 22l10-7h20l-10 7z M4 22v5h20l10-7v-5 M24 22v5"/></svg>Flat<kbd>F</kbd></button>
+      </div>
+      <div class="row">
+        <button id="rotBtn" title="R">⟳ Rotate 90° <kbd>R</kbd></button>
+        <button id="delBtn" title="Delete">🗑 Delete <kbd>Del</kbd></button>
+        <button id="undoBtn" title="Ctrl+Z">↶ Undo</button>
+        <button id="clearBtn">Clear</button>
+      </div>
+      <p class="muted small">Click a tool, then click on the plate or on top of blocks. Drag blocks to move them. Blocks snap to a 5 mm grid and to the edges / centres of their neighbours.</p>
+
+      <div id="verdict" class="verdict"></div>
+      <ol id="planList" class="plan"></ol>
+
+      <h3>Presets</h3>
+      <div id="presets" class="grid3"></div>
+
+      <h3>Generate</h3>
+      <div class="row">
+        <button id="randBtn">🎲 Random structure</button>
+        <select id="randN"><option value="">auto size</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option><option>10</option></select>
+      </div>
+      <textarea id="agentPrompt" rows="2" placeholder="Ask the agent: e.g. “a castle gate with two towers”"></textarea>
+      <div class="row">
+        <button id="agentBtn">✨ Agent design</button>
+        <input id="agentKey" type="password" placeholder="OpenAI key (memory only)" autocomplete="off">
+      </div>
+      <div id="agentNote" class="muted small"></div>
+
+      <div class="row">
+        <button id="saveBtn">Save JSON</button>
+        <button id="loadBtn">Load JSON</button>
+        <input type="file" id="fileIn" accept=".json" class="hidden">
+      </div>
+      <button id="toSimBtn" class="primary big">Simulate this structure ▶</button>
+    </div>
+
+    <!-- ================================ SIM ================================ -->
+    <div class="tab hidden" id="tab-sim">
+      <h3>Simulation rollout</h3>
+      <p class="muted small">The same perception → planning → execution code that drives the real arm runs here against a MuJoCo physics twin (UR7e + Hand-E + wrist depth camera).</p>
+      <label>Speed <span id="simSpeedLbl">50%</span><input type="range" id="simSpeed" min="20" max="100" step="5" value="50"></label>
+      <div class="row">
+        <label class="inl">Supply blocks <input type="number" id="simBlocks" min="1" max="12" value="10"></label>
+        <label class="inl">Layout seed <input type="number" id="simSeed" value="7"></label>
+      </div>
+      <label class="check hidden" id="twinRow"><input type="checkbox" id="simTwin"> use the blocks scanned on the real table (digital twin)</label>
+      <div class="row">
+        <button id="simRun" class="primary big">▶ Run simulation</button>
+      </div>
+      <div id="simStatus" class="verdict"></div>
+      <ol id="simSteps" class="plan"></ol>
+      <div id="simResult"></div>
+      <button id="toRobotBtn" class="primary big hidden">Continue to the real robot ▶</button>
+    </div>
+
+    <!-- ================================ ROBOT ================================ -->
+    <div class="tab hidden" id="tab-robot">
+      <div class="sec" id="sec-connect">
+        <h3><span class="tick" id="tk-connect"></span>1 · Connect</h3>
+        <p class="muted small">In two terminals (inside <code>distrobox enter ros2</code>):<br>
+          <code>ros2 run ur7e_utils enable_comms</code><br>
+          <code id="camCmd">ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true</code></p>
+        <button id="connectBtn" class="primary">Connect</button>
+        <div id="connChips" class="chips"></div>
+      </div>
+
+      <div class="sec" id="sec-gripper">
+        <h3><span class="tick" id="tk-gripper"></span>2 · Gripper</h3>
+        <div class="row">
+          <button id="gripToggle">Toggle gripper</button>
+          <span class="muted small">software thinks it is</span>
+          <button id="gripState" class="pill">open</button>
+        </div>
+        <p class="muted small">If that is wrong, click the pill to correct it (the lab gripper is only a toggle).</p>
+        <details><summary>Finger geometry (measure once with a ruler)</summary>
+          <div class="grid2">
+            <label>open gap [mm]<input type="number" id="g_open" step="0.5"></label>
+            <label>finger thickness [mm]<input type="number" id="g_thick" step="0.5"></label>
+            <label>finger width [mm]<input type="number" id="g_width" step="0.5"></label>
+            <label>finger length [mm]<input type="number" id="g_len" step="0.5"></label>
+          </div>
+          <button id="gripSave">Save geometry</button>
+        </details>
+        <div class="row"><button id="alignBtn">Check finger direction</button></div>
+        <div id="alignAsk" class="ask hidden">Do the two fingers now line up with the line from the gripper to the robot base (one finger nearer the base, one farther)?
+          <div class="row"><button id="alignYes">Yes</button><button id="alignNo">No, they are across it</button></div></div>
+      </div>
+
+      <div class="sec" id="sec-observe">
+        <h3><span class="tick" id="tk-observe"></span>3 · Observe pose</h3>
+        <p class="muted small">Run <code>ros2 run ur7e_utils tuck</code> (or freedrive) so the gripper points straight down ~35 cm above the middle of the table, then save. It becomes the home pose.</p>
+        <div class="row"><button id="obsSave">Save current pose</button><button id="obsGo">Go to observe pose</button></div>
+      </div>
+
+      <div class="sec" id="sec-handeye">
+        <h3><span class="tick" id="tk-handeye"></span>4 · Camera calibration</h3>
+        <p class="muted small">Lay any ArUco / AprilTag flat on the table under the camera (it is outlined in green when detected). The arm then moves through ~20 views by itself (≈1 min).</p>
+        <div class="row">
+          <label class="inl">tag side [mm] <input type="number" id="tagSize" placeholder="auto"></label>
+          <button id="calibBtn" class="primary">Calibrate camera</button>
+        </div>
+        <div id="calibInfo" class="muted small"></div>
+      </div>
+
+      <div class="sec" id="sec-touch">
+        <h3><span class="tick" id="tk-touch"></span>5 · Fingertip touch-off</h3>
+        <p class="muted small">Measures the true gripper length. Approach, then step down until a sheet of paper is just pinched between the fingertips and the table.</p>
+        <div class="row"><button id="tApproach">Approach (30 mm above)</button></div>
+        <div class="row jog">
+          <button data-dz="-5">↓ 5</button><button data-dz="-1">↓ 1</button><button data-dz="-0.2">↓ 0.2</button>
+          <button data-dz="0.2">↑ 0.2</button><button data-dz="1">↑ 1</button><button data-dz="5">↑ 5</button>
+        </div>
+        <div class="row"><button id="tSet" class="primary">Fingertips touch the table now → Set</button></div>
+        <div id="touchInfo" class="muted small"></div>
+      </div>
+
+      <div class="sec" id="sec-work">
+        <h3><span class="tick" id="tk-work"></span>6 · Work areas</h3>
+        <p class="muted small">Click on the camera image to move an area (outlines are drawn on the live image).</p>
+        <div class="row seg">
+          <label><input type="radio" name="area" value="build" checked> build plate</label>
+          <label><input type="radio" name="area" value="supply"> supply area</label>
+          <button id="areaDefault">Reset</button>
+        </div>
+        <div id="workInfo" class="muted small"></div>
+      </div>
+
+      <div class="sec" id="sec-run">
+        <h3>7 · Build</h3>
+        <p class="muted small">Stand the blocks upright in the supply area, ≥ 6 cm apart. Clear the build plate.</p>
+        <div class="row"><button id="scanBtn">① Scan the table</button><span id="scanInfo" class="muted small"></span></div>
+        <div class="row"><button id="twinBtn">② Simulate with the scanned blocks</button></div>
+        <label>Robot speed <span id="realSpeedLbl">30%</span><input type="range" id="realSpeed" min="10" max="60" step="5" value="30"></label>
+        <label class="check"><input type="checkbox" id="realVerify"> re-scan and verify after every block (slower)</label>
+        <button id="execBtn" class="go big">③ EXECUTE ON THE ROBOT</button>
+        <ol id="realSteps" class="plan"></ol>
+        <div id="realResult"></div>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<footer>
+  <div id="logHead">Log <span class="muted small" id="logState"></span></div>
+  <pre id="log"></pre>
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

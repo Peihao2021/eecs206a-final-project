@@ -1,0 +1,154 @@
+"""Grasp definitions for the Hand-E, expressed in the *block* frame (x = L, y = W, z = T).
+
+Because a grasp is rigid in the block frame, the same object gives both
+    the pick pose    T_tcp = T_supply_block @ grasp.T_block_tcp
+    the place poses  T_tcp = T_target_block @ S @ grasp.T_block_tcp   for the box symmetries S
+
+TCP frame: origin at the fingertip end between the fingers, z = approach, y = closing axis.
+
+kinds
+  top_T   upright block, from above, fingers on the two big faces          -> upright target
+  top_W   upright block, from above, fingers on the narrow edges           -> upright target
+  side    upright block, from the side (tilted), fingers on the big faces  -> "side" target
+          (the wrist then pitches ~90 deg so the block's long axis becomes horizontal)
+  flat    flat block (after a knock-down), from above, fingers across W    -> flat target
+  edge    block already lying on its side, from above                      -> "side" target
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from . import geometry as g
+from .config import Config
+
+
+@dataclass
+class Grasp:
+    kind: str
+    T_block_tcp: np.ndarray
+    width: float                      # block size between the fingers
+    tilt: float = 0.0                 # approach tilt from the vertical at placement [rad]
+    params: dict = field(default_factory=dict)
+
+    @property
+    def T_tcp_block(self) -> np.ndarray:
+        return g.inv_T(self.T_block_tcp)
+
+
+def _frame(z_t, y_t, p) -> np.ndarray:
+    z_t = np.asarray(z_t, float) / np.linalg.norm(z_t)
+    y_t = np.asarray(y_t, float)
+    y_t = y_t - z_t * (y_t @ z_t)
+    y_t /= np.linalg.norm(y_t)
+    return g.make_T(np.column_stack([np.cross(y_t, z_t), y_t, z_t]), p)
+
+
+EX, EY, EZ = np.eye(3)
+
+
+def top_grasps(cfg: Config, closing: str) -> list[Grasp]:
+    """Top-down grasps of an upright block (L vertical).  closing: 'T' or 'W'."""
+    L, W, T = cfg.dims
+    depth = cfg["motion"]["upright_grasp_depth"]
+    out = []
+    # edge grasps may be shifted sideways so that the 22 mm wide pads do not overhang a neighbour
+    shift = max(cfg["gripper"]["finger_width"] / 2 - T / 2 + 0.003, 0.0)
+    offsets = (0.0,) if closing == "T" else (0.0, shift, -shift)
+    for off in offsets:
+        for sx in (1.0, -1.0):                 # which end of the block is up
+            for sy in (1.0, -1.0):             # 180 deg about the approach axis
+                y_t = sy * (EZ if closing == "T" else EY)
+                out.append(Grasp("top_" + closing, _frame(-sx * EX, y_t, sx * (L / 2 - depth) * EX + off * EZ),
+                                 width=T if closing == "T" else W, params={"offset": off}))
+    return out
+
+
+def flat_grasps(cfg: Config) -> list[Grasp]:
+    """Top-down pinch of a flat block across its 25 mm width; fingertips just above the surface."""
+    L, W, T = cfg.dims
+    tip = cfg["motion"]["flat_tip_clearance"]
+    out = []
+    for sz in (1.0, -1.0):
+        for sy in (1.0, -1.0):
+            out.append(Grasp("flat", _frame(-sz * EZ, sy * EY, -sz * (T / 2 - tip) * EZ), width=W))
+    return out
+
+
+def edge_grasps(cfg: Config) -> list[Grasp]:
+    """Top-down grasp of a block lying on its long edge (W vertical), fingers on the big faces."""
+    L, W, T = cfg.dims
+    depth = 0.017
+    out = []
+    for sw in (1.0, -1.0):
+        for sy in (1.0, -1.0):
+            out.append(Grasp("edge", _frame(-sw * EY, sy * EZ, sw * (W / 2 - depth) * EY), width=T))
+    return out
+
+
+def side_grasps(cfg: Config, tilt_deg: float, height: float, insert: float | None = None) -> list[Grasp]:
+    """Side grasp of an upright block: approach along +-W tilted ``tilt_deg`` below the horizontal,
+    fingers on the big faces, axis through the block centre line at ``height`` above its base."""
+    L, W, T = cfg.dims
+    ins = cfg["motion"]["side_insert"] if insert is None else insert
+    al = np.radians(tilt_deg)
+    out = []
+    for sl in (1.0, -1.0):                 # which end is up when picking
+        for sw in (1.0, -1.0):             # approach along +W or -W
+            for sy in (1.0, -1.0):
+                up, h = sl * EX, sw * EY
+                z_t = np.cos(al) * h - np.sin(al) * up
+                G = up * (height - L / 2)
+                p = G + z_t * ((ins - W / 2) / np.cos(al))
+                out.append(Grasp("side", _frame(z_t, sy * EZ, p), width=T, tilt=float(al),
+                                 params={"tilt_deg": tilt_deg, "height": height, "insert": ins}))
+    return out
+
+
+def grasps_for_target(cfg: Config, orient: str, supply_orient: str = "upright") -> list[Grasp]:
+    """All grasp candidates (in preference order) that can deliver a block into ``orient``."""
+    mo = cfg["motion"]
+    if orient == "upright":
+        return top_grasps(cfg, "T") + top_grasps(cfg, "W")
+    if orient == "flat":
+        return flat_grasps(cfg)
+    if orient == "side":
+        if supply_orient == "side":
+            return edge_grasps(cfg)
+        out = []
+        for ins in (mo["side_insert"], mo["side_insert"] - 0.005):
+            for tilt in mo["side_tilts_deg"]:
+                for hgt in mo["side_heights"]:
+                    out += side_grasps(cfg, tilt, hgt, ins)
+        return out
+    raise ValueError(orient)
+
+
+def symmetries4() -> list[np.ndarray]:
+    return [g.make_T(S) for S in g.block_symmetries()]
+
+
+def place_poses(T_target: np.ndarray, grasp: Grasp, max_tilt: float | None = None) -> list[np.ndarray]:
+    """TCP poses that put the held block onto ``T_target`` (any box symmetry) approaching from above."""
+    lim = (grasp.tilt if max_tilt is None else max_tilt) + np.radians(4.0)
+    out = []
+    for S in symmetries4():
+        T = T_target @ S @ grasp.T_block_tcp
+        if -T[2, 2] >= np.cos(lim):            # approach axis points (mostly) down
+            out.append(T)
+    out.sort(key=lambda T: T[2, 2])
+    # symmetric duplicates (same TCP pose) are possible - keep unique ones
+    uniq = []
+    for T in out:
+        if not any(np.abs(T - U).max() < 1e-9 for U in uniq):
+            uniq.append(T)
+    return uniq
+
+
+def pick_ok(T_block: np.ndarray, grasp: Grasp) -> bool:
+    """Is this grasp geometrically meaningful for a block resting at T_block (world z up)?"""
+    T = T_block @ grasp.T_block_tcp
+    if grasp.kind == "side":
+        return abs(-T[2, 2] - np.sin(grasp.tilt)) < 1e-3 and abs(T[2, 1]) < 1e-3   # tilted approach, level jaws
+    return -T[2, 2] > 0.999
