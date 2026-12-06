@@ -1053,6 +1053,16 @@ class Executor:
             disp += a * max(0.0, need - float(disp @ a))
         return disp
 
+    def _release_geometry(self, target, dims, supports, sliding, disp, guard):
+        """Measured resting pose and the TCP displacement needed to release above it."""
+        shift = disp.copy() if sliding else np.zeros(3)
+        shift[2] += self._support_height_adjustment(supports)
+        resting = target.copy()
+        resting[:3, 3] += shift
+        gap = self._upper_upright_gap(resting, dims, supports) if not guard and not sliding else 0.
+        shift[2] += gap
+        return resting, shift, gap
+
     def plan_cycle(self, q0, sb: SupplyBlock, grasp: G.Grasp, T_place: np.ndarray, T_target: np.ndarray,
                    supports: tuple, on_table: bool, slide: np.ndarray | None = None,
                    place_fc: float = 0.002, disp: np.ndarray | None = None,
@@ -1136,31 +1146,19 @@ class Executor:
                            checks=kw_hold, world_state=self._snapshot() if guard and grasp.kind == "flat" else None))
         q = path[-1]
         # --- transfer above the slot (offset sideways if the block will touch a neighbour)
-        dz_support = self._support_height_adjustment(supports)
-        if dz_support:
-            T_place, T_target = T_place.copy(), T_target.copy()
-            T_place[2, 3] += dz_support
-            T_target[2, 3] += dz_support
         sliding = slide is not None and np.linalg.norm(slide) > 0.5
-        release_gap = self._upper_upright_gap(T_target, dims, supports) if not guard and not sliding else 0.
-        if release_gap:
-            T_place = T_place.copy()
-            T_place[2, 3] += release_gap      # mass settles onto the bearing; keep its design pose in the world
+        T_target, release_shift, release_gap = self._release_geometry(T_target, dims, supports, sliding, disp, guard)
+        T_place = T_place.copy()
+        T_place[:3, 3] += release_shift
         # blocks get a (learned) offset when the fingers let go, e.g. because one pad sticks: aim against it
         self._bias_used = np.zeros(2)
         if self._bias_on and not sliding and self.mo.get("learn_release", True):
             self._bias_used = self._release_offset(release_site, sb.kind, grasp, T_place[:3, :3])
-            T_place = T_place.copy()
             T_place[:2, 3] -= self._bias_used
         T_set = T_place.copy()
         if sliding:
             # come down beside the neighbour and a little high, slide in, then lower the last bit:
             # nothing is dragged along if the block is a millimetre or two off
-            T_place = T_place.copy()
-            T_place[:3, 3] += disp
-            T_target = T_target.copy()
-            T_target[:3, 3] += disp                                # ... and that is where we believe it is
-            T_set = T_place.copy()
             T_set[:3, 3] += slide * A.SLIDE + up * mo["slide_height"]
         lo_p, _ = self._held_span(grasp.T_tcp_block, T_place, sb.kind)
         cc = mo["carry_clearance"]
@@ -1300,20 +1298,23 @@ class Executor:
             Tp = T.copy()
             Tp[2, 3] += self.mo["place_drop"]
             out.append((gr, Tp, fc))
-        # The design planner knows nominal block geometry. After reserving a measured
-        # uncertain volume, cheaply reject release approaches whose jaws hit it (or another
-        # placed block), before duplicating a full pick / IK / transfer search for each symmetry.
+        # Turning grasps are generated here, after the design planner. Test their release
+        # against the built structure once before searching every supply block and IK branch.
         slots = list(self.slot_of.values())
-        if any(self.world.block_kinds[i] is None for i in slots) and not any(
-                key[0] == step.block for key in self.release_bias):
+        uncertain = any(self.world.block_kinds[i] is None for i in slots)
+        has_turn = any(gr.kind == "turn" for gr, _, _ in out)
+        if slots and (uncertain or has_turn) and not any(key[0] == step.block for key in self.release_bias):
             self.gw.set_blocks([self.world.block_T[i] for i in slots],
                                dims=[self.world.block_dims(i) for i in slots])
             supports = tuple(self.slot_of[i] for i in step.supports)
             soft = tuple(slots.index(i) for i in supports)
-            shift = self.touch_shift(step)
-            shift[2] += self._support_height_adjustment(supports)
+            sliding = step.slide is not None and np.linalg.norm(step.slide) > 0.5
+            _, shift, _ = self._release_geometry(step.T_target, self.cfg.dims_for(step.kind), supports, sliding,
+                                                  self.touch_shift(step), self._guard())
             def viable(option):
                 gr, destination, _ = option
+                if not uncertain and gr.kind != "turn":
+                    return True
                 release = destination.copy()
                 release[:3, 3] += shift
                 # Every successful cycle opens at release, then retreats at least 25 mm axially.
@@ -1333,6 +1334,8 @@ class Executor:
         supports = tuple(self.slot_of[s] for s in step.supports)
         on_table = not step.supports
         opts = self._place_options(step, sb_filter)
+        if not opts:
+            raise NoPickPlan(f"no collision-free {sb_filter} release for block {step.block}")
         disp = self.touch_shift(step)
         last = "no candidates"
         missed = set()

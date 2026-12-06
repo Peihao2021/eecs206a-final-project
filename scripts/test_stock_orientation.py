@@ -82,6 +82,31 @@ def crowded(cfg, seed, verbose):
     print("Merged stock remained an occupied obstacle while the separate thick block was picked.", flush=True)
 
 
+def blocked_turn(cfg):
+    # Seed 100 ends with two uprights on a pair of stacked flat bearings.
+    # The last thin block fits, but every tilted release intersects its thick neighbour.
+    design = structure.make([("upright", 0, 40, 10), ("flat", 0, -60, 0), ("flat", 0, -60, 0),
+                             ("upright", 90, -45, 0), ("upright", 0, -80, 0)], cfg,
+                            kinds=["thick", "thin", "thin", "thick", "thin"])
+    built = assembly.target_poses(design, cfg)[:4]
+    kinds = [b.kind for b in design.blocks[:4]]
+    sim = SimRobot(cfg, built, block_kinds=kinds)
+    try:
+        ex = Executor(cfg, sim)
+        step, = assembly.plan_assembly(design, cfg, ex.gw, placed=set(range(4)))
+        for i, (pose, kind) in enumerate(zip(built, kinds)):
+            ex.slot_of[i] = i
+            ex.world.set_block(i, pose, kind)
+        assert not ex._place_options(step, "flat"), "obstructed tilted releases reached the full motion planner"
+        assert ex._place_options(step, "upright"), "staging and re-grasping from above should be available"
+        # If the thick neighbour is still on the supply tray, direct turning is feasible again.
+        del ex.slot_of[3]
+        ex.world.set_block(3, None)
+        assert ex._place_options(step, "flat"), "an unobstructed turning grasp was discarded"
+    finally:
+        sim.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--kind", choices=("thin", "thick"))
@@ -94,6 +119,7 @@ def main():
     args = ap.parse_args()
     cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
     if args.crowded_only:
+        blocked_turn(cfg)
         crowded(cfg, args.seed, args.verbose)
         return
     if not args.mixed_only:
@@ -120,6 +146,7 @@ def main():
         msg, _ = run(cfg, design, poses, kinds, args.verbose)
         print(f"6 mixed arbitrary-yaw parts, 4-block structure: {msg}", flush=True)
         if not args.mixed_only:
+            blocked_turn(cfg)
             crowded(cfg, args.seed, args.verbose)
             # Three touching supports under a pyramid must be filled from the centre
             # so small deliberate release gaps do not accumulate in one direction.
