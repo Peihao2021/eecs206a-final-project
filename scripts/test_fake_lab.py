@@ -136,15 +136,27 @@ def main():
                                          "supply": {"center": ws["supply"]["center"], "yaw_deg": ws["supply"]["yaw_deg"],
                                                     "size": ws["supply"]["size"]}})
         print(f"    areas set; warnings: {r.get('warnings')}")
+        corner = os.environ.get("E2E_CORNER")
+        if corner:
+            call("/api/real/workspace/marker", {"action": "register", "corner": corner})
+            wait_job("corner registration")
+            w = call("/api/real/status")["workspace"]
+            assert w["corner_marker"]["corner"] == corner
+            assert np.linalg.norm(np.array(w["build"]["center"]) - ws["build"]["center"]) < .005
+            print(f"    corner marker registered; measured build centre {w['build']['center']}")
         print("[7] scan the table")
-        call("/api/real/scan", {})
+        s = call(f"/api/preset/{preset}")
+        call("/api/real/scan", {"structure": s})
         j = wait_job("scan")
         print(f"    {j['result']['count']} blocks found ({j['result']['upright']} upright)")
         assert j["result"]["count"] == len(tr["blocks"])
         from collections import Counter
         seen = call("/api/real/status")["scan"]["detections"]
         assert Counter(d["kind"] for d in seen) == Counter(tr["block_kinds"]), "wrong material count in the scan"
-        s = call(f"/api/preset/{preset}")
+        stock = j["result"]["inventory"]["by_kind"]
+        needs = Counter(b.get("kind") or true_cfg.default_kind for b in s["blocks"])
+        assert all(stock[k]["available"] == n for k, n in Counter(tr["block_kinds"]).items()), stock
+        assert all(stock[k]["needed"] == n for k, n in needs.items()), (stock, needs)
         print(f"[8] digital-twin simulation of '{preset}' ({len(s['blocks'])} blocks)")
         guard = os.environ.get("E2E_GUARD") == "1"
         call("/api/sim/start", {"structure": s, "source": "scan", "speed": 0.5, "guard": guard})
@@ -155,6 +167,12 @@ def main():
         call("/api/real/execute", {"structure": s, "speed": 0.5, "guard": guard, "verify": True})
         j = wait_job("real", timeout=1500)
         assert j["result"]["ok"], j["result"]
+        assert j["progress"]["inventory"] == j["result"]["report"]["inventory"]
+        if corner:
+            checks = j["result"]["report"]["marker_checks"]
+            placed = {c["block"] for c in checks if c["phase"] == "placement" and c["status"] == "aligned"}
+            assert placed == set(range(len(s["blocks"]))), checks
+            print(f"    fixed corner confirmed after all {len(placed)} placements")
         time.sleep(1.5)
         # ground truth evaluation in the fake lab's true frame (the table is tilted)
         from domino.perception import Plane

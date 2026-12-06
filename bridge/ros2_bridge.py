@@ -19,9 +19,10 @@ import socket
 import sys
 import threading
 import time
+from collections import deque
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from domino.wire import recv_msg, send_msg  # noqa: E402  (stdlib only)
+from domino.wire import BRIDGE_PROTOCOL, recv_msg, send_msg  # noqa: E402  (stdlib only)
 
 import rclpy  # noqa: E402
 from builtin_interfaces.msg import Duration  # noqa: E402
@@ -54,6 +55,80 @@ def stamp_s(msg) -> float:
     return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
 
 
+def pair_rgbd(colors, depths, joints, after, now):
+    """Pick the newest valid colour exposure and the closest depth and robot samples."""
+    cutoff = max(after, now - .5)
+    colors = [c for c in reversed(colors) if c[0] >= cutoff]
+    depths = [d for d in depths if d[0] >= cutoff]
+    if not colors or not depths:
+        return None, "no fresh " + " / ".join(s for s, data in (("colour", colors), ("depth", depths)) if not data)
+    if not joints:
+        return None, "no joint feedback"
+    best_skew, best_joint = float("inf"), float("inf")
+    for c in colors:
+        tc = stamp_s(c[1])
+        # Both imagers share an exposure clock. The robot has its own clock.
+        def depth_skew(d):
+            td = stamp_s(d[1])
+            return abs(tc - td) if tc > 0 and td > 0 else abs(c[0] - d[0])
+        d = min(depths, key=depth_skew)
+        skew = depth_skew(d)
+        best_skew = min(best_skew, skew)
+        if skew > .040:
+            continue
+        j = min(joints, key=lambda sample: abs(sample[0] - c[0]))
+        joint_skew = abs(j[0] - c[0])
+        best_joint = min(best_joint, joint_skew)
+        if joint_skew <= .120:
+            return (c, d, j), ""
+    if best_skew > .040:
+        return None, f"closest RGB-D exposure skew {best_skew * 1000:.0f}ms exceeds 40ms"
+    return None, f"closest joint feedback to the exposure is {best_joint * 1000:.0f}ms away (limit 120ms)"
+
+
+class Motion:
+    def __init__(self, request_id):
+        self.request_id = request_id
+        self.phase = "preparing controller goal"
+        self.goal = self.result = None
+        self.rejected = False
+        self.cancel_reason = None
+        self.ack = threading.Event()
+        self.terminal = threading.Event()
+        self.error = None
+
+
+class PathProgress:
+    """Track measured advancement along the requested joint path for bounded extra time."""
+    def __init__(self, positions):
+        self.positions = positions
+        self.cursor = -1
+        self.last_q = None
+        self.last_progress = float("-inf")
+
+    def observe(self, joint, wall, now):
+        if joint is None or not 0 <= wall - joint[0] <= .25:
+            return
+        q = joint[1]
+        if self.last_q is not None and max(abs(a - b) for a, b in zip(self.last_q, q)) < .002:
+            return
+        # Compare to the path, including the current knot. Following a loop must
+        # advance through it, rather than counting a distant, coincident knot.
+        start = max(self.cursor, 0)
+        best = start
+        distance = max(abs(a - b) for a, b in zip(q, self.positions[start]))
+        for i in range(start + 1, len(self.positions)):
+            d = max(abs(a - b) for a, b in zip(q, self.positions[i]))
+            if d > distance + .005:
+                break
+            if d < distance:
+                best, distance = i, d
+        if distance <= .025 and best > self.cursor:
+            if self.cursor >= 0:
+                self.last_progress = now
+            self.cursor, self.last_q = best, list(q)
+
+
 class Bridge(Node):
     def __init__(self, args):
         super().__init__("domino_bridge")
@@ -65,12 +140,19 @@ class Bridge(Node):
         self.depth = None
         self.info = None             # color CameraInfo
         self.dinfo = None            # depth CameraInfo (when depth is not aligned)
+        self.history = {"color": deque(maxlen=5), "depth": deque(maxlen=5), "joint": deque(maxlen=128)}
         self.wrench = None           # (recv_time, [fx, fy, fz, tx, ty, tz], counter)
         self.wrench_n = 0
         self.program_running = None
         self.topics = {"color": None, "depth": None, "info": None, "dinfo": None}
         self.depth_aligned = True
-        self.goal_handle = None
+        self.motion = None
+        self.motion_lock = threading.Lock()
+        self.stopped_ids = deque(maxlen=32)
+        self.toggle_lock = threading.Lock()
+        self.toggle_pending = None
+        self.toggle_uncertain = False
+        self.toggle_id = None
         self.subs = {}
         self.create_subscription(JointState, args.joint_states, self.on_joint, qos_profile_sensor_data,
                                  callback_group=self.cb)
@@ -99,6 +181,7 @@ class Bridge(Node):
         vel = [float(msg.velocity[i]) if len(msg.velocity) > i else 0.0 for i in idx]
         with self.lock:
             self.joint = (time.time(), pos, vel)
+            self.history["joint"].append(self.joint)
 
     def on_prog(self, msg):
         self.program_running = bool(msg.data)
@@ -109,10 +192,15 @@ class Bridge(Node):
             self.wrench_n += 1
             self.wrench = (time.time(), [f.x, f.y, f.z, t.x, t.y, t.z], self.wrench_n)
 
-    def _store(self, key):
+    def _store(self, key, topic):
         def cb(msg):
             with self.lock:
-                setattr(self, key, (time.time(), msg))
+                if self.topics[key] != topic:
+                    return
+                sample = (time.time(), msg)
+                setattr(self, key, sample)
+                if key in self.history:
+                    self.history[key].append(sample)
         return cb
 
     def _match_qos(self, topic):
@@ -153,12 +241,14 @@ class Bridge(Node):
                 continue
             if key in self.subs:
                 self.destroy_subscription(self.subs.pop(key))
-                with self.lock:
-                    setattr(self, key, None)
-            self.topics[key] = topic
+            with self.lock:
+                self.topics[key] = topic
+                setattr(self, key, None)
+                if key in self.history:
+                    self.history[key].clear()
             if topic:
                 qos = self._match_qos(topic)
-                self.subs[key] = self.create_subscription(typ, topic, self._store(key), qos, callback_group=self.cb)
+                self.subs[key] = self.create_subscription(typ, topic, self._store(key, topic), qos, callback_group=self.cb)
                 rel = "reliable" if qos.reliability == ReliabilityPolicy.RELIABLE else "best effort"
                 self.get_logger().info(f"camera {key}: {topic} ({rel})")
         self.depth_aligned = aligned
@@ -168,13 +258,20 @@ class Bridge(Node):
         now = time.time()
         with self.lock:
             j, c, dpt, info, w = self.joint, self.color, self.depth, self.info, self.wrench
+        with self.motion_lock:
+            motion_phase = self.motion.phase if self.motion else "idle"
+        with self.toggle_lock:
+            gripper_uncertain = self.toggle_uncertain
         age = lambda x: None if x is None else round(now - x[0], 3)  # noqa: E731
         return {
-            "ok": True, "joint_age": age(j), "color_age": age(c), "depth_age": age(dpt), "have_info": info is not None,
+            "ok": True, "bridge_protocol": BRIDGE_PROTOCOL,
+            "joint_age": age(j), "color_age": age(c), "depth_age": age(dpt), "have_info": info is not None,
             "wrench_age": age(w), "wrench_topic": self.args.wrench,
             "depth_size": None if dpt is None else [dpt[1].width, dpt[1].height],
             "controller": bool(self.traj.server_is_ready()), "gripper": bool(self.grip.service_is_ready()),
             "program_running": self.program_running, "topics": self.topics, "depth_aligned": self.depth_aligned,
+            "motion_phase": motion_phase,
+            "gripper_uncertain": gripper_uncertain,
             "color_size": None if c is None else [c[1].width, c[1].height],
             "ros_distro": os.environ.get("ROS_DISTRO", "?"), "domain": os.environ.get("ROS_DOMAIN_ID", "0"),
             "robot": os.environ.get("EE106_UR_ROBOT_NAME", ""),
@@ -191,24 +288,29 @@ class Bridge(Node):
         """Latest colour (+ depth) frame received after ``after`` (bridge wall-clock seconds)."""
         after = float(p.get("after", 0.0))
         want_depth = bool(p.get("depth", True))
-        deadline = time.time() + float(p.get("wait", 3.0))
+        wait = float(p.get("wait", 3.0))
+        deadline = time.monotonic() + wait
         while True:
             with self.lock:
                 c, dpt, info, dinfo, j = self.color, self.depth, self.info, self.dinfo, self.joint
-            fresh = c is not None and c[0] >= after and (not want_depth or (dpt is not None and dpt[0] >= after))
-            if fresh and want_depth:
-                # Use exposure stamps for the two imagers (same camera clock).
-                # For cameras without stamps, fall back to receipt time. Joint
-                # freshness uses receipt time because the UR has a separate clock.
-                tc, td = stamp_s(c[1]), stamp_s(dpt[1])
-                skew = abs(tc - td) if tc > 0 and td > 0 else abs(c[0] - dpt[0])
-                fresh = skew <= 0.04 and j is not None and abs(j[0] - c[0]) <= 0.12
-            if fresh and info is not None:
+                histories = [tuple(self.history[k]) for k in ("color", "depth", "joint")] if want_depth else None
+            now = time.time()
+            if want_depth:
+                matched, reason = pair_rgbd(*histories, after, now)
+                if matched:
+                    c, dpt, j = matched
+            else:
+                matched = c is not None and c[0] >= max(after, now - .5)
+                reason = "no fresh colour image"
+            if matched and info is not None:
                 break
-            if time.time() > deadline:
-                miss = "colour image" if c is None else "depth image" if (want_depth and dpt is None) else \
-                    "camera_info" if info is None else "a fresh RGB-D frame synchronized with joint feedback"
-                return {"ok": False, "error": f"camera: no {miss} (topics: {self.topics})"}, []
+            if time.monotonic() >= deadline:
+                if info is None:
+                    reason = "; ".join(s for s in (reason, "no colour camera_info") if s)
+                ages = ", ".join(f"{k}={'never' if v is None else f'{now - v[0]:.3f}s'}"
+                                 for k, v in (("colour", c), ("depth", dpt), ("joints", j)))
+                return {"ok": False, "timed_out": True, "error": f"camera capture timed out after {wait:g}s: {reason}. "
+                                              f"Last message ages: {ages}. Topics: {self.topics}"}, []
             time.sleep(0.01)
         cm = c[1]
         hdr = {"ok": True, "t": c[0], "now": time.time(), "width": cm.width, "height": cm.height,
@@ -265,8 +367,8 @@ class Bridge(Node):
     def _force_baseline(self, seconds=0.3):
         """Mean force vector over a short window (the arm must be at rest), or None if there is no signal."""
         acc, last = [], -1
-        t_end = time.time() + seconds
-        while time.time() < t_end:
+        t_end = time.monotonic() + seconds
+        while time.monotonic() < t_end:
             with self.lock:
                 w = self.wrench
             if w is None or time.time() - w[0] > 0.25:
@@ -281,72 +383,165 @@ class Bridge(Node):
         dev = max((sum((a[i] - mean[i]) ** 2 for i in range(3)) ** 0.5) for a in acc)
         return mean, dev
 
-    def op_execute(self, p):
-        """Follow a joint trajectory; blocks until the controller reports the result.
+    def _release_motion(self, motion):
+        with self.motion_lock:
+            if self.motion is motion:
+                self.motion = None
 
-        With ``guard_force`` [N] the wrist force is watched during the motion: as soon as it differs
-        from its value at the start by more than that (``guard_count`` samples in a row), the goal is cancelled
-        and the joint positions at that instant are returned (``contact``)."""
-        if not self.traj.wait_for_server(timeout_sec=2.0):
-            return {"ok": False, "error": f"trajectory controller action '{self.args.action}' is not available "
-                                          f"(is enable_comms running?)"}, []
-        guard = p.get("guard_force")
-        base = None
-        if guard is not None:
-            got = self._force_baseline()
-            if got is None:
-                return {"ok": False, "error": f"no wrist force messages on {self.args.wrench} - a guarded move is not possible"}, []
-            base, noise = got
-            guard = max(float(guard), 3.0 * noise + 1.0)       # never trigger on the sensor's own noise
-        goal = FollowJointTrajectory.Goal()
-        goal.trajectory.joint_names = JOINTS
-        for t, q, qd in zip(p["t"], p["q"], p["qd"]):
-            pt = JointTrajectoryPoint()
-            pt.positions = [float(v) for v in q]
-            pt.velocities = [float(v) for v in qd]
-            pt.time_from_start = Duration(sec=int(t), nanosec=int((t - int(t)) * 1e9))
-            goal.trajectory.points.append(pt)
-        gh = self._wait(self.traj.send_goal_async(goal), 5.0)
-        if gh is None or not gh.accepted:
-            return {"ok": False, "error": "the controller rejected the trajectory"}, []
-        self.goal_handle = gh
-        fut = gh.get_result_async()
-        contact = None
-        if guard is None:
-            res = self._wait(fut, float(p.get("timeout_s", 60.0)))
-        else:
-            ev = threading.Event()
-            fut.add_done_callback(lambda f: ev.set())
-            deadline = time.time() + float(p.get("timeout_s", 60.0))
-            over, last, stale = 0, -1, False
-            while not ev.wait(0.003):
-                with self.lock:
-                    w, j = self.wrench, self.joint
-                if w is None or time.time() - w[0] > 0.25 or time.time() > deadline:
-                    stale = True
-                    break
-                if w[2] == last:
-                    continue
-                last = w[2]
-                df = sum((w[1][i] - base[i]) ** 2 for i in range(3)) ** 0.5
-                over = over + 1 if df > float(guard) else 0
-                if over >= int(p.get("guard_count", 3)):
-                    contact = {"q": list(j[1]), "force": df}
-                    break
-            if contact is not None or stale:
-                gh.cancel_goal_async()
-                ev.wait(3.0)
-                self.goal_handle = None
-                if stale:
-                    return {"ok": False, "error": "the wrist force signal stopped during a guarded move - motion cancelled"}, []
-                return {"ok": True, "contact": True, "q_contact": contact["q"], "force": contact["force"]}, []
-            res = fut.result()
-        self.goal_handle = None
-        if res is None:
+    def _cancel_motion(self, motion, reason):
+        with self.motion_lock:
+            if self.motion is not motion:
+                return
+            if motion.cancel_reason is None or reason == "STOP":
+                motion.cancel_reason = reason
+            gh = motion.goal
+            if gh is None or motion.phase == "awaiting cancellation result":
+                return
+            motion.phase = "awaiting cancellation result"
+        try:
             gh.cancel_goal_async()
-            return {"ok": False, "error": "trajectory timed out (is the speed slider on the pendant very low?)"}, []
+        except Exception as e:
+            with self.motion_lock:
+                motion.phase = f"cancellation could not be sent: {e}"
+
+    def _goal_reply(self, motion, future):
+        """Stay subscribed to a late acknowledgement/result even if the TCP worker has returned."""
+        try:
+            gh = future.result()
+            if not gh.accepted:
+                motion.rejected = True
+                motion.error = "controller rejected the trajectory before execution"
+                self._release_motion(motion)
+                return
+            with self.motion_lock:
+                motion.goal = gh
+                motion.phase = "awaiting controller result"
+                cancel = motion.cancel_reason
+            # A STOP received before acknowledgement applies to this same goal.
+            if cancel is not None:
+                self._cancel_motion(motion, cancel)
+            def finished(fut):
+                try:
+                    res = fut.result()
+                    if res is None or res.status not in (4, 5, 6):
+                        raise RuntimeError("controller did not report a terminal goal status")
+                    motion.result = res
+                    self._release_motion(motion)
+                except Exception as e:
+                    motion.error = f"controller result unavailable: {e}"
+                finally:
+                    motion.terminal.set()
+            gh.get_result_async().add_done_callback(finished)
+        except Exception as e:
+            motion.error = f"controller acknowledgement or result subscription failed: {e}"
+            self._cancel_motion(motion, "unknown goal state")
+        finally:
+            motion.ack.set()
+
+    @staticmethod
+    def _uncertain(error):
+        return {"ok": False, "uncertain": True, "error": error + "; motion state unconfirmed. Check the pendant/controller before continuing."}, []
+
+    def op_execute(self, p):
+        """Submit exactly one trajectory and retain its handle until a terminal ROS result."""
+        motion = Motion(p.get("motion_id"))
+        with self.motion_lock:
+            if motion.request_id and motion.request_id in self.stopped_ids:
+                return {"ok": False, "canceled": True, "error": "STOP received before dispatch"}, []
+            if self.motion is not None:
+                return {"ok": False, "error": f"previous trajectory still {self.motion.phase}"}, []
+            self.motion = motion
+        try:
+            if not self.traj.wait_for_server(timeout_sec=2.0):
+                return {"ok": False, "error": f"controller discovery: action '{self.args.action}' unavailable after 2s"}, []
+            guard = p.get("guard_force")
+            if guard is not None:
+                got = self._force_baseline()
+                if got is None:
+                    return {"ok": False, "error": f"guard baseline: insufficient fresh wrist force on {self.args.wrench}"}, []
+                base, noise = got
+                guard = max(float(guard), 3.0 * noise + 1.0)
+            goal = FollowJointTrajectory.Goal()
+            goal.trajectory.joint_names = JOINTS
+            for t, q, qd in zip(p["t"], p["q"], p["qd"]):
+                pt = JointTrajectoryPoint()
+                pt.positions = [float(v) for v in q]
+                pt.velocities = [float(v) for v in qd]
+                pt.time_from_start = Duration(sec=int(t), nanosec=int((t - int(t)) * 1e9))
+                goal.trajectory.points.append(pt)
+            with self.motion_lock:
+                if motion.cancel_reason:
+                    return {"ok": False, "canceled": True, "error": "STOP received before dispatch"}, []
+                motion.phase = "awaiting controller acknowledgement"
+                ack = self.traj.send_goal_async(goal)
+            ack.add_done_callback(lambda fut: self._goal_reply(motion, fut))
+        except Exception as e:
+            if motion.phase != "preparing controller goal":
+                self._cancel_motion(motion, "goal dispatch error")
+                return self._uncertain(f"controller goal dispatch: {e}")
+            raise
+        finally:
+            if motion.phase == "preparing controller goal":
+                self._release_motion(motion)
+
+        if not motion.ack.wait(5.0):
+            self._cancel_motion(motion, "goal acknowledgement timeout")
+            return self._uncertain("controller did not acknowledge the goal in 5s; a late acceptance will be cancelled")
+        if motion.rejected:
+            return {"ok": False, "error": motion.error}, []
+        if motion.error:
+            return self._uncertain(motion.error)
+
+        budget = float(p.get("timeout_s", 60.0))
+        hard_budget = min(max(float(p.get("max_timeout_s", budget)), budget), budget + 180.)
+        start = time.monotonic()
+        progress = PathProgress(p["q"])
+        next_check = start
+        contact = None
+        over, last_force = 0, -1
+        while not motion.terminal.wait(.003 if guard is not None else .05):
+            if motion.cancel_reason:
+                break
+            now = time.monotonic()
+            wall = time.time()
+            with self.lock:
+                w, j = self.wrench, self.joint
+            if now >= next_check:
+                progress.observe(j, wall, now)
+                next_check = now + .1
+            if now >= start + hard_budget or (now >= start + budget and now - progress.last_progress > 3.0):
+                self._cancel_motion(motion, f"controller result timed out after {now-start:.1f}s "
+                                    f"(path feedback {max(progress.cursor + 1, 0)}/{len(p['q'])}, "
+                                    f"joint age {'unknown' if j is None else f'{wall-j[0]:.2f}s'})")
+                break
+            if guard is not None:
+                if w is None or not 0 <= wall - w[0] <= .25:
+                    self._cancel_motion(motion, "wrist force feedback stale during guarded motion")
+                    break
+                if w[2] != last_force:
+                    last_force = w[2]
+                    df = sum((w[1][i] - base[i]) ** 2 for i in range(3)) ** .5
+                    over = over + 1 if df > guard else 0
+                    if over >= int(p.get("guard_count", 3)):
+                        if j is None or not 0 <= wall - j[0] <= .12:
+                            self._cancel_motion(motion, "joint feedback stale at force contact")
+                        else:
+                            contact = {"q": list(j[1]), "force": df}
+                            self._cancel_motion(motion, "force contact")
+                        break
+        if motion.cancel_reason:
+            if not motion.terminal.wait(3.0) or motion.result is None:
+                return self._uncertain(f"{motion.cancel_reason}; no terminal result after requesting cancellation")
+            if motion.cancel_reason == "force contact" and contact and motion.result.status == 5:
+                return {"ok": True, "contact": True, "q_contact": contact["q"], "force": contact["force"]}, []
+            return {"ok": False, "canceled": motion.cancel_reason == "STOP",
+                    "error": f"{motion.cancel_reason}; final controller status {motion.result.status}"}, []
+        if motion.result is None:
+            self._cancel_motion(motion, "result unavailable")
+            return self._uncertain(motion.error or "missing controller result")
+        res = motion.result
         code = res.result.error_code
-        status = res.status               # 4 = SUCCEEDED, 5 = CANCELED, 6 = ABORTED
+        status = res.status
         if status == 4 and code == 0:
             return {"ok": True, "contact": False}, []
         if status == 5:
@@ -354,18 +549,57 @@ class Bridge(Node):
         return {"ok": False, "error": f"trajectory failed (status {status}, code {code}) {res.result.error_string}"}, []
 
     def op_stop(self, p):
-        gh = self.goal_handle
-        if gh is not None:
-            gh.cancel_goal_async()
-        return {"ok": True, "had_goal": gh is not None}, []
+        request_id = p.get("motion_id")
+        with self.motion_lock:
+            if request_id:
+                self.stopped_ids.append(request_id)
+            motion = self.motion
+        if motion is not None and (request_id is None or request_id == motion.request_id):
+            self._cancel_motion(motion, "STOP")
+            return {"ok": True, "had_goal": True, "phase": motion.phase}, []
+        return {"ok": True, "had_goal": False}, []
 
     def op_toggle(self, p):
         if not self.grip.wait_for_service(timeout_sec=2.0):
-            return {"ok": False, "error": f"gripper service '{self.args.gripper}' is not available"}, []
-        res = self._wait(self.grip.call_async(Trigger.Request()), 8.0)
+            return {"ok": False, "error": f"gripper discovery: service '{self.args.gripper}' unavailable after 2s"}, []
+        with self.toggle_lock:
+            if self.toggle_pending is not None and not self.toggle_pending.done():
+                return {"ok": False, "uncertain": True, "error": "previous gripper toggle still awaiting a reply"}, []
+            if self.toggle_uncertain:
+                return {"ok": False, "uncertain": True, "error": "previous gripper toggle needs a manual state confirmation"}, []
+            self.toggle_uncertain = True
+            self.toggle_id = p.get("toggle_id")
+            try:
+                self.toggle_pending = self.grip.call_async(Trigger.Request())
+                future = self.toggle_pending
+            except Exception as e:
+                return {"ok": False, "uncertain": True, "error": f"gripper toggle dispatch failed: {e}"}, []
+        try:
+            res = self._wait(future, 8.0)
+        except Exception as e:
+            return {"ok": False, "uncertain": True, "error": f"gripper toggle reply unavailable: {e}"}, []
         if res is None:
-            return {"ok": False, "error": "gripper service timed out"}, []
-        return {"ok": bool(res.success), "message": res.message, "error": "" if res.success else res.message}, []
+            return {"ok": False, "uncertain": True, "error": "gripper toggle sent; no service reply within 8s"}, []
+        if res.success and not p.get("toggle_id"):
+            with self.toggle_lock:
+                if self.toggle_pending is future:
+                    self.toggle_pending = None
+                    self.toggle_uncertain = False
+        return {"ok": bool(res.success), "uncertain": not res.success, "needs_receipt": bool(p.get("toggle_id")),
+                "message": res.message,
+                "error": "" if res.success else f"gripper service reported failure: {res.message}"}, []
+
+    def op_gripper_state(self, p):
+        """App received the service result or the operator observed the mechanism. No ROS command."""
+        with self.toggle_lock:
+            if p.get("toggle_id") is not None and p["toggle_id"] != self.toggle_id:
+                return {"ok": False, "uncertain": True, "error": "gripper confirmation does not match the last toggle"}, []
+            if self.toggle_pending is not None and not self.toggle_pending.done():
+                return {"ok": False, "uncertain": True, "error": "gripper toggle still pending; check the fingers after the service finishes"}, []
+            self.toggle_pending = None
+            self.toggle_uncertain = False
+            self.toggle_id = None
+        return {"ok": True}, []
 
 
 def serve(node: Bridge, port: int):
@@ -378,7 +612,7 @@ def serve(node: Bridge, port: int):
     def handle(conn):
         with conn:
             try:
-                req, _ = recv_msg(conn)
+                req, _ = recv_msg(conn, time.monotonic() + 5.0)
                 fn = getattr(node, "op_" + str(req.get("op")), None)
                 if fn is None:
                     hdr, blobs = {"ok": False, "error": f"unknown op {req.get('op')}"}, []
@@ -387,6 +621,7 @@ def serve(node: Bridge, port: int):
             except Exception as e:  # noqa: BLE001
                 hdr, blobs = {"ok": False, "error": f"bridge exception: {e!r}"}, []
             try:
+                conn.settimeout(5.0)
                 send_msg(conn, hdr, blobs)
             except Exception:
                 pass
@@ -399,7 +634,6 @@ def serve(node: Bridge, port: int):
             continue
         except OSError:
             break
-        conn.settimeout(None)
         threading.Thread(target=handle, args=(conn,), daemon=True).start()
     srv.close()
 
@@ -427,7 +661,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

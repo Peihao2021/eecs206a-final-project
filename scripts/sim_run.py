@@ -31,6 +31,7 @@ if __name__ == "__main__":
     ap.add_argument("--json", default=None, help="structure json file instead of a preset")
     ap.add_argument("--video", default=None)
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--stock-pose", choices=("mixed", "upright", "side", "flat"), default="upright")
     ap.add_argument("--blocks", type=int, default=None, help="supply blocks (default: all of the block set)")
     ap.add_argument("--block-set", default=None, choices=["thin", "thick", "mixed"], help="supply materials (default: config)")
     ap.add_argument("--speed", type=float, default=None)
@@ -44,7 +45,8 @@ if __name__ == "__main__":
         s = Gn.preset(args.preset, cfg) if args.preset in Gn.PRESETS else St.make(SPECS[args.preset], cfg, args.preset)
     target_kinds = [b.kind or cfg.default_kind for b in s.blocks]
     kinds = simsetup.supply_kinds(cfg, args.blocks if args.blocks is not None else sum(cfg.inventory.values()), args.seed, target_kinds)
-    supply = simsetup.random_supply(cfg, len(kinds), args.seed, kinds=kinds)
+    supply = simsetup.random_supply(cfg, len(kinds), args.seed, kinds=kinds,
+                                    orients=simsetup.supply_orients(len(kinds), args.seed, args.stock_pose))
     video = VideoSink(Path(args.video), cfg["sim"]["video_fps"]) if args.video else None
     t0 = time.time()
     sim = SimRobot(cfg, supply, video=video, block_kinds=kinds)

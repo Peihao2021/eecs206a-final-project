@@ -27,7 +27,7 @@ class SimRobot(RobotBackend):
 
     def __init__(self, cfg: Config, block_poses: list[np.ndarray], T_flange_cam: np.ndarray | None = None,
                  tag: dict | None = None, video: VideoSink | None = None, q0=None, targets: list | None = None,
-                 table_plane=None, block_kinds: list[str] | None = None):
+                 table_plane=None, block_kinds: list[str] | None = None, corner_tag: dict | None = None):
         """``table_plane`` (perception.Plane): make the physical table slightly tilted w.r.t. base_link
         (gravity stays perpendicular to it), as on a real bench where robot and desk are separate."""
         super().__init__()
@@ -37,7 +37,7 @@ class SimRobot(RobotBackend):
         if len(self.block_kinds) != len(block_poses):
             raise ValueError("supply poses and kinds must have the same length")
         self.sc = S.build(cfg, len(block_poses), "sim", T_flange_cam=self.T_flange_cam, tag=tag,
-                          block_kinds=self.block_kinds)
+                          block_kinds=self.block_kinds, corner_tag=corner_tag)
         self.mj = self.sc.mj
         self.m = self.sc.model
         if table_plane is not None:

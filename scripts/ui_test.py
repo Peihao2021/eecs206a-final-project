@@ -50,6 +50,50 @@ async def check_mixed(pg):
     assert await pg.locator('#labels div').count() == 0
     print('mixed manual design: thin/thick clicks, support heights, file round trip and edits during agent generation passed')
 
+async def check_areas(pg):
+    """Use the real workspace endpoints of test_workspace_editor.py --serve on a simulated wrist."""
+    await pg.click('#tabs [data-tab=robot]')
+    await pg.click('#areaEdit')
+    await pg.wait_for_selector('#areaCanvas:visible')
+    async def value(id):
+        return float(await pg.input_value('#' + id))
+    snap = await pg.evaluate("fetch('/api/real/workspace/editor').then(r=>r.json())")
+    rect = await pg.locator('#areaCanvas').bounding_box()
+    H = snap["projection"]
+    def screen(x, y):
+        u, v, w = [r[0]*x+r[1]*y+r[2] for r in H]
+        scale = min(rect["width"]/snap["width"],rect["height"]/snap["height"])
+        return (rect["x"]+(rect["width"]-scale*snap["width"])/2+scale*u/w,
+                rect["y"]+(rect["height"]-scale*snap["height"])/2+scale*v/w)
+    await pg.click('input[name=area][value=supply]')
+    await pg.fill('#areaX', '500')
+    await pg.fill('#areaY', '15')
+    await pg.fill('#areaYaw', '0')
+    async def drag(a, b):
+        await pg.mouse.move(*screen(*a))
+        await pg.mouse.down()
+        await pg.mouse.move(*screen(*b), steps=5)
+        await pg.mouse.up()
+    await drag((.50,.015), (.51,.03))
+    assert abs(await value('areaX')-510)<1 and abs(await value('areaY')-30)<1 and await value('areaYaw')==0
+    arm = .34 * snap["areas"]["supply"]["size"][0]
+    await drag((.51+arm,.03), (.51,.03+arm))
+    assert abs(await value('areaYaw')-90)<1 and abs(await value('areaX')-510)<1 and abs(await value('areaY')-30)<1
+    await pg.click('#areaTurnLeft')
+    assert abs(await value('areaYaw')-85)<1
+    await pg.click('#areaSave')
+    await pg.wait_for_selector('#areaCanvas',state='hidden')
+    saved=await pg.evaluate("fetch('/api/real/status').then(r=>r.json()).then(s=>s.workspace.supply)")
+    assert abs(saved["yaw_deg"]-85)<1 and abs(saved["center"][0]-.510)<.001
+    await pg.click('#areaEdit')
+    await pg.wait_for_selector('#areaCanvas:visible')
+    await pg.fill('#areaX','600')
+    await pg.click('#areaCancel')
+    persisted=await pg.evaluate("fetch('/api/real/status').then(r=>r.json()).then(s=>s.workspace.supply)")
+    assert persisted == saved
+    print("PASS: drag translation, rotate handle, 5-degree nudge, Save and Cancel on the tilted simulated table")
+
+
 async def main():
     async with async_playwright() as p:
         b = await p.chromium.launch(channel="chrome", headless=True,
@@ -58,8 +102,55 @@ async def main():
         errs = []
         pg.on("console", lambda m: errs.append(m.text) if m.type == "error" else None)
         pg.on("pageerror", lambda e: errs.append(str(e)))
+        if "--lab-status" in sys.argv:
+            snapshot = {"by_kind": {"thin": {"available": 5, "poses": {"flat": 1, "upright": 4}, "needed": 5}}}
+            current = {"by_kind": {"thin": {"available": 4, "poses": {"upright": 4}, "needed": 5}}}
+            observed_states = []
+            async def status(route):
+                res = await route.fetch()
+                st = await res.json()
+                st.update(connected=True, gripper_closed=observed_states[-1] if observed_states else None,
+                          scan={"count": 5, "age": 132, "detections": [], "inventory": snapshot})
+                await route.fulfill(json=st)
+            async def set_grip(route):
+                payload = route.request.post_data_json
+                assert payload["action"] == "set"
+                observed_states.append(payload["closed"])
+                await route.fulfill(json={"ok": True})
+            await pg.route('**/api/real/status', status)
+            await pg.route('**/api/real/gripper', set_grip)
+            job = {
+                "id": "lab-run", "title": "real robot execution", "kind": "real", "state": "failed", "log": [],
+                "log_next": 0, "error": "only 4 usable thin blocks", "result": {"ok": False},
+                "progress": {"inventory": current}}
+            await pg.route('**/api/job?*', lambda route: route.fulfill(json=job))
         await pg.goto(URL)
         await pg.wait_for_timeout(1800)
+        if "--lab-status" in sys.argv:
+            await pg.click('#tabs [data-tab=robot]')
+            await pg.wait_for_selector('#confirmGripOpen:visible')
+            assert await pg.is_disabled('#gripToggle')
+            assert 'unknown' == await pg.inner_text('#gripState')
+            assert 'thin 5 available / 5 needed' in await pg.inner_text('#scanInfo')
+            assert 'thin 4 available / 5 needed' in await pg.inner_text('#runInventory')
+            await pg.click('#confirmGripOpen')
+            await pg.wait_for_function("document.querySelector('#gripState').textContent === 'open'")
+            assert observed_states == [False], observed_states
+            job.update(state="done", error="", result={"ok": True, "report": {"robot_time": 103, "verify": {"blocks": [
+                {"block": 2, "status": "occluded", "pose_verified": False},
+                {"block": 5, "status": "ok", "pose_verified": False}]}}})
+            await pg.reload()
+            await pg.wait_for_function("document.querySelector('#realResult').textContent.includes('Covered at final check: #2')")
+            assert "full pose unmeasured: #5" in await pg.text_content('#realResult')
+            assert not errs, errs
+            print("PASS: saved vs execution inventory, unknown gripper and observed open state")
+            await b.close()
+            return
+        if "--areas" in sys.argv:
+            await check_areas(pg)
+            assert not errs, errs
+            await b.close()
+            return
         if "--mixed" in sys.argv:
             await check_mixed(pg)
             assert not errs, errs

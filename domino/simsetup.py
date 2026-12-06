@@ -7,12 +7,26 @@ from . import geometry as g
 from .config import Config
 
 
+def supply_orients(count: int, seed: int, layout: str) -> list[str]:
+    if layout in g.ORIENTS:
+        return [layout] * count
+    if layout != "mixed":
+        raise ValueError("starting poses must be mixed, upright, side or flat")
+    rng = np.random.default_rng(seed)
+    choices = list(rng.permutation(g.ORIENTS))
+    poses = [choices[i % len(choices)] for i in range(count)]
+    rng.shuffle(poses)
+    return poses
+
+
 def random_supply(cfg: Config, n: int, seed: int = 0, orients: list[str] | None = None,
                   min_gap: float = 0.058, plane=None, kinds: list[str] | None = None) -> list[np.ndarray]:
-    """n upright blocks scattered in the supply area with random yaw (like a person would drop them)."""
+    """Scatter separated blocks at random headings with the requested resting poses."""
     rng = np.random.default_rng(seed)
     if kinds is not None and len(kinds) != n:
         raise ValueError("supply poses and kinds must have the same length")
+    if orients is not None and (len(orients) != n or any(p not in g.ORIENTS for p in orients)):
+        raise ValueError("each supply block needs a valid resting pose")
     sup = cfg["workspace"]["supply"]
     c = np.array(sup["center"], float)
     hx, hy = sup["size"][0] / 2 - 0.035, sup["size"][1] / 2 - 0.035

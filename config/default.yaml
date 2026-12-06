@@ -95,6 +95,7 @@ motion:
   side_heights: [0.034, 0.030, 0.038]
   flat_tip_clearance: 0.0025   # fingertip height above the surface when pinching a flat block
   place_drop: 0.0010           # release height above the support when contact-guided placement is inactive [m]
+  upper_upright_drop: 0.0030   # open-loop standoff for a slender post on a fully supporting upper storey [m]
   guarded_place: false         # true: with a wrist force signal, lower the block until the support is FELT, then let go
   place_search: 0.004          # ... feeling for it from this far above to this far below the expected height
   place_force: 6.0             # N, contact threshold during the slow search (8 mm/s)
@@ -106,7 +107,7 @@ motion:
   step_retries: 2              # a step that went wrong is tried again this often (after looking at the tables again)
   check_tol: 0.005             # after a placement the block may be this far off [m] ...
   check_tol_deg: 7.0           # re-grasp before the 8 degree final placement limit
-  learn_release: true          # learn the offset blocks get when the fingers let go, and aim against it
+  learn_release: true          # compensate corroborated horizontal drag on a retry of this block only
   gripper_feedback: true       # use the gripper's own object detection if it can be reached
   knock_mode: auto             # auto | inplace | staging  (where upright blocks get knocked over)
   push_height: 0.040

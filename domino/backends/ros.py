@@ -6,6 +6,7 @@ import os
 import subprocess
 import threading
 import time
+import uuid
 from functools import lru_cache
 from pathlib import Path
 
@@ -14,6 +15,22 @@ import numpy as np
 from .. import wire
 from ..config import ROOT, RUNS_DIR, Config
 from .base import Frame, RobotBackend, RobotError, Stopped
+
+
+class BridgeError(RobotError):
+    def __init__(self, message, *, uncertain=False, timed_out=False):
+        super().__init__(message)
+        self.uncertain = uncertain
+        self.timed_out = timed_out
+
+
+def _check_bridge_status(header):
+    if not isinstance(header, dict) or not header.get("ok"):
+        raise RobotError(f"the existing ROS bridge returned an invalid status reply: {header}")
+    version = header.get("bridge_protocol", "unversioned")
+    if version != wire.BRIDGE_PROTOCOL:
+        raise RobotError(f"incompatible running ROS bridge (protocol {version}, app requires {wire.BRIDGE_PROTOCOL}). "
+                         "Once the arm is stationary, restart the bridge from this checkout and reconnect.")
 
 
 # ----------------------------------------------------------------------------- bridge process
@@ -44,9 +61,12 @@ class BridgeProcess:
     def alive(self) -> bool:
         try:
             hdr, _ = wire.request("127.0.0.1", self.port, "status", timeout=1.5)
-            return bool(hdr.get("ok"))
-        except Exception:
-            return False
+        except wire.RequestError as e:
+            if e.phase == "connecting" and isinstance(e.__cause__, ConnectionRefusedError):
+                return False
+            raise RobotError(f"cannot verify the existing bridge on port {self.port}: {e}") from e
+        _check_bridge_status(hdr)
+        return True
 
     def ensure(self, log=print, timeout: float = 20.0) -> None:
         if self.alive():
@@ -186,24 +206,36 @@ class RosRobot(RobotBackend):
         self.debug_until = 0.0
         self.vmax = np.array(cfg["robot"]["vmax"]) * cfg["real"]["max_speed"] * 1.15
         self._exec_lock = threading.Lock()
+        self._grip_lock = threading.Lock()
         self.rec = None                    # recorder.Recorder: saves every captured frame of the session
         self._grip_sock = None             # the gripper's own socket interface on the robot controller (if reachable)
         self._grip_fb: bool | None = None  # None = not probed yet
 
     # ------------------------------------------------------------------ plumbing
     def req(self, op: str, timeout: float = 5.0, **params) -> tuple[dict, list]:
+        if op in ("execute", "toggle"):
+            # The process at this port can change after Connect. Check it before
+            # submitting each actuator command. STOP remains available at all times.
+            self.status()
         try:
             hdr, blobs = wire.request("127.0.0.1", self.port, op, timeout=timeout, **params)
-        except (OSError, ConnectionError) as e:
-            raise RobotError(f"lost the connection to the ROS 2 bridge ({e})") from None
+        except wire.RequestError as e:
+            uncertain = op in ("execute", "toggle") and e.phase != "connecting"
+            detail = f"{e} (request budget {timeout:.2f}s)"
+            if uncertain:
+                detail += "; command may already have reached the controller"
+            raise BridgeError(detail, uncertain=uncertain, timed_out=e.timed_out) from None
         if not hdr.get("ok"):
             if hdr.get("canceled"):
                 raise Stopped()
-            raise RobotError(hdr.get("error") or f"bridge request '{op}' failed")
+            raise BridgeError(hdr.get("error") or f"bridge request '{op}' failed",
+                              uncertain=bool(hdr.get("uncertain")), timed_out=bool(hdr.get("timed_out")))
         return hdr, blobs
 
     def status(self) -> dict:
-        return self.req("status")[0]
+        header = self.req("status")[0]
+        _check_bridge_status(header)
+        return header
 
     # ------------------------------------------------------------------ arm
     def get_q(self) -> np.ndarray:
@@ -227,6 +259,15 @@ class RosRobot(RobotBackend):
         return np.array(hdr["q_contact"], float) if hdr.get("contact") else None
 
     def _execute(self, traj, guard: float | None) -> dict:
+        with self._exec_lock:
+            try:
+                return self._execute_locked(traj, guard)
+            except RobotError as e:
+                if getattr(traj, "label", ""):
+                    e.args = (f"trajectory '{traj.label}': {e}",)
+                raise
+
+    def _execute_locked(self, traj, guard):
         self.check_stop()
         q_now = self.get_q()
         err = float(np.abs(q_now - traj.q[0]).max())
@@ -247,22 +288,39 @@ class RosRobot(RobotBackend):
             qds.append([float(v) for v in qd])
         qds[-1] = [0.0] * 6
         done = threading.Event()
+        motion_id = uuid.uuid4().hex
+
+        def stop_goal():
+            try:
+                response, _ = wire.request("127.0.0.1", self.port, "stop", timeout=2.0, motion_id=motion_id)
+                return bool(response.get("ok"))
+            except wire.RequestError:
+                return False
 
         def watch():
             while not done.wait(0.05):
                 if self.stop_event.is_set():
-                    try:
-                        wire.request("127.0.0.1", self.port, "stop", timeout=2.0)
-                    except Exception:
-                        pass
+                    stop_goal()
                     return
 
-        threading.Thread(target=watch, daemon=True).start()
         extra = {} if guard is None else {"guard_force": guard}
+        budget = traj.duration * 6 + 20.0
+        # Beyond the normal deadline the bridge requires fresh measured progress.
+        # Reserve time on TCP for goal discovery, acknowledgement and cancellation.
+        hard_budget = budget + min(traj.duration * 6 + 10.0, 180.0)
         try:
-            with self._exec_lock:
-                hdr, _ = self.req("execute", timeout=traj.duration * 6 + 25.0, t=ts, q=qs, qd=qds,
-                                  timeout_s=traj.duration * 6 + 20.0, **extra)
+            self.check_stop()
+            threading.Thread(target=watch, daemon=True).start()
+            hdr, _ = self.req("execute", timeout=hard_budget + 14.0, t=ts, q=qs, qd=qds,
+                              timeout_s=budget, max_timeout_s=hard_budget, motion_id=motion_id, **extra)
+        except BridgeError as e:
+            if e.uncertain:
+                message = ("The bridge received STOP for this goal." if stop_goal()
+                           else "The bridge did not acknowledge STOP for this goal.")
+                raise BridgeError(f"{e}. {message} Verify the arm state on the pendant.", uncertain=True) from e
+            if self.stop_event.is_set():
+                raise Stopped() from None
+            raise
         except RobotError:
             if self.stop_event.is_set():
                 raise Stopped() from None
@@ -270,24 +328,86 @@ class RosRobot(RobotBackend):
         finally:
             done.set()
         self.check_stop()
-        time.sleep(0.05)
         if hdr.get("contact"):
-            time.sleep(0.25)                               # let the arm come to rest where it touched
+            self.wait(0.30)                                # let the arm come to rest where it touched
             return hdr
-        err = float(np.abs(self.get_q() - traj.q[-1]).max())
-        if err > 0.02:
-            raise RobotError(f"the arm stopped {np.degrees(err):.1f} deg short of the goal (protective stop?)")
+        self._confirm_endpoint(traj.q[-1])
         return hdr
+
+    def _confirm_endpoint(self, target):
+        # Action results and /joint_states arrive separately. Only accept feedback
+        # received since controller success. Never resend or continue an unfinished move.
+        start = time.monotonic()
+        start_wall = time.time()
+        deadline = start + 1.25
+        error = None
+        last_observation = "no joint sample"
+        while time.monotonic() < deadline:
+            self.check_stop()
+            try:
+                requested = time.monotonic()
+                sample, _ = self.req("joints", timeout=max(.005, min(.20, deadline - time.monotonic())))
+                q = np.asarray(sample["q"], dtype=float)
+                last_observation = f"joint sample age {sample['age']:.3f}s"
+                stamp = sample.get("received_at")
+                if stamp is not None:
+                    fresh = stamp >= start_wall and 0 <= time.time() - stamp <= .1
+                else:
+                    fresh = (0 <= sample["age"] <= requested - start and
+                             sample["age"] + time.monotonic() - requested <= .1)
+                if fresh and q.shape == (6,) and np.isfinite(q).all():
+                    error = float(np.abs(q - target).max())
+                    if error <= .02:
+                        return
+            except BridgeError as e:
+                if not e.timed_out:
+                    raise RobotError(f"endpoint confirmation after controller success: {e}") from e
+                last_observation = str(e)
+            self.wait(min(.02, max(0.0, deadline - time.monotonic())))
+        if error is None:
+            raise RobotError(f"endpoint confirmation: controller reported success, but no fresh joint feedback "
+                             f"within 1.25s ({last_observation})")
+        raise RobotError(f"endpoint confirmation: last measured joint error {np.degrees(error):.1f} deg "
+                         f"after controller success ({last_observation})")
 
     # ------------------------------------------------------------------ gripper
     def toggle_gripper(self) -> None:
-        self.req("toggle", timeout=12.0)
-        self.gripper_closed = not self.gripper_closed
+        self.check_stop()
+        with self._grip_lock:
+            self._toggle()
         self.wait(self.cfg["gripper"]["toggle_time"])
 
+    def _toggle(self):
+        self.check_stop()
+        if self.gripper_closed is None:
+            raise RobotError("gripper position unknown; observe the fingers and set their open/closed state first")
+        toggle_id = uuid.uuid4().hex
+        try:
+            self.req("toggle", timeout=12.0, toggle_id=toggle_id)
+        except BridgeError as e:
+            if e.uncertain:
+                self.gripper_closed = None
+                raise RobotError(f"{e}. Observe the fingers and set their open/closed state before another toggle.") from e
+            raise
+        try:
+            self.req("gripper_state", toggle_id=toggle_id)
+        except BridgeError as e:
+            self.gripper_closed = None
+            raise RobotError(f"gripper service succeeded but the bridge did not record receipt: {e}. "
+                             "Observe the fingers and confirm their open/closed state.") from e
+        self.gripper_closed = not self.gripper_closed
+
+    def confirm_gripper_state(self, closed: bool) -> None:
+        with self._grip_lock:
+            self.req("gripper_state")
+            self.gripper_closed = closed
+
     def set_gripper(self, closed: bool) -> None:
-        if closed != self.gripper_closed:
-            self.toggle_gripper()
+        with self._grip_lock:
+            if closed == self.gripper_closed:
+                return
+            self._toggle()
+        self.wait(self.cfg["gripper"]["toggle_time"])
 
     def _gripper_get(self, var: str) -> int | None:
         """Read one variable (POS, OBJ, ...) from the Hand-E's socket interface on the UR controller
@@ -315,6 +435,8 @@ class RosRobot(RobotBackend):
     def holding(self) -> bool | None:
         """Is there an object between the closed fingers?  Uses the gripper's finger position
         (255 = fully closed on nothing).  None if the gripper cannot be asked."""
+        if self.gripper_closed is None:
+            return None
         if self._grip_fb is None:
             self._grip_fb = self._gripper_get("POS") is not None
         if not self._grip_fb:
@@ -355,17 +477,24 @@ class RosRobot(RobotBackend):
         correction from the calibration.  Every frame is saved by the session recorder."""
         self.check_stop()
         t0 = time.time()
-        f = self._frame(t0, True, 4.0)
+        try:
+            f = self._frame(t0, True, 4.0)
+        except RobotError as e:
+            e.args = (f"RGB-D capture ({self.label} / {self.sub}): {e}",)
+            raise
         stack = [f.depth]
         q0 = f.q.copy()
         n_avg = max(int(self.cfg["real"].get("depth_frames", 5)), 1)
         moving = False
         for _ in range(n_avg + 2):
+            self.check_stop()
             if len(stack) >= n_avg:
                 break
             try:
                 g2 = self._frame(f.stamp + 1e-3, True, 1.0)
-            except RobotError:
+            except BridgeError as e:
+                if not e.timed_out:
+                    raise
                 break
             if np.abs(g2.q - q0).max() > 0.002:
                 # Reset the stack once the arm settles; a median across two wrist

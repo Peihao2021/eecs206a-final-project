@@ -72,9 +72,15 @@ class FakeLab(Node):
         plane = simsetup.tilted_table(cfg, args.tilt, 1.1) if args.tilt > 0 else None
         self.plane = plane
         self.block_kinds = simsetup.supply_kinds(cfg, args.blocks or sum(cfg.inventory.values()), args.seed)
-        supply = simsetup.random_supply(cfg, len(self.block_kinds), args.seed, plane=plane, kinds=self.block_kinds)
+        orients = simsetup.supply_orients(len(self.block_kinds), args.seed, args.stock_pose)
+        supply = simsetup.random_supply(cfg, len(self.block_kinds), args.seed, plane=plane, kinds=self.block_kinds,
+                                        orients=orients)
         tag = {"id": 0, "size": args.tag_size, "xy": [0.50, 0.0], "yaw": 0.3, "dictionary": "DICT_4X4_250"}
-        self.sim = SimRobot(cfg, supply, T_flange_cam=T_cam, tag=tag, table_plane=plane, block_kinds=self.block_kinds)
+        from domino import corner_marker as M
+        corner_tag = M.tag_spec(simsetup.true_build_frame(cfg, plane), cfg["workspace"]["build"]["size"],
+                                args.corner_marker) if args.corner_marker else None
+        self.sim = SimRobot(cfg, supply, T_flange_cam=T_cam, tag=tag, table_plane=plane, block_kinds=self.block_kinds,
+                            corner_tag=corner_tag)
         if args.depth_scale != 1.0:
             self.sim.depth_err = (args.depth_scale, 0.0)
         # start like after `tuck`: camera looking down between the two areas
@@ -286,6 +292,8 @@ def main():
     ap.add_argument("--gripper-extra", type=float, default=0.004)
     ap.add_argument("--closing-axis", type=float, default=90.0, help="true finger closing axis in the flange frame [deg]")
     ap.add_argument("--tag-size", type=float, default=0.15)
+    ap.add_argument("--stock-pose", choices=("mixed", "upright", "side", "flat"), default="upright")
+    ap.add_argument("--corner-marker", choices=("+x+y", "+x-y", "-x+y", "-x-y"))
     ap.add_argument("--depth-scale", type=float, default=0.962, help="the depth camera reads this fraction of the truth")
     ap.add_argument("--joint-offset", type=float, default=0.06, help="max encoder zero offset per joint [deg]")
     ap.add_argument("--tilt", type=float, default=0.5, help="table tilt w.r.t. the robot base [deg]")

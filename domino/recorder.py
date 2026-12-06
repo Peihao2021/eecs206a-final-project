@@ -35,6 +35,7 @@ class Recorder:
         (self.root / "frames").mkdir(parents=True, exist_ok=True)
         self.n = 0
         self._lock = threading.Lock()
+        self.note("session_start", software=SOFTWARE_REVISION)
 
     # ------------------------------------------------------------------ writers (never raise)
     def _index(self, rec: dict):
@@ -89,10 +90,17 @@ class Recorder:
 
 def _git_rev() -> str:
     try:
-        return subprocess.run(["git", "-C", str(ROOT), "log", "-1", "--format=%h %ci %s"], capture_output=True,
-                              text=True, timeout=3).stdout.strip()
+        cmd = ["git", "-C", str(ROOT)]
+        revision = subprocess.check_output(cmd + ["rev-parse", "--short", "HEAD"], text=True,
+                                           stderr=subprocess.DEVNULL, timeout=3).strip()
+        changed = subprocess.check_output(cmd + ["status", "--porcelain", "--", "domino", "bridge",
+                                          "config/default.yaml", "web"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+        return revision + (" + local changes" if changed else "")
     except Exception:  # noqa: BLE001
         return "?"
+
+
+SOFTWARE_REVISION = _git_rev()
 
 
 def pack_bundle(extra: dict | None = None, max_mb: float = 400.0) -> Path:

@@ -28,6 +28,7 @@
     <img id="simStream" class="media hidden" alt="simulation">
     <video id="simVideo" class="media hidden" controls loop muted playsinline></video>
     <img id="camStream" class="media hidden" alt="wrist camera">
+    <canvas id="areaCanvas" class="media hidden" aria-label="Work area editor on a fixed camera frame"></canvas>
     <div id="viewHint" class="hint"></div>
     <div id="viewBar">
       <button data-view="iso">3D</button><button data-view="top">Top</button><button data-view="front">Front</button>
@@ -90,6 +91,7 @@
         <label class="inl">Layout seed <input type="number" id="simSeed" value="7"></label>
       </div>
       <label class="check hidden" id="twinRow"><input type="checkbox" id="simTwin"> use the blocks scanned on the real table (digital twin)</label>
+      <label>Starting poses <select id="simStockPose"><option value="mixed">Mixed poses</option><option value="upright">All standing</option><option value="side">All on edge</option><option value="flat">All lying flat</option></select></label>
       <label class="check"><input type="checkbox" id="simVerify" checked> check and correct each placement</label>
       <label class="check"><input type="checkbox" id="simGuard"> set blocks down by feel (wrist force sensor)</label>
       <div class="row">
@@ -124,6 +126,10 @@
           <button id="gripToggle">Toggle gripper</button>
           <span class="muted small">software thinks it is</span>
           <button id="gripState" class="pill">open</button>
+          <span id="confirmGrip" class="hidden">
+            <button id="confirmGripOpen">I see open fingers</button>
+            <button id="confirmGripClosed">I see closed fingers</button>
+          </span>
         </div>
         <p class="muted small">If that is wrong, click the pill to correct it (the lab gripper is only a toggle).</p>
         <div class="ask" id="dirAsk"><b>Finger direction</b> — nothing moves. With the arm at the observe pose, look at the gripper: how do its two fingers sit relative to the robot base?
@@ -177,26 +183,45 @@
 
       <div class="sec" id="sec-work">
         <h3><span class="tick" id="tk-work"></span>6 · Work areas</h3>
-        <p class="muted small">Click on the camera image to move an area (outlines are drawn on the live image).</p>
+        <button id="areaEdit">Edit areas on camera image</button>
+        <div id="areaTools" class="hidden">
+        <p class="muted small">Drag a box to move it. Drag its +X handle to rotate around its centre. Click empty table to move the selected centre.</p>
         <div class="row seg">
           <label><input type="radio" name="area" value="build" checked> build plate</label>
           <label><input type="radio" name="area" value="supply"> supply area</label>
-          <button id="areaDefault">Reset</button>
         </div>
-        <button id="supplyDefault" class="hidden">Use default supply size</button>
+        <div class="areaCoords">
+          <label>Base X (mm)<input id="areaX" type="number" step="1"></label>
+          <label>Base Y (mm)<input id="areaY" type="number" step="1"></label>
+          <label>Yaw (°)<input id="areaYaw" type="number" step="1"></label>
+        </div>
+        <div class="row"><button id="areaTurnLeft">−5°</button><button id="areaTurnRight">+5°</button><button id="areaDefault">Reset both in preview</button></div>
+        <button id="supplyDefault">Use default supply size</button>
+        <div class="row"><button id="areaSave" class="primary">Save areas</button><button id="areaCancel">Cancel</button></div>
+        </div>
         <div id="workInfo" class="muted small"></div>
+        <details id="markerControls">
+          <summary>Build plate corner marker (optional)</summary>
+          <p class="muted small">Print at 100% and measure the 50 mm black square. Align its +X and +Y with the design axes, and leave a 5 mm gap to each board edge. Keep this marker fixed during the build.</p>
+          <p><a href="/corner-marker-23.pdf" target="_blank" rel="noopener">Print 50 mm marker · ID 23</a></p>
+          <label>Plate corner <select id="markerCorner"><option>+x+y</option><option>+x-y</option><option>-x+y</option><option>-x-y</option></select></label>
+          <div class="row"><button id="markerRegister">Locate plate from marker</button><button id="markerClear">Disable marker</button></div>
+          <div id="markerInfo" class="muted small" aria-live="polite"></div>
+        </details>
       </div>
 
       <div class="sec" id="sec-run">
         <h3>7 · Build</h3>
-        <p class="muted small">Stand the blocks upright in the supply area, ≥ 6 cm apart. Leave any correctly placed blocks on the build plate to resume a stopped run. Keep the strip of table between the two areas empty (blocks get knocked over there). Take the tag away.</p>
+        <p class="muted small">Supply blocks can stand, lie flat or rest on an edge at any heading. Leave room for the fingers and a visible tabletop patch for regrasping. Remove the large calibration tag. Leave the registered corner marker in place.</p>
         <div class="row"><button id="scanBtn">① Scan the table</button><span id="scanInfo" class="muted small"></span></div>
         <div class="row"><button id="twinBtn">② Simulate with the scanned blocks</button></div>
         <label>Robot speed <span id="realSpeedLbl">30%</span><input type="range" id="realSpeed" min="10" max="60" step="5" value="30"></label>
         <label class="check" title="After every block the camera looks at the build area. The log says how far the block is from its target; a block that moved, fell over or is missing is picked up and placed again."><input type="checkbox" id="realVerify" checked> check every block after placing it and put it right if needed</label>
         <label class="check" title="Lowers each block slowly until the wrist force sensor feels the support, lifts 0.7 mm and lets go. Unchecked: lets go 1 mm above the expected height."><input type="checkbox" id="realGuard"> set blocks down by feel (wrist force sensor) — use it once ② Auto touch has worked</label>
         <button id="execBtn" class="go big">③ EXECUTE ON THE ROBOT</button>
+        <div id="runInventory" class="muted small" aria-live="polite"></div>
         <ol id="realSteps" class="plan"></ol>
+        <div id="placementCheck" class="muted small" aria-live="polite"></div>
         <div id="realResult"></div>
       </div>
 

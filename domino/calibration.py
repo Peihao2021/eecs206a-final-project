@@ -123,23 +123,30 @@ def tag_pose(corners: np.ndarray, size: float, K: np.ndarray, dist=None, normal_
     return cands[0]
 
 
-def observe_tag(frame: Frame, size: float | None, want: dict | None = None) -> dict | None:
+def observe_tag(frame: Frame, size: float | None, want: dict | None = None, exclude: dict | None = None) -> dict | None:
     """Detect the calibration tag in a frame -> {'dict','id','corners','size','T_cam_tag','err'}."""
-    tags = find_tags(frame.color, [want["dict"]] if want else None)
-    if want:
-        tags = [t for t in tags if t["id"] == want["id"]]
-    if not tags:
-        return None
-    t = tags[0]
-    C3, n = tag_plane_from_depth(t["corners"], frame.depth, frame.K)
-    sd = _mean_side(C3)
-    s = size or sd
-    if s is None:
-        return None
-    T, err = tag_pose(t["corners"], s, frame.K, frame.dist, n)
-    t.update(size=float(s), T_cam_tag=T, err=err, normal=n, K=frame.K, size_depth=sd, depth_corners=C3,
-             depth_dist=None if C3 is None else float(np.linalg.norm(C3.mean(0))))
-    return t
+    for dictionary in ([want["dict"]] if want else DICTS):
+        for t in find_tags(frame.color, [dictionary]):
+            if want and t["id"] != want["id"]:
+                continue
+            if (exclude and t["id"] == exclude["marker_id"]
+                    and dictionary.rsplit("_", 1)[0] == exclude["dictionary"].rsplit("_", 1)[0]):
+                continue
+            C3, n = tag_plane_from_depth(t["corners"], frame.depth, frame.K)
+            sd = _mean_side(C3)
+            # A second 50 mm plate marker may be in view during the 150 mm
+            # hand-eye procedure. Retain tolerance for real depth-scale errors
+            # and mismeasured print sizes, while rejecting a different scale.
+            if not want and size and sd is not None and not 0.55 <= sd / size <= 1.65:
+                continue
+            s = size or sd
+            if s is None:
+                continue
+            T, err = tag_pose(t["corners"], s, frame.K, frame.dist, n)
+            t.update(size=float(s), T_cam_tag=T, err=err, normal=n, K=frame.K, size_depth=sd, depth_corners=C3,
+                     depth_dist=None if C3 is None else float(np.linalg.norm(C3.mean(0))))
+            return t
+    return None
 
 
 # ----------------------------------------------------------------------------- AX = XB
@@ -396,7 +403,7 @@ def fit_depth(z_meas: np.ndarray, z_true: np.ndarray) -> tuple[tuple[float, floa
 
 # ----------------------------------------------------------------------------- the procedure
 def run_handeye(ex, log=print, tag_size: float | None = None, n_views: int = 14, progress=None,
-                spin: bool = True) -> dict:
+                spin: bool = True, exclude_marker: dict | None = None) -> dict:
     """``ex`` is an Executor bound to the (real or simulated) robot standing at a pose where the
     camera sees the tag.  Returns the calibration result; the caller stores it."""
     bk, ur, cfg = ex.bk, ex.ur, ex.cfg
@@ -406,14 +413,15 @@ def run_handeye(ex, log=print, tag_size: float | None = None, n_views: int = 14,
     raw_before = bk.raw_depth
     bk.raw_depth = True                              # the depth correction is one of the things we measure
     try:
-        return _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle, q0)
+        return _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle, q0,
+                            exclude_marker or cfg["workspace"].get("corner_marker"))
     finally:
         bk.raw_depth = raw_before
 
 
-def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle, q0) -> dict:
+def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle, q0, exclude_marker) -> dict:
     bk.wait(settle)
-    first = observe_tag(bk.capture(), tag_size)
+    first = observe_tag(bk.capture(), tag_size, exclude=exclude_marker)
     if first is None:
         raise CalibError("no ArUco / AprilTag marker with valid depth is visible. Put a tag flat on the table "
                          "under the camera (20-45 cm away) and try again.")

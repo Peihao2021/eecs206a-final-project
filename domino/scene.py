@@ -153,18 +153,26 @@ def sim_intrinsics(cfg: Config) -> tuple[np.ndarray, float]:
 
 def make_tag_png(tag_id: int = 7, dictionary: str = "DICT_5X5_250", px: int = 600) -> Path:
     import cv2
+    import tempfile
+    out = RUNS_DIR / "tmp" / f"tag_{dictionary}_{tag_id}_{px}.png"
+    if out.is_file():
+        return out
     d = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dictionary))
     img = cv2.aruco.generateImageMarker(d, tag_id, px - 2 * (px // 8))
     img = cv2.copyMakeBorder(img, px // 8, px // 8, px // 8, px // 8, cv2.BORDER_CONSTANT, value=255)
-    out = RUNS_DIR / "tmp" / f"tag_{dictionary}_{tag_id}.png"
     out.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out), cv2.cvtColor(img, cv2.COLOR_GRAY2BGR))
+    success, png = cv2.imencode(".png", cv2.cvtColor(img, cv2.COLOR_GRAY2BGR))
+    if not success:
+        raise RuntimeError("could not encode simulated marker texture")
+    with tempfile.NamedTemporaryFile(dir=out.parent, delete=False) as temp:
+        temp.write(png.tobytes())
+    Path(temp.name).replace(out)
     return out
 
 
 # ----------------------------------------------------------------------------- full scene
 def build(cfg: Config, n_blocks: int = 10, mode: str = "sim", T_flange_cam: np.ndarray | None = None,
-          tag: dict | None = None, block_kinds: list[str] | None = None) -> "Scene":
+          tag: dict | None = None, block_kinds: list[str] | None = None, corner_tag: dict | None = None) -> "Scene":
     """mode: 'sim' (physics + visuals) | 'plan' (collision checking only) | 'gripper' (free gripper)."""
     mj = _mj()
     G = mj.mjtGeom
@@ -249,16 +257,18 @@ def build(cfg: Config, n_blocks: int = 10, mode: str = "sim", T_flange_cam: np.n
                 av.biasprm[:3] = [0, 0, -kv]
                 av.forcerange, av.forcelimited = [-fr, fr], True
             _add_visuals(mj, spec, cfg)
-            if tag:
-                png = make_tag_png(tag.get("id", 7), tag.get("dictionary", "DICT_5X5_250"))
-                spec.add_texture(name="tag_tex", type=mj.mjtTexture.mjTEXTURE_2D, file=str(png))
-                m = spec.add_material(name="tag_mat", texrepeat=[1, 1], texuniform=False, specular=0.0, shininess=0.0)
-                m.textures[mj.mjtTextureRole.mjTEXROLE_RGB] = "tag_tex"
-                half = tag["size"] / 0.75 / 2       # the png has a white border of 1/8 on each side
+            for name, marker in (("tag", tag), ("corner_tag", corner_tag)):
+                if marker is None:
+                    continue
+                png = make_tag_png(marker.get("id", 7), marker.get("dictionary", "DICT_5X5_250"))
+                spec.add_texture(name=f"{name}_tex", type=mj.mjtTexture.mjTEXTURE_2D, file=str(png))
+                m = spec.add_material(name=f"{name}_mat", texrepeat=[1, 1], texuniform=False, specular=0.0, shininess=0.0)
+                m.textures[mj.mjtTextureRole.mjTEXROLE_RGB] = f"{name}_tex"
+                half = marker["size"] / 0.75 / 2       # the png has a white border of 1/8 on each side
                 # a sheet of paper (0.15 mm); purely visual, so "touching the tag" means touching the table
-                w.add_geom(name="tag", type=G.mjGEOM_BOX, size=[half, half, 0.000075],
-                           pos=[tag["xy"][0], tag["xy"][1], tz + 0.000075], quat=g.quat_from_R(g.rot_z(tag.get("yaw", 0.0))),
-                           material="tag_mat", contype=0, conaffinity=0, group=1)
+                w.add_geom(name=name, type=G.mjGEOM_BOX, size=[half, half, 0.000075],
+                           pos=[marker["xy"][0], marker["xy"][1], tz + 0.000075], quat=g.quat_from_R(g.rot_z(marker.get("yaw", 0.0))),
+                           material=f"{name}_mat", contype=0, conaffinity=0, group=1)
 
     # --- blocks
     for i in range(n_blocks):

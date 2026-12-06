@@ -11,6 +11,17 @@ from __future__ import annotations
 import json
 import socket
 import struct
+import time
+
+
+BRIDGE_PROTOCOL = 2   # scoped STOP, confirmed action termination, gripper result receipts
+
+
+class RequestError(ConnectionError):
+    def __init__(self, op, phase, cause):
+        super().__init__(f"ROS bridge {op} {phase}: {cause}")
+        self.phase = phase
+        self.timed_out = isinstance(cause, TimeoutError)
 
 
 def send_msg(sock: socket.socket, header: dict, blobs=()) -> None:
@@ -20,9 +31,14 @@ def send_msg(sock: socket.socket, header: dict, blobs=()) -> None:
     sock.sendall(struct.pack("<II", len(hb), sum(h["_blobs"])) + hb + b"".join(blobs))
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+def _recv_exact(sock: socket.socket, n: int, deadline=None) -> bytes:
     buf = bytearray()
     while len(buf) < n:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("reply deadline exceeded")
+            sock.settimeout(remaining)
         chunk = sock.recv(min(n - len(buf), 1 << 20))
         if not chunk:
             raise ConnectionError("connection closed")
@@ -30,10 +46,12 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def recv_msg(sock: socket.socket) -> tuple[dict, list[bytes]]:
-    hl, bl = struct.unpack("<II", _recv_exact(sock, 8))
-    header = json.loads(_recv_exact(sock, hl).decode("utf-8"))
-    raw = _recv_exact(sock, bl) if bl else b""
+def recv_msg(sock: socket.socket, deadline=None) -> tuple[dict, list[bytes]]:
+    hl, bl = struct.unpack("<II", _recv_exact(sock, 8, deadline))
+    header = json.loads(_recv_exact(sock, hl, deadline).decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError("invalid ROS bridge message header")
+    raw = _recv_exact(sock, bl, deadline) if bl else b""
     blobs, off = [], 0
     for n in header.get("_blobs", []):
         blobs.append(raw[off:off + n])
@@ -43,7 +61,17 @@ def recv_msg(sock: socket.socket) -> tuple[dict, list[bytes]]:
 
 def request(host: str, port: int, op: str, timeout: float = 5.0, blobs=(), **params) -> tuple[dict, list[bytes]]:
     """One request / one reply on a fresh connection (cheap on localhost, trivially thread-safe)."""
-    with socket.create_connection((host, port), timeout=min(timeout, 3.0)) as s:
-        s.settimeout(timeout)
-        send_msg(s, {"op": op, **params}, blobs)
-        return recv_msg(s)
+    phase = "connecting"
+    deadline = time.monotonic() + timeout
+    try:
+        with socket.create_connection((host, port), timeout=min(timeout, 3.0)) as s:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("connection consumed request deadline")
+            phase = "sending request"
+            s.settimeout(remaining)
+            send_msg(s, {"op": op, **params}, blobs)
+            phase = "waiting for reply"
+            return recv_msg(s, deadline)
+    except (OSError, ValueError, struct.error) as e:
+        raise RequestError(op, phase, e) from e

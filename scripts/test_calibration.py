@@ -148,6 +148,8 @@ def check_saved_calibration():
                 assert job.state == "done", job.error
                 first = Config.read_calibration("testbench")
                 assert {"handeye", "table"}.issubset(first["done"])
+                restored = server.AppState().table_plane()
+                assert np.allclose(restored.n, app.plane.n) and np.isclose(restored.d, app.plane.d)
                 Config.write_calibration("testbench", {}, step="touch")
                 app.last_sim_ok = "previous structure"
                 with patch.object(C, "run_handeye", side_effect=C.CalibError("unreadable marker")):

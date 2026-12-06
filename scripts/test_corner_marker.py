@@ -1,0 +1,129 @@
+"""Independent RGB-D observations and MuJoCo checks for the 50 mm build marker."""
+import json
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import cv2
+import numpy as np
+
+from domino import calibration as C, corner_marker as M, geometry as g, perception as pc, simsetup
+from domino.backends.base import Frame
+from domino.backends.sim import SimRobot
+from domino.config import Config
+from domino.executor import Executor
+
+
+def frame_for(cfg, tag, camera, marker_id=23, stamp=10.0, noise=0.00025):
+    """Project the printed square and intersect optical rays with its physical plane."""
+    K = cfg.K
+    corners = C._obj(M.SIZE) @ tag[:3, :3].T + tag[:3, 3]
+    uv = pc.project(corners, camera, K).astype(np.float32)
+    image = cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250), marker_id, 256)
+    src = np.array([[0, 0], [255, 0], [255, 255], [0, 255]], np.float32)
+    w, h = cfg["camera"]["width"], cfg["camera"]["height"]
+    img = cv2.warpPerspective(image, cv2.getPerspectiveTransform(src, uv), (w, h), borderValue=255)
+    rows, cols = np.indices((h, w))
+    rays = np.stack([(cols - K[0, 2]) / K[0, 0], (rows - K[1, 2]) / K[1, 1], np.ones((h, w))], axis=-1) @ camera[:3, :3].T
+    normal = tag[:3, 2]
+    depth = (normal @ (tag[:3, 3] - camera[:3, 3])) / (rays @ normal)
+    depth += np.random.default_rng(39).normal(0, noise, depth.shape)
+    return Frame(cv2.cvtColor(img, cv2.COLOR_GRAY2RGB), depth.astype(np.float32), K, np.zeros(6), stamp)
+
+
+def rejects(action):
+    try:
+        action()
+    except C.CalibError:
+        return
+    raise AssertionError("unreliable corner marker was accepted")
+
+
+def measurements(cfg):
+    plane = simsetup.tilted_table(cfg, 1.0, 0.5)
+    for yaw_deg in (0, 43, 90, -140):
+        tag = plane.frame([0.52, 0.02], np.radians(yaw_deg))
+        camera = g.make_T(g.rot_z(0.3) @ np.diag([1, -1, -1]), tag[:3, 3] + [0.013, 0.008, 0.37])
+        frame = frame_for(cfg, tag, camera)
+        measured, _, _ = M._measure(frame, camera, 23, 10.05, 9.0)
+        assert np.linalg.norm(tag[:3, 3] - measured[:3, 3]) < 0.001
+        assert g.rot_angle(tag[:3, :3], measured[:3, :3]) < np.radians(0.6)
+    rejects(lambda: M._measure(frame, camera, 0, 10.1, 0))
+    rejects(lambda: M._measure(frame, camera, 23, 15.1, 0))
+    rejects(lambda: M._measure(frame, camera, 23, 10.1, frame.stamp))
+    assert C.observe_tag(frame, 0.15) is None
+    assert C.observe_tag(frame, None, exclude={"marker_id": 23, "dictionary": M.DICTIONARY}) is None
+    rejects(lambda: M._measure(frame_for(cfg, tag, camera, noise=0.006), camera, 23, 10.1, 0))
+    elevated = frame_for(cfg, tag, camera)
+    boundary = C.find_tags(elevated.color, [M.DICTIONARY])[0]["corners"]
+    patch_mask = np.zeros(elevated.depth.shape, np.uint8)
+    cv2.fillConvexPoly(patch_mask, np.rint(boundary).astype(np.int32), 1)
+    elevated.depth[patch_mask > 0] -= 0.012
+    rejects(lambda: M._measure(elevated, camera, 23, 10.1, 0))
+    frame.color[:] = 255
+    rejects(lambda: M._measure(frame, camera, 23, 10.1, 0))
+    tiny = frame_for(cfg, tag, camera)
+    tiny.depth[:] *= 0.3
+    rejects(lambda: M._measure(tiny, camera, 23, 10.1, 0))
+
+
+def physical_plate(cfg):
+    plane = simsetup.tilted_table(cfg, 0.8, 1.1)
+    plate = simsetup.true_build_frame(cfg, plane)
+    size = cfg["workspace"]["build"]["size"]
+    primary = {"id": 0, "size": 0.15, "xy": [0.50, -0.18], "yaw": 0.2, "dictionary": M.DICTIONARY}
+    for corner in M.CORNERS:
+        physical = M.tag_spec(plate, size, corner)
+        sim = SimRobot(cfg, [], tag=primary, corner_tag=physical, table_plane=plane)
+        try:
+            ex = Executor(cfg, sim, log=lambda _: None)
+            ex.table = ex.table_build = plane
+            ref = M.register(ex, corner)
+            json.dumps(ref, allow_nan=False)
+            assert np.linalg.norm(np.array(ref["build"]["center"]) - plate[:2, 3]) < 0.0015, ref
+            assert abs(ref["build"]["yaw_deg"] - cfg["workspace"]["build"]["yaw_deg"]) < 0.4
+            geom = sim.m.geom("corner_tag").id
+            original = sim.m.geom_pos[geom].copy()
+            frame, Tbc = ex.look(physical["xy"], 0.38, 0.0)
+            with patch.object(ex, "look", side_effect=AssertionError("aligned observation caused unnecessary motion")):
+                status = M.check(ex, ref, view=(frame, Tbc))
+            assert status["status"] == "aligned" and status["views"] == 1, status
+            if corner != "+x+y":
+                continue
+            sim.m.geom_pos[geom, 0] = original[0] + 0.0033
+            adjusted = M.check(ex, ref)
+            assert adjusted["status"] == "corrected" and adjusted["views"] == 2, adjusted
+            target = np.asarray(adjusted["T_base_build"])
+            assert abs(target[0, 3] - plate[0, 3] - 0.0033) < 0.001
+            assert np.allclose(target[:3, 2], plane.n)
+            frozen = M.check(ex, ref, frozen_frame=plate)
+            assert frozen["status"] == "unsafe" and frozen["T_base_build"] is None, frozen
+            assert M.check(ex, ref, frozen_frame=target)["status"] == "aligned"
+            # One trustworthy discrepant frame followed by a missing tag must
+            # not silently let a fixed-frame build continue.
+            view = ex.look(physical["xy"], 0.38, 0.0)
+            with patch.object(ex, "look", side_effect=C.CalibError("marker was covered")):
+                suspect = M.check(ex, ref, frozen_frame=plate, view=view)
+            assert suspect["status"] == "unsafe" and suspect["views"] == 1, suspect
+            sim.m.geom_pos[geom, 0] = original[0] + 0.015
+            unsafe = M.check(ex, ref)
+            assert unsafe["status"] == "unsafe" and unsafe["T_base_build"] is None, unsafe
+            sim.m.geom_pos[geom, 0] = original[0] + 0.5
+            lost = M.check(ex, ref, frozen_frame=target)
+            assert lost["status"] == "unavailable" and lost["T_base_build"] is None, lost
+            sim.m.geom_pos[geom] = original
+            sim.m.geom_quat[geom] = g.quat_from_R(g.R_from_quat(sim.m.geom_quat[geom]) @ g.rot_z(np.pi))
+            rejects(lambda: M.register(ex, corner))
+            print(f"3.3 mm translation measured as {adjusted['dx_mm']:.2f} mm; 15 mm displacement held")
+        finally:
+            sim.close()
+
+
+if __name__ == "__main__":
+    cfg = Config.load(calib=None)
+    measurements(cfg)
+    physical_plate(cfg)
+    print("PASS: four corners, rotated prints, dual markers on a tilted table, noise, wrong/hidden ID, "
+          "stale frames, planar correction, frozen frames and significant drift")

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import threading
@@ -32,7 +34,8 @@ from .backends.sim import SimRobot  # noqa: E402
 from .config import RUNS_DIR, WEB_DIR, Config, robot_name  # noqa: E402
 from .executor import Action, Executor, TaskError  # noqa: E402
 from .jobs import Job, Jobs  # noqa: E402
-from .recorder import Recorder, pack_bundle  # noqa: E402
+from .kinematics import UR  # noqa: E402
+from .recorder import Recorder, SOFTWARE_REVISION, pack_bundle  # noqa: E402
 from .structure import Structure  # noqa: E402
 from .video import LiveFeed, VideoSink, put_label  # noqa: E402
 from .world import GripperWorld  # noqa: E402
@@ -52,6 +55,7 @@ class AppState:
         self.preview_stop = threading.Event()
         self.scan: dict | None = None          # last real scan: {'poses': [...], 'detections': [...], 'time': t}
         self.tag_cache: dict | None = None
+        self.last_marker_check: dict | None = None
         self.plane: pc.Plane | None = None
         self.touch_ref: dict | None = None     # surface measured for the fingertip touch-off (calibration.touch_prepare)
         self.rec: Recorder | None = None       # records every frame / log line of the real-robot session
@@ -69,9 +73,15 @@ class AppState:
             self.bridge.cfg = self.cfg
             self.last_sim_ok = None
             self.scan = None
+            self.last_marker_check = None
 
     def table_plane(self) -> pc.Plane:
-        return self.plane or pc.Plane(np.array([0, 0, 1.0]), -self.cfg.table_z)
+        if self.plane is not None:
+            return self.plane
+        saved = self.cfg["workspace"].get("table_plane")
+        if saved:
+            return pc.Plane(np.asarray(saved["n"], float), float(saved["d"]))
+        return pc.Plane.level(self.cfg.table_z)
 
 
 ST = AppState()
@@ -133,6 +143,7 @@ def api_config():
     out["ros"] = ros_available()
     out["llm"] = bool(ST.llm_key or Gn.llm_available())
     out["robot_name"] = robot_name()
+    out["software_revision"] = SOFTWARE_REVISION
     out["connected"] = ST.robot is not None
     return out
 
@@ -233,8 +244,22 @@ def _progress_hook(job: Job, feed: LiveFeed | None = None):
             job.set(steps=steps, current=e["index"], phase="")
         elif t == "phase":
             job.set(phase=e["phase"])
+        elif t == "build_marker":
+            check = _native(e["check"])
+            job.set(build_marker=check)
+            if job.kind in ("real", "scan"):
+                ST.last_marker_check = check
         elif t == "stage":
             job.set(stage=e["stage"])
+        elif t == "inventory":
+            job.set(inventory=e["inventory"])
+            if job.kind in ("scan", "real") and ST.rec is not None:
+                ST.rec.note("inventory", job=job.id, **e["inventory"])
+        elif t == "placement_check":
+            check = _native({k: e[k] for k in ("block", "decision", "views")})
+            job.set(placement_check=check)
+            if job.kind == "real" and ST.rec is not None:
+                ST.rec.note("placement_check", job=job.id, **check)
         elif t == "detect":
             job.set(detections=e.get("detections", []), warnings=e.get("warnings", []))
             if feed is not None and e.get("image") is not None:
@@ -254,6 +279,11 @@ def api_sim_start(data: dict = Body(...)):
     scan = ST.scan if data.get("source") == "scan" else None
     if data.get("source") == "scan" and scan is None:
         _bad("scan the work areas before starting a simulation with scanned blocks")
+    if scan and scan.get("unconfirmed_existing"):
+        blocks = ", ".join(f"#{i}" for i in scan["unconfirmed_existing"])
+        ST.last_sim_ok = None
+        _bad(f"The scan found occupied build targets with unconfirmed poses ({blocks}). "
+             "Inspect those layers and scan again to simulate their measured arrangement.", 409)
     seed = int(data.get("seed", cfg["sim"]["supply_seed"]))
     speed = float(data.get("speed", cfg["motion"]["speed"]))
     n_supply = int(data.get("blocks", sum(cfg.inventory.values())))
@@ -261,6 +291,7 @@ def api_sim_start(data: dict = Body(...)):
     if scan is None:
         try:
             kinds = simsetup.supply_kinds(cfg, n_supply, seed, target_kinds)
+            orients = simsetup.supply_orients(n_supply, seed, data.get("stock_pose", "upright"))
         except ValueError as e:
             _bad(str(e))
     else:
@@ -275,9 +306,12 @@ def api_sim_start(data: dict = Body(...)):
         if scan is not None:
             supply = [np.array(T) for T in scan["poses"]]
             job.log(f"digital twin: {len(supply)} blocks at the poses scanned on the real table")
+            unknown = (scan.get("inventory") or {}).get("unidentified_supply_regions", 0)
+            if unknown:
+                job.log(f"  twin includes confirmed blocks only; real planning also avoids {unknown} unidentified supply regions")
         else:
-            supply = simsetup.random_supply(cfg, n_supply, seed, kinds=kinds)
-            job.log(f"{len(supply)} upright blocks scattered in the supply area (seed {seed})")
+            supply = simsetup.random_supply(cfg, n_supply, seed, kinds=kinds, orients=orients)
+            job.log(f"supply (seed {seed}): " + ", ".join(f"{orients.count(o)} {o}" for o in g.ORIENTS))
         ST.sim_feed.clear()
         has_gl = S.gl_available()
         video = VideoSink(run_dir / "rollout.mp4", cfg["sim"]["video_fps"], feed=ST.sim_feed) if has_gl else None
@@ -285,7 +319,16 @@ def api_sim_start(data: dict = Body(...)):
             job.log("no OpenGL backend: running the physics without video / simulated camera is impossible")
             raise RuntimeError("MuJoCo could not create an offscreen OpenGL context (tried egl, glfw, osmesa)")
         plane = scan["plane"] if scan else None
-        sim = SimRobot(cfg, supply, video=video, block_kinds=kinds, table_plane=plane)
+        from . import corner_marker as M
+        reference = cfg["workspace"].get("corner_marker")
+        target_frame = simsetup.true_build_frame(cfg, plane)
+        corner_tag = M.tag_from_reference(reference) if reference else None
+        if reference and scan and "build_frame" in scan:
+            target_frame = np.array(scan["build_frame"])
+            corner_tag = (M.tag_spec(target_frame, reference["build_size_m"], reference["corner"],
+                                     reference["marker_id"], reference["gap_mm"]) if scan["marker_visible"] else None)
+        sim = SimRobot(cfg, supply, video=video, block_kinds=kinds, table_plane=plane,
+                       corner_tag=corner_tag)
         sim.stop_event = job.stop_event
         try:
             ex = Executor(cfg, sim, log=job.log, on_event=_progress_hook(job))
@@ -294,7 +337,7 @@ def api_sim_start(data: dict = Body(...)):
                 ex.mo = dict(ex.mo, guarded_place=bool(data["guard"]))
             ex.verify_each = bool(data.get("verify", True))
             rep = ex.run(s)
-            targets = A.target_poses(s, cfg, simsetup.true_build_frame(cfg, plane))
+            targets = A.target_poses(s, cfg, target_frame)
             if not job.stop_event.is_set():
                 sim.wait(0.6)
             errs = simsetup.placement_errors(targets, sim.block_poses(), target_kinds, kinds)
@@ -399,13 +442,14 @@ def _preview_loop():
             img = img.copy()
             cfg = ST.cfg
             try:
-                from .kinematics import UR
                 Tbc = UR.from_config(cfg).fk_flange(f.q) @ cfg.T_flange_cam
-                z = cfg.table_z
                 done = cfg.d.get("_calibration", {}).get("done", {})
                 if "handeye" in done:
-                    pc.draw_polygon(img, cfg.build_polygon(), z, Tbc, f.K, (120, 255, 140), 2, "build")
-                    pc.draw_polygon(img, cfg.supply_polygon(), z, Tbc, f.K, (90, 170, 255), 2, "supply")
+                    plane = ST.table_plane()
+                    for poly, name, color in ((cfg.build_polygon(), "build", (120, 255, 140)),
+                                              (cfg.supply_polygon(), "supply", (90, 170, 255))):
+                        heights = np.array([plane.z_at(p) for p in poly])
+                        pc.draw_polygon(img, poly, heights, Tbc, f.K, color, 2, name)
             except Exception:  # noqa: BLE001
                 pass
             if time.time() - last_tag > 0.7:
@@ -431,9 +475,11 @@ def _preview_loop():
 def _status() -> dict:
     cfg = ST.cfg
     out = {"connected": ST.robot is not None, "ros": ros_available(), "robot_name": robot_name(),
+           "last_marker_check": ST.last_marker_check,
            "calibration": Config.calibration_status(robot_name()), "workspace": cfg["workspace"],
            "gripper": cfg["gripper"], "scan": None if ST.scan is None else
-           {"count": len(ST.scan["detections"]), "age": time.time() - ST.scan["time"], "detections": ST.scan["detections"]},
+           {"count": len(ST.scan["detections"]), "age": time.time() - ST.scan["time"], "detections": ST.scan["detections"],
+            "inventory": ST.scan.get("inventory")},
            "sim_ok": ST.last_sim_ok is not None, "max_speed": cfg["real"]["max_speed"],
            "depth_fit": cfg.depth_fit, "touch_ready": ST.touch_ref is not None, "force": False,
            "session": None if ST.rec is None else ST.rec.root.name}
@@ -443,7 +489,7 @@ def _status() -> dict:
             out["bridge"] = r.status()
             age = out["bridge"].get("wrench_age")
             out["force"] = age is not None and age < 1.0
-            out["gripper_closed"] = r.gripper_closed
+            out["gripper_closed"] = None if out["bridge"].get("gripper_uncertain") else r.gripper_closed
             out["q"] = [float(v) for v in r.get_q()] if out["bridge"].get("joint_age") is not None else None
         except Exception as e:  # noqa: BLE001
             out["bridge"] = {"ok": False, "error": str(e)}
@@ -473,6 +519,8 @@ def api_real_connect():
         ST.preview_thread = threading.Thread(target=_preview_loop, name="preview", daemon=True)
         ST.preview_thread.start()
     out = _status()
+    if out.get("bridge", {}).get("gripper_uncertain"):
+        ST.robot.gripper_closed = None
     try:
         from .kinematics import UR
         d = ST.robot.fk_check(UR.from_config(ST.cfg))
@@ -502,7 +550,10 @@ def api_real_gripper(data: dict = Body(...)):
             r.stop_event.clear()
             r.toggle_gripper()
         elif act == "set":                     # only tell the software what the gripper currently is
-            r.gripper_closed = bool(data.get("closed"))
+            _idle()
+            if not isinstance(data.get("closed"), bool):
+                _bad("select the observed gripper state: open or closed")
+            r.confirm_gripper_state(data["closed"])
         elif act == "geometry":
             patch = {}
             for k in ("open_width", "closed_width", "finger_thickness", "finger_width", "finger_length", "body_length"):
@@ -615,6 +666,9 @@ def api_calib_handeye(data: dict = Body(default={})):
     def run(job: Job):
         # A failed recalibration after a mount change must not authorize a build with the old result.
         Config.unset_done(robot_name(), ["handeye", "touch", "table"])
+        previous_marker = ST.cfg["workspace"].get("corner_marker")
+        if previous_marker:
+            Config.write_calibration(robot_name(), {"workspace": {"corner_marker": None}})
         ST.touch_ref = None
         ST.plane = None
         ST.reload()
@@ -627,7 +681,8 @@ def api_calib_handeye(data: dict = Body(default={})):
         ex = _executor(job.log)
         ex.bk.stop_event = job.stop_event
         ex.set_speed(min(0.35, ST.cfg["real"]["max_speed"]))
-        res = C.run_handeye(ex, job.log, tag_size=size, progress=lambda **k: job.set(**k))
+        res = C.run_handeye(ex, job.log, tag_size=size, progress=lambda **k: job.set(**k),
+                            exclude_marker=previous_marker)
         K, X, B = res["K"], res["X"], res["B"]
         dfit = res["depth_fit"]
         # Persist the same corrected depth observation that passed the independent marker check.
@@ -638,7 +693,7 @@ def api_calib_handeye(data: dict = Body(default={})):
                             "depth_fit": None if dfit is None else [float(dfit[0]), float(dfit[1])]}}
         o, zax = Tbc[:3, 3], Tbc[:3, 2]
         hit = o + zax * (-(plane.n @ o + plane.d) / (plane.n @ zax))
-        ws = {"table_z": float(plane.z_at(hit[:2]))}
+        ws = {"table_z": float(plane.z_at(hit[:2])), "table_plane": {"n": plane.n.tolist(), "d": float(plane.d)}}
         if "workspace" not in Config.read_calibration(robot_name()).get("done", {}):
             ws.update(C.default_areas(ST.cfg, Tbc, plane))
         z_depth, z_tag = float(plane.z_at(B[:2, 3])), float(B[2, 3])
@@ -747,10 +802,50 @@ def api_calib_touch(data: dict = Body(...)):
         _bad("stopped", 409)
 
 
+def _workspace_version():
+    plane = ST.table_plane()
+    state = [robot_name(), ST.cfg["workspace"], ST.cfg.T_flange_cam.tolist(), plane.n.tolist(), plane.d,
+             ST.cfg.d.get("_calibration", {}).get("done", {})]
+    return hashlib.sha256(json.dumps(state, sort_keys=True, default=float).encode()).hexdigest()
+
+
+@app.get("/api/real/workspace/editor")
+def workspace_editor():
+    robot = _robot()
+    _idle()
+    with ST.lock:
+        cfg, plane = ST.cfg, ST.table_plane()
+        frame = robot.preview()
+        camera = UR.from_config(cfg).fk_flange(frame.q) @ cfg.T_flange_cam
+        # Project base X/Y on this measured table into the exact frozen frame being edited.
+        n, d = plane.n, plane.d
+        if abs(n[2]) < 0.5:
+            _bad("table plane is not usable for editing; repeat camera calibration", 409)
+        table = np.array([[1, 0, 0], [0, 1, 0], [-n[0]/n[2], -n[1]/n[2], -d/n[2]], [0, 0, 1]])
+        H = frame.K @ np.linalg.inv(camera)[:3] @ table
+        if np.linalg.cond(H) > 1e9:
+            _bad("the table is viewed edge-on; return to the observe pose", 409)
+        ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(frame.color, cv2.COLOR_RGB2BGR))
+        if not ok:
+            _bad("could not capture an editor image", 500)
+        return {"image": "data:image/jpeg;base64," + base64.b64encode(jpg).decode("ascii"),
+                "width": frame.color.shape[1], "height": frame.color.shape[0], "projection": H.tolist(),
+                "inverse": np.linalg.inv(H).tolist(), "version": _workspace_version(),
+                "areas": {k: cfg["workspace"][k] for k in ("build", "supply")},
+                "defaults": C.default_areas(cfg, camera, plane)}
+
+
 @app.post("/api/real/workspace")
 def api_real_workspace(data: dict = Body(...)):
     r = _robot()
-    _idle()
+    with ST.lock:
+        _idle()
+        if "version" in data and data["version"] != _workspace_version():
+            _bad("the saved work areas or calibration changed; reopen the editor", 409)
+        return _edit_workspace(r, data)
+
+
+def _edit_workspace(r, data):
     act = data.get("action")
     cfg = ST.cfg
     ws = {k: dict(cfg["workspace"][k]) for k in ("build", "supply")}
@@ -761,9 +856,11 @@ def api_real_workspace(data: dict = Body(...)):
             u, v = float(data["u"]) * f.color.shape[1], float(data["v"]) * f.color.shape[0]
             xy = C.pixel_to_table((u, v), f.q, f.K, ex.T_base_cam(f.q), ST.table_plane())
             tgt = data.get("target", "build")
+            if tgt not in ws:
+                _bad("select the build or supply area")
             ws[tgt]["center"] = [float(xy[0]), float(xy[1])]
             radial = xy / max(np.linalg.norm(xy), 1e-6)
-            if data.get("auto_yaw", True):
+            if data.get("auto_yaw", False):
                 ws[tgt]["yaw_deg"] = float(np.degrees(np.arctan2(radial[0], -radial[1])))
         elif act == "set":
             for k in ("build", "supply"):
@@ -774,17 +871,75 @@ def api_real_workspace(data: dict = Body(...)):
             ws = C.default_areas(cfg, ex.T_base_cam(f.q), ST.table_plane())
         else:
             _bad("unknown workspace action")
-        d = np.linalg.norm(np.array(ws["build"]["center"]) - np.array(ws["supply"]["center"]))
+        for area in ws.values():
+            for key in ("center", "size"):
+                vals = np.asarray(area[key], dtype=float)
+                if vals.shape != (2,) or not np.isfinite(vals).all() or (key == "size" and min(vals) <= 0):
+                    _bad(f"invalid work area {key}")
+                area[key] = vals.tolist()
+            yaw = float(area["yaw_deg"])
+            if not np.isfinite(yaw):
+                _bad("invalid work area heading")
+            area["yaw_deg"] = (yaw + 180) % 360 - 180
         warn = C.reach_report(ex, ws)
-        if d < 0.26:
-            warn.append(f"the supply and build areas are only {d * 100:.0f} cm apart - they overlap")
-        Config.write_calibration(robot_name(), {"workspace": ws}, step="workspace")
-        ST.reload()
+        view = cfg.copy({"workspace": ws})
+        overlap, _ = cv2.intersectConvexConvex(view.supply_polygon().astype("float32"), view.build_polygon().astype("float32"))
+        if overlap > 1e-8:
+            warn.append("the supply and build areas overlap")
+        moved_build = not np.allclose(cfg.build_polygon(), view.build_polygon(), rtol=0, atol=1e-7)
+        moved_supply = not np.allclose(cfg.supply_polygon(), view.supply_polygon(), rtol=0, atol=1e-7)
+        if moved_build and cfg["workspace"].get("corner_marker"):
+            ws["corner_marker"] = None
+            warn.append("the build frame changed; register its corner marker again")
+        if moved_build or moved_supply or "workspace" not in Config.calibration_status(robot_name())["done"]:
+            Config.write_calibration(robot_name(), {"workspace": ws}, step="workspace")
+            ST.reload()
         out = _status()
         out["warnings"] = warn
         return out
+    except (ValueError, TypeError, KeyError) as e:
+        _bad(f"invalid work area: {e}")
     except (RobotError, C.CalibError) as e:
         _bad(str(e), 500)
+
+
+@app.post("/api/real/workspace/marker")
+def api_workspace_marker(data: dict = Body(...)):
+    _robot()
+    _idle()
+    if data.get("action") == "clear":
+        Config.write_calibration(robot_name(), {"workspace": {"corner_marker": None}})
+        ST.reload()
+        return _status()
+    corner = data.get("corner")
+    if data.get("action") != "register" or corner not in ("+x+y", "+x-y", "-x+y", "-x-y"):
+        _bad("select a build plate corner")
+    done = Config.calibration_status(robot_name())["done"]
+    if not {"handeye", "touch", "workspace"}.issubset(done):
+        _bad("finish camera calibration, fingertip touch-off and work areas before registering the corner", 409)
+
+    def run(job: Job):
+        from . import corner_marker as M
+        # A registration attempt can follow a physical marker move; invalidate the previous reference.
+        Config.write_calibration(robot_name(), {"workspace": {"corner_marker": None}})
+        ST.reload()
+        ex = _executor(job.log, _progress_hook(job))
+        ex.bk.stop_event = job.stop_event
+        ex.set_speed(min(0.3, ST.cfg["real"]["max_speed"]))
+        ex.table = ST.table_plane()
+        reference = M.register(ex, corner)
+        updated = dict(ST.cfg["workspace"]["build"], **reference["build"])
+        Config.write_calibration(robot_name(), {"workspace": {"build": updated, "corner_marker": _native(reference)}},
+                                 step="workspace")
+        ST.reload()
+        job.log(f"registered marker {reference['marker_id']} at build corner {corner}")
+        job.result = {"ok": True, "build": updated, "corner": corner}
+
+    try:
+        job = ST.jobs.start("marker", run, "register build plate corner", sink=_sink())
+    except RuntimeError as e:
+        _bad(str(e), 409)
+    return {"job": job.id}
 
 
 @app.post("/api/real/scan")
@@ -806,15 +961,22 @@ def api_real_scan(data: dict = Body(default={})):
         dets = ex.scan(need=0, check_build=True)
         ST.plane = ex.table
         # Include work already standing on the build plate in a resumed digital twin.
+        need = None
         if design is not None:
-            ex._adopt_existing(design)
+            placed = ex._adopt_existing(design)
+            need = ex.complete_supply_scan(design, placed, dets)
+        ex._report_inventory(need)
         scanned = ex.supply
         ex.go_home()
         ST.scan = {"poses": [b.T.tolist() for b in scanned], "kinds": [b.kind for b in scanned],
-                   "detections": [d.to_json() for d in dets], "plane": ex.table, "time": time.time()}
+                   "build_frame": ex.T_base_build.tolist(),
+                   "marker_visible": any(m["status"] in ("aligned", "corrected") for m in ex.marker_checks),
+                   "detections": [d.to_json() for d in dets], "inventory": ex.inventory,
+                   "unconfirmed_existing": dict(ex.unconfirmed_existing), "plane": ex.table, "time": time.time()}
         if ST.rec is not None:
             ST.rec.note("scan", detections=ST.scan["detections"], table={"n": ex.table.n.tolist(), "d": float(ex.table.d)})
-        job.result = {"ok": True, "count": len(dets), "upright": sum(d.orient == "upright" for d in dets)}
+        job.result = {"ok": True, "count": len(dets), "upright": sum(d.orient == "upright" for d in dets),
+                      "inventory": ex.inventory, "unconfirmed_existing": dict(ex.unconfirmed_existing)}
 
     try:
         job = ST.jobs.start("scan", run, "scan the table", sink=_sink())

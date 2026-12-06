@@ -9,7 +9,7 @@ import numpy as np
 from domino import geometry as g
 from domino import perception as pc
 from domino.backends.base import Frame, RobotError
-from domino.backends.ros import RosRobot, decode_depth, rectify
+from domino.backends.ros import BridgeError, RosRobot, decode_depth, rectify
 from domino.config import Config
 
 
@@ -175,6 +175,28 @@ def moving_camera(cfg):
             assert 0.08 <= elapsed <= 0.12
         else:
             assert elapsed == 0.35
+    for mode in ("delayed", "socket_delay", "stale", "stopped_short", "before_success"):
+        elapsed = 0.0
+        def end_joints(*args, **kwargs):
+            nonlocal elapsed
+            if mode == "socket_delay" and elapsed < .45:
+                elapsed += kwargs["timeout"]
+                raise BridgeError("waiting for delayed joint reply", timed_out=True)
+            if mode == "before_success":
+                return {"q": [0.] * 6, "age": .001, "received_at": 99.99}, []
+            if mode == "stale" or elapsed < .06:
+                return {"q": [0.] * 6, "age": .6}, []
+            position = .04 if mode == "stopped_short" or elapsed < .12 else 0.
+            return {"q": [position] * 6, "age": .008}, []
+        robot.wait, robot.req = wait, end_joints
+        with patch("domino.backends.ros.time.monotonic", side_effect=lambda: elapsed), \
+             patch("domino.backends.ros.time.time", side_effect=lambda: 100 + elapsed):
+            try:
+                robot._confirm_endpoint(np.zeros(6))
+            except RobotError:
+                assert mode in ("stale", "stopped_short", "before_success") and elapsed == 1.25
+            else:
+                assert (mode == "delayed" and .12 <= elapsed < .16) or (mode == "socket_delay" and .45 < elapsed < .75)
 
 
 def camera_model(cfg):

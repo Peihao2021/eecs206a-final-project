@@ -13,6 +13,7 @@ kinds
           (the wrist then pitches ~90 deg so the block's long axis becomes horizontal)
   flat    flat block (after a knock-down), from above, fingers across W    -> flat target
   edge    block already lying on its side, from above                      -> "side" target
+  turn    pinch a shared horizontal dimension, rotate the held block       -> another resting face
 """
 from __future__ import annotations
 
@@ -35,6 +36,12 @@ class Grasp:
     @property
     def T_tcp_block(self) -> np.ndarray:
         return g.inv_T(self.T_block_tcp)
+
+    @property
+    def release_family(self) -> str:
+        if self.kind == "turn":
+            return f"{self.params['source']}_to_{self.params['target']}"
+        return self.kind
 
 
 def _frame(z_t, y_t, p) -> np.ndarray:
@@ -84,6 +91,40 @@ def edge_grasps(cfg: Config) -> list[Grasp]:
     for sw in (1.0, -1.0):
         for sy in (1.0, -1.0):
             out.append(Grasp("edge", _frame(-sw * EY, sy * EZ, sw * (W / 2 - depth) * EY), width=T))
+    return out
+
+
+def turning_grasps(cfg: Config, source: str, target: str) -> list[Grasp]:
+    """Pitch a held block through 90 degrees about a horizontal closing axis.
+
+    Both supported faces must clear the low corner of the angled fingertip.
+    Turning between flat and side directly would require opening past 50 mm.
+    """
+    axes = {"upright": 0, "side": 1, "flat": 2}
+    s, t = axes[source], axes[target]
+    if s == t:
+        return []
+    close = 3 - s - t
+    dims = cfg.dims
+    if dims[close] + 0.004 > cfg["gripper"]["open_width"]:
+        return []
+    pad_half = cfg["gripper"]["finger_width"] / 2
+    out = []
+    basis = np.eye(3)
+    for low_tilt in (18, 28, 10, 38):
+        beta = np.radians(90 - low_tilt if source == "upright" else low_tilt)
+        for upright_height in (0.027, 0.034):
+            hs = upright_height if source == "upright" else pad_half * np.sin(beta) + 0.0027
+            ht = upright_height if target == "upright" else pad_half * np.cos(beta) + 0.0027
+            for sign_s in (1, -1):
+                for sign_t in (1, -1):
+                    up_s, up_t = sign_s * basis[s], sign_t * basis[t]
+                    tip = (hs - dims[s] / 2) * up_s + (ht - dims[t] / 2) * up_t
+                    approach = -np.cos(beta) * up_s - np.sin(beta) * up_t
+                    for sign in (1, -1):
+                        out.append(Grasp("turn", _frame(approach, sign * basis[close], tip),
+                                         width=dims[close], tilt=np.pi / 2 - beta,
+                                         params={"source": source, "target": target, "pick_tilt": beta}))
     return out
 
 
@@ -157,4 +198,6 @@ def pick_ok(T_block: np.ndarray, grasp: Grasp) -> bool:
     tol = 0.06                              # the table (hence the block) may be tilted by a degree or two
     if grasp.kind == "side":
         return abs(-T[2, 2] - np.sin(grasp.tilt)) < tol and abs(T[2, 1]) < tol     # tilted approach, level jaws
+    if grasp.kind == "turn":
+        return abs(-T[2, 2] - np.cos(grasp.params["pick_tilt"])) < tol and abs(T[2, 1]) < tol
     return -T[2, 2] > 1 - tol ** 2 / 2

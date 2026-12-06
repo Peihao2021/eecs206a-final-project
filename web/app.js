@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { bindWorkspaceEditor } from './workspace-editor.js';
 const COLORS = {};
 import { OrbitControls } from './vendor/OrbitControls.js';
 
@@ -439,7 +440,7 @@ async function validate() {
   }
   renderVerdict();
 }
-const MODE = { upright: 'top-down pick', side: 'side pick + flip', flat: 'knock down + pinch' };
+const MODE = { upright: 'place standing', side: 'place on edge', flat: 'place lying flat' };
 function appendMessages(parent, messages) {
   if (!messages.length) return;
   const ul = document.createElement('ul');
@@ -527,6 +528,7 @@ $('#fileIn').addEventListener('change', async (ev) => {
 
 // ------------------------------------------------------------------ tabs
 function setTab(tab) {
+  if (tab !== 'robot') workEditor.close();
   S.tab = tab;
   $$('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   $$('.tab').forEach((t) => t.classList.toggle('hidden', t.id !== `tab-${tab}`));
@@ -558,7 +560,7 @@ async function startSim(twin = false) {
     S.simVideo = null;
     $('#simResult').innerHTML = ''; $('#simSteps').innerHTML = ''; $('#toRobotBtn').classList.add('hidden');
     await api('/api/sim/start', { structure: structure(), speed: +$('#simSpeed').value / 100, seed: +$('#simSeed').value,
-      blocks: +$('#simBlocks').value, source: twin || $('#simTwin').checked ? 'scan' : 'random', guard: $('#simGuard').checked, verify: twin ? $('#realVerify').checked : $('#simVerify').checked });
+      blocks: +$('#simBlocks').value, stock_pose: $('#simStockPose').value, source: twin || $('#simTwin').checked ? 'scan' : 'random', guard: $('#simGuard').checked, verify: twin ? $('#realVerify').checked : $('#simVerify').checked });
     S.jobKind = 'sim'; S.jobState = 'running';
     $('#simStream').src = `/api/stream/sim?t=${Date.now()}`;
     updateView();
@@ -648,6 +650,7 @@ async function tickJob() {
       if (j.kind === 'sim') finishSim(j);
       if (j.kind === 'real') finishReal(j);
       if (j.kind === 'calib') { $('#calibInfo').textContent = j.result ? 'done' : `failed: ${j.error}`; if (j.error) toast(j.error, true, 8000); else if (j.result) toast('Camera calibrated. Next: fingertip touch-off.', false, 6000); }
+      if (j.kind === 'marker') { toast(j.error || 'Corner registered. Scan the table again.', !!j.error, 6500); }
       if (j.kind === 'scan') { if (j.error) toast(j.error, true, 8000); }
       refreshStatus();
     }
@@ -664,9 +667,16 @@ async function refreshStatus() {
   try { renderStatus(await api('/api/real/status')); } catch (e) { /* server down */ }
 }
 function tick(id, state) { const t = $(`#tk-${id}`); if (t) t.className = 'tick' + (state ? ` ${state}` : ''); }
+function markerText(check) {
+  const stage = check.block == null ? check.phase : `block #${check.block}`;
+  const delta = Number.isFinite(check.translation_mm) && Number.isFinite(check.yaw_deg)
+    ? ` · XY ${check.translation_mm.toFixed(2)} mm · yaw ${check.yaw_deg.toFixed(2)}°` : '';
+  return `${stage} · ${check.status}${delta} · ${check.message}`;
+}
 function renderStatus(st) {
   S.status = st;
   S.connected = !!st.connected;
+  const busy = S.jobState === 'running';
   const done = (st.calibration && st.calibration.done) || {};
   const info = (st.calibration && st.calibration.info) || {};
   const b = st.bridge || {};
@@ -703,7 +713,11 @@ function renderStatus(st) {
     : '② lowers the closed fingertips at 5 mm/s until the wrist force sensor feels the table.';
   tick('work', done.workspace ? 'ok' : done.table ? 'warn' : '');
   const pill = $('#gripState');
-  pill.textContent = st.gripper_closed ? 'closed' : 'open';
+  const gripKnown = typeof st.gripper_closed === 'boolean';
+  pill.textContent = gripKnown ? (st.gripper_closed ? 'closed' : 'open') : 'unknown';
+  pill.disabled = busy || !st.connected || !gripKnown;
+  $('#gripToggle').disabled = pill.disabled;
+  $('#confirmGrip').classList.toggle('hidden', busy || !st.connected || gripKnown);
   pill.classList.toggle('closed', !!st.gripper_closed);
   if (!S.geomFilled && st.gripper) {
     $('#g_open').value = (st.gripper.open_width * 1000).toFixed(1);
@@ -726,17 +740,36 @@ function renderStatus(st) {
   if (info.touch && done.touch) $('#touchInfo').textContent = `gripper length flange → fingertip: ${info.touch.gripper_length_mm.toFixed(1)} mm (${info.touch.how || 'manual'})`;
   else if (done.handeye) $('#touchInfo').textContent = st.touch_ready ? 'surface measured — now ② Auto touch (or jog + Set)' : 'to do (needed after every camera calibration)';
   const ws = st.workspace;
+  for (const opt of [$('#realVerify'), $('#simVerify')]) {
+    if (ws?.corner_marker) opt.checked = true;
+    opt.disabled = !!ws?.corner_marker;
+    opt.parentElement.title = ws?.corner_marker
+      ? 'With a registered corner marker, every release checks both the marker and the block.'
+      : 'Use wrist depth to measure and correct each placement.';
+  }
+  $('#areaEdit').disabled = busy || !st.connected;
+  $('#markerRegister').disabled = busy || !st.connected || !done.handeye || !done.touch || !done.workspace;
+  $('#markerClear').disabled = busy || !st.connected || !ws?.corner_marker;
+  if (busy || !st.connected) workEditor.close();
+  if (!busy) $('#markerInfo').textContent = ws?.corner_marker
+    ? `Registered · ID ${ws.corner_marker.marker_id} · corner ${ws.corner_marker.corner}` + (st.last_marker_check ? ` · ${markerText(st.last_marker_check)}` : '')
+    : 'No corner marker registered.';
   if (ws) {
-    const defaults = CFG.default_supply_size;
-    $('#supplyDefault').classList.toggle('hidden', ws.supply.size.every((v, i) => v === defaults[i]));
     const f = (c) => `(${c[0].toFixed(3)}, ${c[1].toFixed(3)})`;
     $('#workInfo').innerHTML = `build ${f(ws.build.center)} · supply ${f(ws.supply.center)} (${ws.supply.size.map(v => Math.round(1000 * v)).join(' × ')} mm) · table z ${(ws.table_z * 1000).toFixed(1)} mm` +
       ((st.warnings || []).length ? `<br><span style="color:var(--warn)">${st.warnings.join('<br>')}</span>` : '');
   }
   if (st.scan) {
-    $('#scanInfo').textContent = `${st.scan.count} blocks found (${st.scan.detections.filter((d) => d.orient === 'upright').length} upright) · ${st.scan.age.toFixed(0)} s ago`;
+    const summary = st.scan.inventory ? inventoryText(st.scan.inventory) : `${st.scan.count} supply blocks`;
+    $('#scanInfo').textContent = `Twin snapshot · ${summary} · ${st.scan.age.toFixed(0)} s ago`;
     $('#twinRow').classList.remove('hidden');
   }
+  else {
+    $('#scanInfo').textContent = '';
+    $('#twinRow').classList.add('hidden');
+    $('#simTwin').checked = false;
+  }
+  $('#simStockPose').disabled = $('#simTwin').checked;
   $('#realSpeed').max = Math.round((st.max_speed || 0.6) * 100);
   if (st.connected && !$('#camStream').src.includes('/api/stream/camera')) $('#camStream').src = `/api/stream/camera?t=${Date.now()}`;
   updateView();
@@ -749,6 +782,8 @@ $('#connectBtn').addEventListener('click', async () => {
 });
 $('#gripToggle').addEventListener('click', () => act('/api/real/gripper', { action: 'toggle' }));
 $('#gripState').addEventListener('click', () => act('/api/real/gripper', { action: 'set', closed: !(S.status && S.status.gripper_closed) }));
+$('#confirmGripOpen').addEventListener('click', () => act('/api/real/gripper', { action: 'set', closed: false }));
+$('#confirmGripClosed').addEventListener('click', () => act('/api/real/gripper', { action: 'set', closed: true }));
 $('#gripSave').addEventListener('click', () => act('/api/real/gripper', { action: 'geometry', open_width_mm: +$('#g_open').value,
   finger_thickness_mm: +$('#g_thick').value, finger_width_mm: +$('#g_width').value, finger_length_mm: +$('#g_len').value,
   closing_axis_deg: +$('#g_axis').value }, 'Gripper geometry saved.'));
@@ -784,22 +819,14 @@ $('#bundleBtn').addEventListener('click', async () => {
   } catch (e) { $('#bundleInfo').textContent = ''; toast(e.message, true, 8000); }
   b.disabled = false;
 });
-$('#supplyDefault').addEventListener('click', () => act('/api/real/workspace', {
-  action: 'set', supply: { size: CFG.default_supply_size }
-}, 'Supply area resized.'));
-$('#areaDefault').addEventListener('click', () => act('/api/real/workspace', { action: 'default' }, 'Areas reset around the camera view.'));
-$('#camStream').addEventListener('click', async (ev) => {
-  const img = ev.currentTarget;
-  if (!img.naturalWidth) return;
-  const r = img.getBoundingClientRect();
-  const sc = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
-  const w = img.naturalWidth * sc, h = img.naturalHeight * sc;
-  const u = (ev.clientX - r.left - (r.width - w) / 2) / w, v = (ev.clientY - r.top - (r.height - h) / 2) / h;
-  if (u < 0 || u > 1 || v < 0 || v > 1) return;
-  const target = document.querySelector('input[name=area]:checked').value;
-  const res = await act('/api/real/workspace', { action: 'click', target, u, v }, `${target} area moved.`);
-  if (res && res.warnings && res.warnings.length) toast(res.warnings.join(' · '), true, 7000);
-});
+const workEditor = bindWorkspaceEditor({ api, act, toast, defaultSupplySize: () => CFG.default_supply_size });
+$('#simTwin').onchange = () => { $('#simStockPose').disabled = $('#simTwin').checked; };
+$('#markerClear').onclick = () => act('/api/real/workspace/marker', { action: 'clear' }, 'Corner marker disabled.');
+$('#markerRegister').onclick = async () => {
+  if (workEditor.active) { toast('Save or cancel the area preview first.', true); return; }
+  if (!window.confirm('The wrist will move to observe the marker. This sets the build plate position and heading from the printed axes. Keep the workspace clear. Start?')) return;
+  if (await act('/api/real/workspace/marker', {action:'register', corner:$('#markerCorner').value})) pollJob();
+};
 $('#scanBtn').addEventListener('click', async () => { if (await act('/api/real/scan', S.check?.ok ? { structure: structure() } : {})) pollJob(); });
 $('#twinBtn').addEventListener('click', () => {
   if (!S.status || !S.status.scan) { toast('Scan the table first.', true); return; }
@@ -810,9 +837,34 @@ $('#execBtn').addEventListener('click', async () => {
   if (!S.check || !S.check.ok) { toast('The structure is not buildable.', true); return; }
   if (!window.confirm('The real robot will start moving.\n\n• table matches the scan, including any blocks already placed\n• nobody inside the workspace\n• one hand on the E-stop\n\nStart?')) return;
   $('#realResult').innerHTML = '';
+  $('#runInventory').textContent = '';
+  $('#placementCheck').textContent = '';
   if (await act('/api/real/execute', { structure: structure(), speed: +$('#realSpeed').value / 100, verify: $('#realVerify').checked, guard: $('#realGuard').checked })) pollJob();
 });
-function updateReal(j) { renderSteps($('#realSteps'), (j.progress || {}).steps, (j.progress || {}).current); }
+function inventoryText(inventory) {
+  const materials = Object.entries(inventory.by_kind).map(([kind, v]) => {
+    const poses = Object.entries(v.poses).map(([pose, n]) => `${n} ${pose}`).join(', ');
+    return `${kind} ${v.available} available${v.needed !== undefined ? ` / ${v.needed} needed` : ''}${poses ? ` (${poses})` : ''}`;
+  });
+  if (inventory.already_placed) materials.push(`${inventory.already_placed} already placed`);
+  if (inventory.unconfirmed_targets?.length) {
+    materials.push('unconfirmed occupied targets ' + inventory.unconfirmed_targets.map(i => '#' + i).join(', '));
+  }
+  if (inventory.unidentified_supply_regions) materials.push(`${inventory.unidentified_supply_regions} unidentified supply regions`);
+  return materials.join(' · ');
+}
+function updateReal(j) {
+  const stock = j.progress?.inventory || j.result?.report?.inventory;
+  $('#runInventory').textContent = stock ? `Execution scan · ${inventoryText(stock)}` : '';
+  const check = j.progress?.placement_check;
+  $('#placementCheck').textContent = check ? `Block #${check.block} · ${check.decision} · ` +
+    check.views.map((v, i) => {
+      const xy = v.offset_mm ? `XY ${Math.hypot(...v.offset_mm).toFixed(1)} mm` : '';
+      const z = Number.isFinite(v.top_dz_mm) ? `top ΔZ ${v.top_dz_mm.toFixed(1)} mm` : '';
+      return [`view ${i + 1} ${v.state}`, xy, z].filter(Boolean).join(', ');
+    }).join(' / ') : '';
+  if (j.progress?.build_marker) $('#markerInfo').textContent = markerText(j.progress.build_marker);
+  renderSteps($('#realSteps'), (j.progress || {}).steps, (j.progress || {}).current); }
 function finishReal(j) {
   const ok = j.result && j.result.ok;
   const result = document.createElement('div');
@@ -821,6 +873,17 @@ function finishReal(j) {
   title.className = 't';
   title.textContent = ok ? '✓ Structure built' : `✗ ${j.state === 'stopped' ? 'Stopped' : 'Build incomplete'}`;
   result.append(title, document.createTextNode(ok ? `robot time ${j.result.report.robot_time.toFixed(0)} s` : (j.error || '')));
+  const checks = j.result?.report?.verify?.blocks || [];
+  const hidden = checks.filter(b => b.status === 'occluded').map(b => '#' + b.block);
+  const heightOnly = checks.filter(b => b.status === 'ok' && b.pose_verified === false).map(b => '#' + b.block);
+  if (hidden.length || heightOnly.length) {
+    const visibility = document.createElement('div');
+    visibility.textContent = [
+      hidden.length ? `Covered at final check: ${hidden.join(', ')}` : '',
+      heightOnly.length ? `Surface height confirmed, full pose unmeasured: ${heightOnly.join(', ')}` : '',
+    ].filter(Boolean).join(' · ');
+    result.append(visibility);
+  }
   $('#realResult').replaceChildren(result);
 }
 setInterval(() => { if (S.tab === 'robot' && S.connected && S.jobState !== 'running') refreshStatus(); }, 2500);
@@ -879,7 +942,7 @@ setInterval(() => { if (S.tab === 'robot' && S.connected && S.jobState !== 'runn
   $('#realGuard').checked = CFG.motion.guarded_place;
   $('#randN').replaceChildren(new Option('auto size', ''));
   for (let n = 1; n <= CFG.max_blocks; n++) $('#randN').add(new Option(n, n));
-  logLine(`ready · OpenGL backend: ${CFG.gl || 'n/a'} · ROS 2: ${CFG.ros ? 'found' : 'not found (simulation only)'} · robot: ${CFG.robot_name}`);
+  logLine(`ready · software ${CFG.software_revision || '?'} · OpenGL backend: ${CFG.gl || 'n/a'} · ROS 2: ${CFG.ros ? 'found' : 'not found (simulation only)'} · robot: ${CFG.robot_name}`);
   hint(); renderVerdict();
   await loadPreset('bridge');
   S.history = [];

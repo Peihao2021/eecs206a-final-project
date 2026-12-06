@@ -280,13 +280,17 @@ class GripperWorld(_Dist):
         self.n_active = 0
         self._init_dist()
 
-    def set_blocks(self, poses: list[np.ndarray], kinds: list[str] | None = None):
-        if len(poses) > self.n_blocks or (kinds is not None and len(kinds) != len(poses)):
+    def set_blocks(self, poses: list[np.ndarray], kinds: list[str] | None = None, dims=None):
+        if (len(poses) > self.n_blocks or kinds is not None and len(kinds) != len(poses)
+                or dims is not None and len(dims) != len(poses)):
             raise ValueError("each active pose needs a gripper-world slot and one block kind")
         for i in range(self.n_blocks):
             if i < len(poses):
                 kind = kinds[i] if kinds is not None else None
                 self._resize_block(i, kind or self.cfg.default_kind)
+                if dims is not None:
+                    self._resize_box(i, dims[i])
+                    self.block_kinds[i] = None  # restore the nominal size on next set_blocks() call
                 self.sc.set_block(self.d, i, poses[i])
             else:
                 self.sc.park_block(self.d, i)

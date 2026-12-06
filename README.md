@@ -29,17 +29,11 @@ git clone https://github.com/Peihao2021/eecs206a-final-project.git && cd eecs206
 
 **3 Real robot**：见下。
 
-三种目标朝向的取料方式（供料区的积木都竖着放）：
-
-| 目标 | 做法 |
-|---|---|
-| Upright 竖直 | 正上方顶抓 → 放 |
-| On edge 侧立 | 侧面斜抓 → 手腕翻转 90° → 放 |
-| Flat 平躺 | 用合拢的手指推倒（太挤时先搬到两区之间的空地）→ 重新定位 → 贴桌面夹起 → 放 |
+供料区可同时有竖立、平躺、长边侧立的薄块和厚块，每块的平面朝向可以不同。扫描后机械臂按材料、实测姿态和手指间隙选料。同姿态可直接搬运；平躺放成立柱时，从 25 mm 宽的一侧夹取，搬运途中翻转 90°。平躺与长边侧立互换时，可以在深度确认的空桌面立起、松手、换抓再放。仿真页面的 *Starting poses* 可选择混合起始姿态或全部按指定姿态供料。使用真实扫描时直接复现桌上的位姿。
 
 ## 真机流程
 
-准备：tag 平放在桌上并量好黑色方块边长（实验室那张 150 mm）；积木竖放在供料区，间隔 ≥ 6 cm；搭建区清空；默认供料区 320 × 380 mm，搭建板 240 × 200 mm。扫描视点按区域尺寸与相机内参计算，使竖立积木的顶部也在画面内。已标定的台架保留保存过的中心和尺寸，若看到旧尺寸，可在 *Work areas* 点击 *Use default supply size*。
+准备：把主标记平放在桌上，量好黑色方块边长（实验室那张 150 mm）。把积木散放在供料区，留出手指能进入的间隙和一小块可用于换抓的空桌面。完全盖住的块或粘成一团的轮廓无法可靠计入库存。默认供料区 320 × 380 mm，搭建板 240 × 200 mm。已标定的台架保留保存过的中心和尺寸，若看到旧尺寸，可在工作区编辑器中点击 *Use default supply size* 后保存。
 
 三个终端（都先 `distrobox enter ros2`）：
 
@@ -58,8 +52,8 @@ cd eecs206a-final-project && git pull && ./run.sh                        # C：�
 | **3 Gripper** | pill 与真实夹爪开合状态一致（不一致就点 pill）。看着夹爪回答手指方向：`Side by side`（一左一右）或 `One behind the other`（一近一远）。 |
 | **4 Camera calibration** | tag 平放在相机正下方 35–45 cm，尽量露出四个角，填边长 → `Calibrate camera`。机械臂从多个角度和距离观测，校正腕部相机位姿和深度，再用独立桌面深度帧复核高度。界面显示重投影误差和跨视角位置离散度，超过 1.5 px 或 2.5 mm 会要求重做。 |
 | **5 Fingertip touch-off** | `① Approach` → `② Auto touch`（腕部力传感器感到桌面即停）。没有力信号就展开 *Manual*：垫一张纸逐步下降到刚好压住 → `Set`。每次做完第 4 步都要重做。 |
-| **6 Work areas** | 选 `build plate` / `supply area`，在相机画面上点击它的中心。 |
-| **7 Build** | 拿走 tag → `① Scan the table` → `② Simulate with the scanned blocks` → 调速度（先用 20–30%）→ `③ EXECUTE ON THE ROBOT`。右上角 **■ STOP** 随时可停。 |
+| **6 Work areas** | 点 `Edit areas on camera image`，在当前相机快照中拖框平移，拖 `+X` 圆柄绕中心旋转。点空桌面可把选中框的中心移过去并保留角度。也可以按毫米和角度输入 Base X、Base Y、Yaw，用 ±5° 微调。`Save areas` 保存，`Cancel` 放弃。 |
+| **7 Build** | 拿走 150 mm 主标记，保留已登记的小角标 → `① Scan the table` → `② Simulate with the scanned blocks` → 调速度（先用 20–30%）→ `③ EXECUTE ON THE ROBOT`。右上角 **■ STOP** 随时可停。 |
 | **Lab data** | `📦 Pack lab data`：把本次所有相机帧（彩色 + 深度）、日志、标定打包成 `runs/lab_data_<时间>.zip`。 |
 
 换结构只需重做第 7 步。保护性停止后 `ros2 run ur7e_utils reset_state`，然后直接再点 Execute：已经搭好的积木会被认出来，从断的地方继续。
@@ -68,11 +62,23 @@ cd eecs206a-final-project && git pull && ./run.sh                        # C：�
 
 ### 抓取、松手与纠偏
 
+**用 50 mm 角标定位搭建板。** 完成主标记手眼标定和指尖触桌，先用工作区编辑器大致框出搭建板，再展开 *Build plate corner marker*。以 100% 原尺寸打印并实测黑色方块边长 50 mm。把 ID 23 平贴在搭建区选定角的外侧，与搭建支撑面等高。让印出的 +X、+Y 和设计轴同向，黑边到相邻两条板边的延长线各留 5 mm。选择相应的角并点 *Locate plate from marker*；机械臂用两个视角测量，结合板尺寸计算中心与转角。[打印角标](web/corner-marker-23.pdf)
+
+角标登记后，搭建开始和每块放下后都复核。放后深度图里看得清角标时可以复用该帧。空板上经两次独立观测确认的小幅平移／偏航，可修正本次搭建的参考坐标。板上已有块时冻结坐标，确认漂移超出容差会暂停并报告；暂时看不见角标时继续使用原参考，并检查积木本身的深度。界面显示角标偏移、偏航和复核状态。只有积木的深度和轮廓能回答这一块实际放偏了多少。重做手眼标定或移动搭建框后，需要重新登记角标。
+
 腕部 RGB-D 在供料扫描、抓前近看、推倒后定位和放后核对时都会采集深度。混合库存按实测顶高与长短边辨别厚薄。竖放的两款都是 50 mm 高，识别依赖顶面宽度。远景中遇到孤立但厚度不明确的轮廓，会对准它近看一次，每次扫描最多补拍三处。近看仍有歧义时，保留占用区域并排除该候选。真机在腕部静止时采集对齐的彩色与深度图，对多帧深度取中位数。要让相机测出的中心对准实际指尖，需要完成手眼标定和指尖触桌。相机支架或手指更换后应重做对应步骤。
 
 执行器从当前关节位置规划到下一观察点或抓取点。推倒后在落点附近看清积木再夹取。自由空间和离开障碍后的部分可以加速，接近桌面、松手和发生接触后的动作保持低速。每步开启视觉核对时，最后一块的核对帧可用于整体验收。
 
-默认勾选 `check every block…`。每次释放后用深度核对偏移和转角，日志记录如 `check: block #1 is 2.3 mm / 1 deg from its target`。超过 5 mm 或 7° 时，按实测位姿重新规划抓放。同款材料与抓姿观测到的松手偏差用于补偿后续目标。默认每步允许额外两次尝试。持续偏移且仍能定位的积木会作为障碍保留，跳过依赖它的块，继续独立部分。整体验收若发现先前摆好的块被后续动作带偏，可额外修一次暴露且未承重的块。看不清目标、缺料或无法核实接触状态时，界面给出原因。重新执行会先扫描已经搭好的部分。
+点击 `Scan the table` 后，`Twin snapshot` 显示给模拟使用的库存。点击执行时再次扫描，`Execution scan` 显示本次各材料可用数、尚需数量及起始姿态。若总览少料，腕部在供料区分区近看，对新增候选换位确认。设为设计已完成的块计入 `already placed`，其余身份不明的区域作为避障体积保留。
+
+默认勾选 `check every block…`。每次释放后检查顶面位置、偏航和高度。首次观察到偏移超过 5 mm 或 7° 时，机械臂横向移动腕部复核。两处相机位置对同一块的位姿给出一致结果，才授权重抓。补偿只用于这块积木在原位以相同抓法重试，台面上的水平修正最多 6 mm，支撑上的最多 3 mm。每步默认允许额外两次尝试。顶面倾斜或读数矛盾、但占用区域已能确定时，保留障碍并继续独立部分。最终验收发现已摆好的块滑移时，可额外修一次暴露且未承重的块。
+
+放横梁时使用这根梁下方各支撑的已测顶面高度。支撑读数齐全、相对设计的偏差彼此相差至多 2 mm，且最高支撑经换位复测仍偏离至少 1.5 mm 时，才微调松手高度，改变量最多 2 mm。角标用于定位整板。开启腕力放置后，最后下降阶段还有接触反馈。真机界面显示最近一次放置判定，各视角的位姿与顶面证据也保存在 Lab Data 中。
+
+开环摆放的常规松手间隙为 1 mm。细柱竖放在高层且单块支撑能完整托住柱脚、四周都有定位误差的余量时，`motion.upper_upright_drop` 允许把松手间隙增加到 3 mm，以减少指尖把扭矩传给下面的积木。承重件露出的四角可用于复核转动。被上层盖住的姿态在最终结果中单独标记。
+
+超时消息会标出操作阶段。若夹爪切换的结果未知，观察实际开合，再用 `I see open fingers` 或 `I see closed fingers` 登记。若需要复核一次真机故障，保存该次 Lab Data，其中有原始深度帧、相机关节位置、供料计数和放置判定。
 
 改参数：新建 `config/local.yaml`，只写要覆盖的项（结构同 `config/default.yaml`）。
 
@@ -106,7 +112,15 @@ cd eecs206a-final-project && git pull && ./run.sh                        # C：�
 .venv/bin/python scripts/test_mixed_design.py          # 库存、布局、物理稳定性与离线 Agent
 .venv/bin/python scripts/test_mixed_perception.py --sim # 深度分类、斜桌、遮挡与 36 个渲染姿态
 .venv/bin/python scripts/test_supply_reobserve.py      # 模糊目标近拍、邻块排除与补拍次数上限
+.venv/bin/python scripts/test_stock_orientation.py     # 两种材料的起始/目标姿态转换
+.venv/bin/python scripts/test_corner_marker.py         # 四个角、倾斜桌面、错误 ID、时间戳和漂移
+.venv/bin/python scripts/test_corner_execution.py      # 已登记角标的完整搭建及异常复核
+.venv/bin/python scripts/test_workspace_editor.py      # 投影、角度保持、版本冲突及登记失效
+DOMINO_BLOCKS=mixed .venv/bin/python scripts/batch_test.py --stock-pose mixed --verify --stress --seeds 2 --random 3 --workers 4
 .venv/bin/python scripts/test_mixed_execution.py       # 错料、深度丢失、持续滑移与部分完成
+.venv/bin/python scripts/test_bridge_inspection.py     # 双横梁假偏移、真实滑移、倾斜和独立视角
+.venv/bin/python scripts/test_release_feedback.py      # 同一块补偿、局部支撑高度和库存口径
+python3 scripts/test_ros_timeouts.py                   # 用装有 rclpy 的 ROS Python 测延迟、取消和未知夹爪状态
 .venv/bin/python scripts/test_staging.py               # 满库存时暂存位置的深度与后续抓取检查
 DOMINO_BLOCKS=mixed .venv/bin/python scripts/test_recovery.py
 DOMINO_BLOCKS=mixed .venv/bin/python scripts/batch_test.py --stress --verify --seeds 2 --random 3 --workers 4
@@ -119,7 +133,19 @@ python bridge/ros2_bridge.py --port 5761
 .venv/bin/python scripts/test_fake_lab.py gate
 ```
 
-本次以逐块视觉核对、匹配材料后的 MuJoCo 真值作为搭建回归标准。最终真值要求中心误差小于 6 mm、转角小于 8°。视觉纠偏使用 5 mm、7° 两道更早的阈值。
+搭建回归以匹配材料后的 MuJoCo 真值验收，要求最终中心误差小于 6 mm、转角小于 8°。视觉纠偏使用 5 mm、7° 两道更早的阈值。
+
+**双横梁现场问题回归。** `pillars` 用四根薄柱、两根厚梁和一块薄顶板。对摆正的横梁只污染首次腕部深度图，让它看起来横移了 9 mm，七块均一次放好。持续注入 8 mm 顶面高度异常时，机械臂保留该梁，完成另一侧并跳过顶板。用 11 块料、相同布局种子 70 配对测试，正常搭建的模拟运动时间取整后，全竖立供料从 99 秒变为 100 秒，混合供料两版均为 96 秒，全平躺供料均为 103 秒。另在相机偏差、深度噪声、桌面倾斜和摩擦扰动下跑了 12 个预设与 3 个随机设计，15/15 达到真值验收要求。
+
+ROS 2 模拟台架上也运行了相同的七块设计。11 块混合厚薄的供料全部平躺，关闭腕力放置，完成标定、两次扫描、数字孪生、执行和数据打包。最终最大真值中心误差 1.48 mm。15 块全部平躺的台架重复实验也完成，最大中心误差 1.55 mm。
+
+另一座九块高塔在压力测试中出现了延迟滑转。机械臂已经去取下一块时，下面的薄柱仍在转动。重放该次仿真的深度帧能从仍露出的横梁四角量出 8.73° 偏航。采用有足够支撑余量时的 3 mm 开环松手机制后，同一塔换四组供料和标定残差均通过 MuJoCo 真值验收，最大中心误差分别为 1.67、1.91、1.92 和 1.86 mm。
+
+**乱序供料与角标。** 薄、厚两种材料各跑 3 种起始姿态 × 3 种目标姿态，再换三组位置和朝向，54/54 全部通过。15 块满库存乱序供料的常规批测 27/27，最大中心误差 3.03 mm；压力批测 27/27，最大 4.36 mm。角标测试把空板平移 3.3 mm，测得 3.42 mm。放过第一块后移动角标会停止本次搭建；遮挡则记录观测缺失，并继续独立核对积木。三块桥的配对实验中，未使用角标、角标清晰、角标全程遮挡的模拟耗时分别为 47.20 s、48.17 s、54.97 s。
+
+两次隔离的 ROS 2 模拟台架运行均完成了主标记标定、触桌、角标登记、扫描、数字孪生和四块搭建。15 块乱序供料时最终最大中心误差为 1.43 mm；15 块全部平躺时搭出了两根立柱、一块平梁和一块侧立块，最终最大中心误差为 1.64 mm。两组都在四次放置后确认了角标。
+
+**原竖立供料基准。**
 
 | 实验 | 结果 |
 |---|---|

@@ -23,9 +23,9 @@ from .structure import Structure
 from .world import GripperWorld
 
 MODE_TEXT = {
-    "upright": "pick from above, place standing",
-    "side": "pick from the side, rotate 90 deg, place on its long edge",
-    "flat": "knock down, re-detect, pinch from above, place flat",
+    "upright": "place on the short end, long axis vertical",
+    "side": "place on the long edge, width vertical",
+    "flat": "place on the broad face, thickness vertical",
 }
 
 
@@ -116,14 +116,16 @@ def _place_class(gw: GripperWorld, cfg: Config, grasp: G.Grasp, T: np.ndarray, s
 
 
 def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = None,
-                  T_base_build: np.ndarray | None = None, max_options: int = 10, placed=()) -> list[Step]:
-    """Build order for the blocks that are not in ``placed`` yet (those already stand in the build area)."""
+                  T_base_build: np.ndarray | None = None, max_options: int = 10, placed=(),
+                  occupied=None, skipped=(), stock_orients=None) -> list[Step]:
+    """Order feasible remaining placements, using measured obstacles for an occupied plate."""
     rep = structure.validate(cfg)
     if not rep["ok"]:
         raise AssemblyError(rep["errors"][0]["msg"], rep["errors"])
     blocks = structure.blocks
     n = len(blocks)
     gw = gw or GripperWorld(cfg, max(n, 12))
+    placed = set(placed)
     T_tgt = target_poses(structure, cfg, T_base_build)
     lo = [b.lo(cfg) for b in blocks]
     hi = [b.hi(cfg) for b in blocks]
@@ -131,6 +133,10 @@ def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = N
     kinds = [b.kind or cfg.default_kind for b in blocks]
     cand_grasps = {(k, o): G.grasps_for_target(cfg.for_kind(k), o)
                    for k, o in set(zip(kinds, (b.orient for b in blocks)))}
+    if occupied and stock_orients:
+        for (kind, target), grasps in cand_grasps.items():
+            for source in sorted(set(stock_orients.get(kind, ())) - {target}):
+                grasps.extend(G.turning_grasps(cfg.for_kind(kind), source, target))
     reach = [float(np.linalg.norm(T[:2, 3])) for T in T_tgt]
     cache: dict[tuple[int, int], list] = {}
     reason: dict[int, str] = {}
@@ -162,6 +168,19 @@ def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = N
                     elif abs(hi[i][ax] - lo[j][ax]) < 0.6:
                         dirs.append((ax, -1.0, j))
         return dirs
+
+    # Building a touching row from one end adds the release gap at each step.
+    # Prefer its centre so adjacent parts can approach outwards on both sides.
+    adjacent = [{j for _, _, j in side_touch(i, (1 << n) - 1) if abs(lo[i][2] - lo[j][2]) <= 1}
+                for i in range(n)]
+    touch_radius = []
+    for i in range(n):
+        seen, frontier, distance = {i}, {i}, 0
+        while frontier:
+            frontier = {j for k in frontier for j in adjacent[k]} - seen
+            seen.update(frontier)
+            distance += bool(frontier)
+        touch_radius.append(distance)
 
     def slot_play(i: int, mask: int, touching: bool):
         """(axis, play_mm, j_minus, j_plus) if block i sits between two placed blocks with too little
@@ -216,7 +235,12 @@ def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = N
             slides[key] = slide
             touches[key] = [(R_bb @ (np.eye(3)[ax] * sgn), j) for ax, sgn, j in touch]
         placed = [k for k in range(n) if (mask >> k) & 1]
-        gw.set_blocks([T_tgt[k] for k in placed], kinds=[kinds[k] for k in placed])
+        if occupied:
+            poses = [occupied[k][0] if k in occupied else T_tgt[k] for k in placed]
+            dims = [occupied[k][1] if k in occupied else cfg.dims_for(kinds[k]) for k in placed]
+            gw.set_blocks(poses, dims=dims)
+        else:
+            gw.set_blocks([T_tgt[k] for k in placed], kinds=[kinds[k] for k in placed])
         why = {}
         soft = tuple(placed.index(k) for k in supports[i])
         n_best = 0
@@ -252,7 +276,7 @@ def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = N
         mask0 |= 1 << int(i)
 
     def dfs(mask: int, order: list) -> list | None:
-        if len(order) == n - bin(mask0).count("1"):
+        if len(order) == n - bin(mask0).count("1") - len(skipped):
             m = mask0
             for i, _ in order:
                 masks[i] = m
@@ -262,9 +286,11 @@ def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = N
             return None
         if len(order) > best["count"]:
             best["mask"], best["count"] = mask, len(order)
-        cands = [i for i in range(n) if not (mask >> i) & 1 and all((mask >> s) & 1 for s in supports[i])]
+        cands = [i for i in range(n) if i not in skipped and not (mask >> i) & 1
+                 and all((mask >> s) & 1 for s in supports[i])]
         # lowest first; among those, blocks that can be placed with roomy finger clearance right now
-        cands.sort(key=lambda i: (round(lo[i][2]), -max((o[2] for o in options(i, mask)), default=0.0), -reach[i]))
+        cands.sort(key=lambda i: (round(lo[i][2]), -max((o[2] for o in options(i, mask)), default=0.0),
+                                  touch_radius[i], -reach[i]))
         for i in cands:
             opts = options(i, mask)
             if opts:
@@ -274,6 +300,7 @@ def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = N
         dead.add(mask)
         return None
 
+    skipped = set(skipped) - placed
     order = dfs(mask0, [])
     if order is None:
         stuck = [i for i in range(n) if not (best["mask"] >> i) & 1]
@@ -281,8 +308,13 @@ def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = N
                    for i in stuck if i in reason]
         msg = details[0]["msg"] if details else "no feasible build order"
         raise AssemblyError(msg, details)
-    return [Step(i, blocks[i].orient, T_tgt[i], opts, sorted(supports[i]),
-                 slides.get((i, masks[i]), np.zeros(3)), touches.get((i, masks[i]), []), kinds[i]) for i, opts in order]
+    steps = [Step(i, blocks[i].orient, T_tgt[i], opts, sorted(supports[i]),
+                  slides.get((i, masks[i]), np.zeros(3)), touches.get((i, masks[i]), []), kinds[i]) for i, opts in order]
+    # Keep dependent layers in the executor's progress report without adding fictitious obstacles
+    # to the gripper search for the independent work. Lower skipped supports precede their dependants.
+    for i in sorted(skipped, key=lambda j: (lo[j][2], j)):
+        steps.append(Step(i, blocks[i].orient, T_tgt[i], supports=sorted(supports[i]), kind=kinds[i]))
+    return steps
 
 
 # ----------------------------------------------------------------------------- physics verification

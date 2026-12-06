@@ -214,6 +214,17 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
     hmap = np.where(seen, hmap, filled)
     # depth speckle is the enemy of the 10 mm "flat" layer: a 5 mm median keeps edges, kills speckle
     hmap = cv2.medianBlur(hmap, 5)
+    # A mat seam or slight table bow can change the support height within the
+    # supply rectangle. Estimate its local offset from nearby *bare* cells only.
+    # The gate ends below the 10 mm top; gaps and block pixels cannot vote. A
+    # window wider than a domino also has floor samples at the middle of a top.
+    bare = (np.abs(hmap) < 0.0048).astype(np.float32)
+    span = 2 * int(np.ceil(0.035 / cell)) + 1
+    window = (span, span)
+    support = cv2.boxFilter(bare, -1, window, borderType=cv2.BORDER_CONSTANT)
+    level = cv2.boxFilter(bare * hmap, -1, window, borderType=cv2.BORDER_CONSTANT)
+    local_floor = np.divide(level, support, out=np.zeros_like(level), where=support >= 0.20)
+    hmap -= local_floor
     roi_cv = roi.astype(np.float32).reshape(-1, 1, 2)
     img_h, img_w = frame.depth.shape[:2]
 
@@ -278,7 +289,11 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                 cor = _top_corners(table, c0, yaw0, long_e, short_e, Hh)
                 px = project(cor, T_base_cam, frame.K)
                 # stereo depth "fattens" foreground edges by a few pixels: accept a generous rim, but not two blocks
-                if abs(hh - Hh) > tols[shape]:
+                # Keep a wide pixel band for stereo noise, but identify material by
+                # the median of the top after subtracting the measured local floor.
+                # A 14–16 mm return from a flat footprint proves neither stock thickness.
+                median_tol = min(tols[shape], 0.0035) if orient == "flat" else tols[shape]
+                if abs(hh - Hh) > median_tol:
                     why = "height"
                 elif le > long_e + 2 * max_rim + 0.002 or se > short_e + 2 * max_rim + 0.001:
                     why = "merged" if area > 1.3 * A_exp else "too big"
@@ -308,7 +323,9 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                         why = "odd shape"
                 if why is None:
                     score = float(np.clip(1.0 - abs(le - long_e) / long_e - abs(se - short_e) / short_e - abs(hh - Hh) / Hh, 0, 1))
-                    T = g.block_pose_on(table.frame(c, yaw), orient, dims)      # stands perpendicular to the table
+                    F = table.frame(c, yaw)
+                    F[:3, 3] += table.n * float(np.median(local_floor[comp]))
+                    T = g.block_pose_on(F, orient, dims)
                     det = Detection(orient, c, yaw, hh, (le, se), score, T, kind)
                     # Stereo bleed enlarges BOTH horizontal extents. Remove the
                     # same rim from each edge before comparing 10 and 20 mm jaws.
@@ -317,6 +334,15 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                     ay = np.array([-ax[1], ax[0]])
                     spans = np.diff(np.percentile(spread @ np.column_stack([ax, ay]), [1, 99], axis=0), axis=0)[0] + cell
                     span_err = np.sort(spans)[::-1] - [long_e, short_e]
+                    # Splitting a partly reflective top can leave a rectangular island.
+                    # Also reject a 10 mm face against the 20 mm jaw model even if
+                    # fitting a smaller rim makes its contour residual look competitive.
+                    partial_flat = orient == "flat" and (min(span_err) < -0.007 or abs(np.diff(span_err)[0]) > 0.007)
+                    narrow_face = le > 1.65 * se and se < short_e - 0.0075
+                    if partial_flat or narrow_face:
+                        if first is None or first[1] == "height":
+                            first = (orient, "partial top", None)
+                        continue
                     rim = np.clip(span_err.mean(), -2 * cell, 2 * max_rim)
                     loss = abs(hh - Hh) + np.max(np.abs(span_err - rim)) + rms
                     matches.append((loss, det, rim_ok))
@@ -330,6 +356,31 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                 alternatives = [{"kind": detection.kind, "orient": detection.orient}
                                 for loss, detection, _ in matches if loss - matches[0][0] < 0.002]
                 matches.clear()
+            if matches and len(cfg.block_kinds) > 1:
+                candidate = matches[0][1]
+                if candidate.kind == "thin" and candidate.orient in ("upright", "side"):
+                    # Half of a thick narrow face with missing stereo returns can look
+                    # exactly like a thin one. Look for a depth drop beyond BOTH long edges.
+                    ax = np.array([np.cos(yaw0), np.sin(yaw0)])
+                    ay = np.array([-ax[1], ax[0]])
+                    a, b = np.meshgrid(np.linspace(-0.35, 0.35, 9) * le, se / 2 + np.array([0.004, 0.006, 0.008]))
+                    top_height = float(np.median(hmap[comp] + local_floor[comp]))
+                    for sign in (-1, 1):
+                        probes = c0 + a.ravel()[:, None] * ax + sign * b.ravel()[:, None] * ay
+                        # Project at TOP height: the ray past a real edge can land on
+                        # table several mm sideways, especially at the edge of a wide scan.
+                        zfloor = -(probes @ table.n[:2] + table.d) / table.n[2]
+                        world = np.column_stack((probes, zfloor)) + table.n * top_height
+                        u, v = np.round(project(world, T_base_cam, frame.K)).astype(int).T
+                        valid = (u >= 0) & (v >= 0) & (u < img_w) & (v < img_h)
+                        top_depth = (world[valid] - T_base_cam[:3, 3]) @ T_base_cam[:3, 2]
+                        below = frame.depth[v[valid], u[valid]] > top_depth + 0.005
+                        if np.count_nonzero(below) >= 0.35 * len(probes):
+                            continue
+                        first = (candidate.orient, "unseen edge", "missing depth beside a narrow supply face")
+                        alternatives = [{"kind": kind, "orient": candidate.orient} for kind in cfg.block_kinds]
+                        matches.clear()
+                        break
             if not matches:
                 rejected.append({"orient": first[0], "x": float(c0[0]), "y": float(c0[1]), "yaw": float(yaw0),
                                  "height": hh, "size_mm": [round(le * 1000, 1), round(se * 1000, 1)], "why": first[1],
@@ -393,10 +444,10 @@ def draw_detections(img: np.ndarray, dets: list[Detection], T_base_cam, K, cfg: 
     return out
 
 
-def draw_polygon(img: np.ndarray, poly_xy: np.ndarray, z: float, T_base_cam, K, color, thickness: int = 2,
+def draw_polygon(img: np.ndarray, poly_xy: np.ndarray, z: float | np.ndarray, T_base_cam, K, color, thickness: int = 2,
                  label: str | None = None) -> np.ndarray:
     """Overlay a table-plane polygon (base_link xy) on a camera image (in place)."""
-    P = np.column_stack([poly_xy, np.full(len(poly_xy), z)])
+    P = np.column_stack([poly_xy, np.broadcast_to(z, len(poly_xy))])
     Tcb = g.inv_T(T_base_cam)
     Pc = P @ Tcb[:3, :3].T + Tcb[:3, 3]
     if np.any(Pc[:, 2] < 0.05):
@@ -454,6 +505,75 @@ def _measure_top(mask, lo, hi, centre, neighbour_centres=()):
     return {"offset_mm": delta.tolist(), "yaw_error_deg": angle}
 
 
+def _partial_top(mask, lo, hi, centre, neighbours):
+    """Fit two or more visible ends of a covered rectangle, only with depth at all four physical corners."""
+    xy = (lo[:2] + hi[:2]) / 2
+    x0, y0 = np.maximum(np.floor(lo[:2] + centre - 10).astype(int), 0)
+    x1, y1 = np.minimum(np.ceil(hi[:2] + centre + 10).astype(int), mask.shape[::-1])
+    sub = mask[y0:y1, x0:x1].astype(np.uint8)
+    if not sub.size:
+        return None
+    sub = cv2.morphologyEx(sub, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(sub)
+    area = np.prod(hi[:2] - lo[:2])
+    ids = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= max(12, 0.025 * area)) + 1
+    ys, xs = np.nonzero(np.isin(labels, ids))
+    touches_crop = np.any((xs == 0) | (ys == 0) | (xs + 1 == x1 - x0) | (ys + 1 == y1 - y0))
+    if len(xs) < 0.28 * area or touches_crop:
+        return None
+    pix = np.column_stack([xs + x0, ys + y0]).astype(np.int32)
+    pts = pix + 0.5 - centre
+    if any(np.any(np.linalg.norm(pts - other, axis=1) + 2 < np.linalg.norm(pts - xy, axis=1)) for other in neighbours):
+        return None
+    # The middle of the face may be completely hidden. The convex hull proposes a rectangle;
+    # only points from the original depth returns can supply the corner evidence below.
+    hull = np.zeros_like(mask, np.uint8)
+    cv2.fillConvexPoly(hull, cv2.convexHull(pix), 1)
+    fit = _measure_top(hull, lo, hi, centre, neighbours)
+    if fit is None:
+        return None
+    R = g.rot_z(np.radians(fit["yaw_error_deg"]))[:2, :2]
+    half = (hi[:2] - lo[:2]) / 2
+    corners = (np.array([[-1, -1], [-1, 1], [1, -1], [1, 1]]) * half) @ R.T + xy + fit["offset_mm"]
+    raw = mask[pix[:, 1], pix[:, 0]].astype(bool)
+    if min(np.count_nonzero(np.linalg.norm(pts[raw] - p, axis=1) <= 3) for p in corners) < 3:
+        return None
+    return fit
+
+
+def _top_plane(hmap, seen, centre, lo, hi, z0, outline):
+    """Fit the exposed inner face away from stereo edges. All coordinates are in build-frame mm."""
+    xy = (lo[:2] + hi[:2]) / 2 + np.asarray(outline.get("offset_mm", (0, 0)))
+    R = g.rot_z(np.radians(outline.get("yaw_error_deg", 0)))[:2, :2]
+    inner = (hi[:2] - lo[:2]) / 2 - 2
+    extent = np.abs(R) @ inner
+    x0, y0 = np.maximum(np.floor(xy + centre - extent).astype(int), 0)
+    x1, y1 = np.minimum(np.ceil(xy + centre + extent).astype(int), hmap.shape[::-1])
+    ys, xs = np.nonzero(seen[y0:y1, x0:x1])
+    uv = (np.column_stack([xs + x0, ys + y0]) + 0.5 - centre - xy) @ R
+    z = hmap[y0 + ys, x0 + xs] - z0 - hi[2]
+    take = (np.all(abs(uv) <= inner, axis=1) & (abs(z) < 13)
+            & (z + hi[2] > lo[2] + 3))  # exclude table or supporting top visible past a displaced edge
+    uv, z = uv[take], z[take]
+    min_cells = max(12, int(4 * np.prod(inner) * 0.35))
+    if len(z) < min_cells:
+        return {}
+    X = np.column_stack([uv, np.ones(len(z))])
+    fit = np.linalg.lstsq(X, z, rcond=None)[0]
+    residual = z - X @ fit
+    keep = abs(residual - np.median(residual)) < 2.5
+    if keep.sum() < min_cells:
+        return {}
+    # A small contiguous patch or just one end cannot establish that a bridge is level.
+    quadrants = 2 * (uv[keep, 0] > 0).astype(int) + (uv[keep, 1] > 0)
+    if np.min(np.bincount(quadrants, minlength=4)) < max(2, min_cells // 8):
+        return {}
+    slope_x, slope_y, dz = np.linalg.lstsq(X[keep], z[keep], rcond=None)[0]
+    rise = float(abs(slope_x) * (hi[0] - lo[0]) + abs(slope_y) * (hi[1] - lo[1]))
+    return {"top_dz_mm": float(dz), "top_rise_mm": rise,
+            "top_tilt_deg": float(np.degrees(np.arctan(np.hypot(slope_x, slope_y))))}
+
+
 def _mask_foreground_returns(visible, hmap, z0, top, boxes, camera, centre, rim, tol):
     """Exclude measured canopy/side returns that project into a partially covered support."""
     ys, xs = np.nonzero(visible & (hmap - z0 > top + tol))
@@ -483,7 +603,7 @@ def measure_structure(frame, T_base_cam: np.ndarray, cfg: Config, T_base_build: 
     mean height error; used to verify a placement.
     """
     Pc, _ = deproject(frame.depth, frame.K)
-    out = {"blocks": [{"index": i, "visible": False, "status": "unknown"} for i in range(len(blocks_mm))],
+    out = {"blocks": [{"index": i, "visible": False, "pose_verified": False, "status": "unknown"} for i in range(len(blocks_mm))],
            "ok": False}
     if len(Pc) < 1000 or not blocks_mm:
         return out
@@ -515,10 +635,13 @@ def measure_structure(frame, T_base_cam: np.ndarray, cfg: Config, T_base_build: 
     # Heights are judged against the table as it appears in this very image (bare table around the
     # structure), so a few mm of depth bias between two camera poses cannot fake a wrong placement.
     bare = seen & (cv2.dilate((owner >= 0).astype(np.uint8), np.ones((31, 31), np.uint8)) == 0)
-    z0 = float(np.median(hmap[bare])) if bare.sum() > 400 else 0.0
-    if abs(z0) > 15.0:
+    bare_count = int(bare.sum())
+    z0 = float(np.median(hmap[bare])) if bare_count > 400 else 0.0
+    height_referenced = bare_count > 400 and abs(z0) <= 15.0
+    if not height_referenced:
         z0 = 0.0
     out["table_mm"] = z0
+    out["camera_xy"] = T_base_cam[:2, 3].tolist()
     tol = 5.0
     ok_all = True
     any_visible = False
@@ -555,16 +678,34 @@ def measure_structure(frame, T_base_cam: np.ndarray, cfg: Config, T_base_build: 
         any_visible = True
         status = "ok" if good >= 0.55 else "missing"
         res = {"index": bi, "visible": True, "expected_visible_fraction": exposed, "match": good,
-               "near": near, "dz_mm": float(np.median(err))}
-        if m.sum() >= 0.95 * foot.sum():
+               "near": near, "dz_mm": float(np.median(err)),
+               "above_support_fraction": float(np.mean(hmap[vis] - z0 > lo[2] + 3)),
+               "height_referenced": height_referenced}
+        res["pose_verified"] = False
+        if exposed >= 0.25:
             neighbours = [(other_lo[:2] + other_hi[:2]) / 2 for i, (other_lo, other_hi) in enumerate(blocks_mm)
                           if i != bi and abs(other_hi[2] - hi[2]) < tol]
-            outline = _measure_top((np.abs(hmap - z0 - hi[2]) < tol) & seen, np.asarray(lo), np.asarray(hi), centre, neighbours)
+            lo, hi = np.asarray(lo), np.asarray(hi)
+            covered = m.sum() < 0.95 * foot.sum()
+            def outline_at(z):
+                fit = _partial_top if covered else _measure_top
+                return fit((abs(hmap - z0 - z) < tol) & seen, lo, hi, centre, neighbours)
+            outline = outline_at(hi[2])
+            median_z = hi[2] + res["dz_mm"]
+            if outline is None and tol <= abs(res["dz_mm"]) < 12 and median_z > lo[2] + 3:
+                outline = outline_at(median_z)
             if outline is not None:
                 res.update(outline)
+                res.update(pose_verified=True, outline="visible corners" if covered else "full")
                 shifted = (np.linalg.norm(outline["offset_mm"]) > cfg["motion"]["check_tol"] * 1000
                            or abs(outline["yaw_error_deg"]) > cfg["motion"]["check_tol_deg"])
                 status = "shifted" if shifted else "ok"
+            if not covered:
+                res.update(_top_plane(hmap, seen, centre, lo, hi, z0, outline or {}))
+            if (abs(res.get("top_dz_mm", 0)) >= tol or res.get("top_rise_mm", 0) >= tol):
+                status = "height"
+            elif not covered and outline is not None and "top_dz_mm" not in res:
+                status = "unknown"
         res["status"] = status
         out["blocks"][bi] = res
         if status != "ok":

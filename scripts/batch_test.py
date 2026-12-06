@@ -73,7 +73,8 @@ def one(job):
                 plane = simsetup.tilted_table(truth, r_tilt, r_dir)
         target_kinds = [b.kind or cfg.default_kind for b in s.blocks]
         kinds = simsetup.supply_kinds(truth, sum(truth.inventory.values()), seed * 7 + 1, target_kinds)
-        supply = simsetup.random_supply(truth, len(kinds), seed * 7 + 1, plane=plane, kinds=kinds)
+        orients = simsetup.supply_orients(len(kinds), seed * 7 + 1, over.get("_stock_pose", "upright"))
+        supply = simsetup.random_supply(truth, len(kinds), seed * 7 + 1, plane=plane, kinds=kinds, orients=orients)
         sim = SimRobot(truth, supply, T_flange_cam=T_cam, table_plane=plane, block_kinds=kinds)
         log = []
         ex = Executor(cfg, sim, log=log.append, verify=bool(over.get("_verify")))
@@ -88,7 +89,9 @@ def one(job):
             sim.close()
         ok = rep.ok and all(e["ok"] for e in errs)
         worst = max((e["pos_mm"] for e in errs if e["pos_mm"] is not None), default=0.0)
-        err = rep.error or ("" if ok else f"misplaced: {[(e['block'], e['pos_mm']) for e in errs if not e['ok']]}")
+        bad = [f"#{e['block']} missing material" if e["pos_mm"] is None
+               else f"#{e['block']} {e['pos_mm']:.2f} mm / {e['ang_deg']:.2f} deg" for e in errs if not e["ok"]]
+        err = rep.error or ", ".join(bad)
         return dict(name=f"{name if kind == 'preset' else 'random'}#{seed}", n=len(s.blocks), ok=ok, worst=worst,
                     err=err, robot=rep.robot_time, elapsed=elapsed, wall=time.time() - t0,
                     orients="".join(b.orient[0] for b in s.blocks))
@@ -109,9 +112,11 @@ if __name__ == "__main__":
     ap.add_argument("--set", action="append", help="config override, e.g. --set motion.place_drop=0.002")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--verify", action="store_true", help="check every block after placing it (as on the real robot)")
+    ap.add_argument("--stock-pose", choices=("mixed", "upright", "side", "flat"), default="upright")
     a = ap.parse_args()
     from domino import generator as Gn
     over = _parse(a.set)
+    over["_stock_pose"] = a.stock_pose
     if a.verify:
         over["_verify"] = True
     stress = None if a.stress is None else True if a.stress == "all" else a.stress.split(",")

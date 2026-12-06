@@ -1,0 +1,232 @@
+"""Register a build plate with a fixed 50 mm ArUco. Corrections are planar and local to a run."""
+from __future__ import annotations
+
+import time
+
+import cv2
+import numpy as np
+
+from . import calibration as C, geometry as g, perception as pc
+from .planner import PlanError
+
+
+DICTIONARY = "DICT_4X4_250"
+SIZE = 0.050
+CORNERS = {"+x+y": (1, 1), "+x-y": (1, -1), "-x+y": (-1, 1), "-x-y": (-1, -1)}
+_QUIET_MM = 1.8
+_LIMIT_MM = 5.0
+
+
+def _offset(size, corner, gap_mm):
+    if corner not in CORNERS or not np.isfinite(gap_mm) or not 0 <= gap_mm <= 30:
+        raise C.CalibError("choose a plate corner and a gap between 0 and 30 mm")
+    return np.array(CORNERS[corner]) * (np.asarray(size) / 2 + SIZE / 2 + gap_mm / 1000)
+
+
+def tag_spec(T_base_build, build_size_m, corner, marker_id=23, gap_mm=5):
+    """Simulated tag at a physical plate corner. Scene applies its own tabletop tilt."""
+    T = np.asarray(T_base_build)
+    p = T[:3, 3] + T[:3, :2] @ _offset(build_size_m, corner, gap_mm)
+    return {"id": int(marker_id), "dictionary": DICTIONARY, "size": SIZE,
+            "xy": p[:2].tolist(), "yaw": float(np.arctan2(T[1, 0], T[0, 0]))}
+
+
+def tag_from_reference(reference):
+    return tag_spec(reference["T_base_build"], reference["build_size_m"], reference["corner"],
+                    reference["marker_id"], reference["gap_mm"])
+
+
+def _clock(ex):
+    return float(ex.bk.d.time) if ex.bk.name == "sim" else time.time()
+
+
+def _measure(frame, Tbc, marker_id, now, after):
+    if not np.isfinite(frame.stamp) or frame.stamp <= after or not 0 <= now - frame.stamp <= 3.0:
+        raise C.CalibError("no fresh, distinct RGB-D frame")
+    if not np.isfinite(Tbc).all() or not np.isfinite(frame.K).all() or np.min(frame.K.diagonal()[:2]) <= 0:
+        raise C.CalibError("corner-marker camera pose or intrinsics are invalid")
+    found = [t for t in C.find_tags(frame.color, [DICTIONARY]) if t["id"] == marker_id]
+    if len(found) != 1:
+        raise C.CalibError("expected exactly one unobstructed corner marker with the registered ID")
+    uv = found[0]["corners"]
+    h, w = frame.depth.shape
+    if np.min(uv) < 5 or np.max(uv[:, 0]) > w - 6 or np.max(uv[:, 1]) > h - 6:
+        raise C.CalibError("corner marker reaches the edge of the image")
+    if np.min(np.linalg.norm(np.roll(uv, -1, axis=0) - uv, axis=1)) < 32:
+        raise C.CalibError("corner marker is too small in the image")
+    mask = np.zeros((h, w), np.uint8)
+    cv2.fillConvexPoly(mask, np.rint(uv).astype(np.int32), 1)
+    pixels = mask.astype(bool)
+    depth = np.where(np.isfinite(frame.depth), frame.depth, 0)
+    if (depth[pixels] > 0).mean() < 0.7:
+        raise C.CalibError("corner marker has insufficient valid depth")
+    pts, normal = C.tag_plane_from_depth(uv, depth, frame.K)
+    if pts is None:
+        raise C.CalibError("could not measure the corner marker plane")
+    P, _ = pc.deproject(np.where(pixels, depth, 0), frame.K)
+    residual = np.abs((P - pts.mean(0)) @ normal)
+    if np.percentile(residual, 85) > 0.002:
+        raise C.CalibError("the corner marker is partly covered or its depth is noisy")
+    # Verify the surrounding tabletop independently. A correctly sized tag
+    # perched on a block cannot register a plate on the surface below it.
+    pixel_side = np.mean(np.linalg.norm(np.roll(uv, -1, axis=0) - uv, axis=1))
+    radius = int(round(pixel_side * 0.24))
+    ring = cv2.dilate(mask, np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)) > 0
+    ring &= cv2.dilate(mask, np.ones((7, 7), np.uint8)) == 0
+    around, _ = pc.deproject(np.where(ring, depth, 0), frame.K)
+    if len(around) < 100 or (np.abs((around - pts.mean(0)) @ normal) < 0.0025).mean() < 0.55:
+        raise C.CalibError("corner marker is not flush with the surrounding tabletop")
+    sides = np.linalg.norm(pts - np.roll(pts, -1, axis=0), axis=1)
+    if np.max(np.abs(sides - SIZE)) > 0.002 or abs(sides.mean() - SIZE) > 0.0015:
+        raise C.CalibError("observed corner marker does not measure 50 mm on all four sides")
+    # The decoded ArUco corners run top-left, top-right, bottom-right,
+    # bottom-left. Printed +x is rightwards and +y towards the top edge.
+    corners = pts @ Tbc[:3, :3].T + Tbc[:3, 3]
+    x = (corners[1] - corners[0] + corners[2] - corners[3]) / 2
+    y = (corners[0] - corners[3] + corners[1] - corners[2]) / 2
+    x /= np.linalg.norm(x)
+    y /= np.linalg.norm(y)
+    if abs(x @ y) > 0.045:
+        raise C.CalibError("the observed corner marker is not square")
+    n = np.cross(x, y)
+    n /= np.linalg.norm(n)
+    if n[2] < np.cos(np.radians(8)):
+        raise C.CalibError("corner marker is not flat on the work surface")
+    tag = g.make_T(np.column_stack([x, np.cross(n, x), n]), corners.mean(0))
+    return tag, float(frame.stamp), float(np.arctan2(Tbc[1, 0], Tbc[0, 0]))
+
+
+def _build(tag, offset):
+    frame = tag.copy()
+    frame[:3, 3] -= tag[:3, :2] @ offset
+    return frame
+
+
+def _on_table(ex, frame):
+    xy = frame[:2, 3]
+    return ex.plane_at(xy).frame(xy, np.arctan2(frame[1, 0], frame[0, 0]))
+
+
+def _difference(observed, target, size):
+    delta = (observed[:3, 3] - target[:3, 3]) * 1000
+    yaw = float(np.degrees(g.wrap_pi(np.arctan2(observed[1, 0], observed[0, 0])
+                                     - np.arctan2(target[1, 0], target[0, 0]))))
+    plate_corners = np.asarray(list(CORNERS.values())) * size / 2
+    displacement = delta[:2] + (plate_corners @ (observed[:2, :2] - target[:2, :2]).T) * 1000
+    return {"translation_mm": float(np.linalg.norm(delta[:2])), "dx_mm": float(delta[0]), "dy_mm": float(delta[1]),
+            "dz_mm": float(delta[2]), "yaw_deg": yaw, "max_corner_mm": float(np.linalg.norm(displacement, axis=1).max()),
+            "tilt_deg": float(np.degrees(np.arccos(np.clip(observed[:3, 2] @ target[:3, 2], -1, 1))))}
+
+
+def _quiet(delta):
+    return (delta["max_corner_mm"] <= _QUIET_MM and abs(delta["yaw_deg"]) <= 0.4
+            and abs(delta["dz_mm"]) <= 2.0 and delta["tilt_deg"] <= 1.5)
+
+
+def _look(ex, xy, yaw, marker_id, after):
+    height = min(ex.cfg["workspace"]["observe_height"], 0.38)
+    frame, Tbc = ex.look(xy, height, yaw, "look at the build corner marker")
+    return _measure(frame, Tbc, marker_id, _clock(ex), after)
+
+
+def _pair(first, second, size, offset):
+    tag1, _, yaw1 = first
+    tag2, _, yaw2 = second
+    if abs(np.sin(yaw2 - yaw1)) < 0.45:
+        raise C.CalibError("two different wrist headings are required to confirm plate registration")
+    delta = _difference(_build(tag1, offset), _build(tag2, offset), size)
+    if not _quiet(delta):
+        raise C.CalibError("corner-marker measurements from the two wrist headings disagree")
+    return C._avg_T([tag1, tag2])
+
+
+def register(ex, corner, marker_id=23, gap_mm=5):
+    """Use the approximately configured area to find the fixed marker and establish the precise build frame."""
+    if isinstance(marker_id, bool) or not isinstance(marker_id, (int, np.integer)) or not 0 <= marker_id < 250:
+        raise C.CalibError("marker ID must be an integer from 0 to 249 in DICT_4X4_250")
+    size = np.asarray(ex.cfg["workspace"]["build"]["size"], float)
+    offset = _offset(size, corner, gap_mm)
+    approx = ex.T_base_build
+    spot = (approx[:3, 3] + approx[:3, :2] @ offset)[:2]
+    yaw = float(np.arctan2(approx[1, 0], approx[0, 0]))
+    first = _look(ex, spot, yaw, marker_id, 0.0)
+    second = _look(ex, first[0][:2, 3], first[2] + np.pi / 3, marker_id, first[1])
+    tag = _pair(first, second, size, offset)
+    if np.linalg.norm(tag[:2, 3] - spot) > 0.12:
+        raise C.CalibError("marker lies far from the selected corner; roughly place the build area first")
+    if ex.table_build is not None or ex.table is not None:
+        if abs(ex.z_table(tag[:2, 3]) - tag[2, 3]) > 0.004:
+            raise C.CalibError("marker lies above or below the previously measured tabletop")
+    build = _build(tag, offset)
+    if np.linalg.norm(build[:2, 3] - approx[:2, 3]) > 0.12:
+        raise C.CalibError("marker axes place the plate outside the approximate build area; check printed +x/+y and the selected corner")
+    ex._corner_marker_last_stamp = second[1]
+    return {"version": 1, "dictionary": DICTIONARY, "marker_id": int(marker_id), "size_mm": 50,
+            "corner": corner, "gap_mm": float(gap_mm), "build_size_m": size.tolist(),
+            "T_base_tag": tag.tolist(), "T_base_build": build.tolist(), "stamp": second[1],
+            "build": {"center": build[:2, 3].tolist(), "yaw_deg": float(np.degrees(np.arctan2(build[1, 0], build[0, 0])))}}
+
+
+def check(ex, reference, *, frozen_frame=None, view=None):
+    """Monitor a placement from its fresh camera view; a correction requires two independent headings.
+
+    Only an empty, unplanned build can receive a corrected frame. A frozen frame
+    is never moved. Disabling or losing sight of the marker cannot create a correction.
+    """
+    from .executor import TaskError
+
+    result = {"status": "unavailable", "message": "", "T_base_build": None, "views": 0, "stamp": None}
+    if not reference:
+        return {**result, "message": "no corner marker is registered"}
+    size = np.asarray(ex.cfg["workspace"]["build"]["size"], float)
+    if (reference.get("version") != 1 or reference.get("dictionary") != DICTIONARY
+            or reference.get("size_mm") != 50 or not np.array_equal(reference.get("build_size_m"), size)):
+        return {**result, "status": "unsafe", "message": "the layout or marker specification changed; register it again"}
+    baseline = np.asarray(reference.get("T_base_build"), dtype=float)
+    if baseline.shape != (4, 4) or not np.isfinite(baseline).all() or not np.allclose(baseline[:3, :3].T @ baseline[:3, :3], np.eye(3), atol=1e-5):
+        return {**result, "status": "unsafe", "message": "invalid registered build frame"}
+    frozen = frozen_frame is not None
+    target = np.asarray(frozen_frame) if frozen else baseline
+    aligned_frame = target if frozen else _on_table(ex, target)
+    offset = _offset(size, reference["corner"], reference["gap_mm"])
+    spot = (target[:3, 3] + target[:3, :2] @ offset)[:2]
+    yaw = float(np.arctan2(target[1, 0], target[0, 0]))
+    marker_id = reference["marker_id"]
+    after = getattr(ex, "_corner_marker_last_stamp", 0.0)
+    first = None
+    if view is not None:
+        try:
+            first = _measure(view[0], view[1], marker_id, _clock(ex), after)
+        except C.CalibError:
+            pass
+    try:
+        if first is None:
+            first = _look(ex, spot, yaw, marker_id, after)
+        ex._corner_marker_last_stamp = first[1]
+        delta = _difference(_build(first[0], offset), target, size)
+        result.update(delta, stamp=first[1], views=1)
+        if _quiet(delta):
+            return {**result, "status": "aligned", "T_base_build": aligned_frame.tolist(), "message": "corner marker agrees with the build frame"}
+        second = _look(ex, spot, first[2] + np.pi / 3, marker_id, first[1])
+        ex._corner_marker_last_stamp = second[1]
+        result.update(stamp=second[1], views=2)
+        try:
+            observed = _build(_pair(first, second, size, offset), offset)
+        except C.CalibError as exc:
+            return {**result, "status": "unsafe", "message": str(exc)}
+    except (C.CalibError, PlanError, TaskError) as exc:
+        if result["views"] > 0:
+            return {**result, "status": "unsafe", "message": f"drift seen but could not confirm it from a second wrist heading: {exc}"}
+        return {**result, "message": str(exc)}
+    delta = _difference(observed, target, size)
+    result.update(delta)
+    if _quiet(delta):
+        return {**result, "status": "aligned", "T_base_build": aligned_frame.tolist(), "message": "confirmed alignment from two wrist headings"}
+    absolute = _difference(observed, baseline, size)
+    if (frozen or absolute["max_corner_mm"] > _LIMIT_MM or abs(absolute["yaw_deg"]) > 1
+            or abs(absolute["dz_mm"]) > 2 or absolute["tilt_deg"] > 1.5):
+        return {**result, "status": "unsafe", "message": "confirmed drift exceeds the allowed correction for this build"}
+    # Preserve the independently measured local tabletop normal and height.
+    corrected = _on_table(ex, observed)
+    return {**result, "status": "corrected", "T_base_build": corrected.tolist(),
+            "message": "confirmed bounded planar registration before assembly"}
