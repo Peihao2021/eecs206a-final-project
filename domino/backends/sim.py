@@ -27,13 +27,17 @@ class SimRobot(RobotBackend):
 
     def __init__(self, cfg: Config, block_poses: list[np.ndarray], T_flange_cam: np.ndarray | None = None,
                  tag: dict | None = None, video: VideoSink | None = None, q0=None, targets: list | None = None,
-                 table_plane=None):
+                 table_plane=None, block_kinds: list[str] | None = None):
         """``table_plane`` (perception.Plane): make the physical table slightly tilted w.r.t. base_link
         (gravity stays perpendicular to it), as on a real bench where robot and desk are separate."""
         super().__init__()
         self.cfg = cfg
         self.T_flange_cam = cfg.T_flange_cam if T_flange_cam is None else np.array(T_flange_cam, float)
-        self.sc = S.build(cfg, max(len(block_poses), 1), "sim", T_flange_cam=self.T_flange_cam, tag=tag)
+        self.block_kinds = [cfg.default_kind] * len(block_poses) if block_kinds is None else list(block_kinds)
+        if len(self.block_kinds) != len(block_poses):
+            raise ValueError("supply poses and kinds must have the same length")
+        self.sc = S.build(cfg, len(block_poses), "sim", T_flange_cam=self.T_flange_cam, tag=tag,
+                          block_kinds=self.block_kinds)
         self.mj = self.sc.mj
         self.m = self.sc.model
         if table_plane is not None:
@@ -176,6 +180,17 @@ class SimRobot(RobotBackend):
             if (k & 63) == 0:
                 self.check_stop()
             self._step()
+
+    def settle_for_camera(self, seconds: float) -> None:
+        still = 0
+        needed = int(np.ceil(0.08 / self.dt))
+        for i in range(int(np.ceil(seconds / self.dt))):
+            if i % 16 == 0:
+                self.check_stop()
+            self._step()
+            still = still + 1 if np.abs(self.d.qvel[self.sc.arm_dadr]).max() < 0.003 else 0
+            if still >= needed:
+                break
 
     # ------------------------------------------------------------------ camera
     def _renderer(self, which: str):

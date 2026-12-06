@@ -42,7 +42,7 @@ class AppState:
     def __init__(self):
         self.lock = threading.RLock()
         self.cfg = Config.load()
-        self.gw = GripperWorld(self.cfg, 12)
+        self.gw = GripperWorld(self.cfg, max(12, sum(self.cfg.inventory.values())))
         self.jobs = Jobs()
         self.sim_feed = LiveFeed()
         self.cam_feed = LiveFeed()
@@ -62,11 +62,13 @@ class AppState:
     def reload(self):
         with self.lock:
             self.cfg = Config.load()
-            self.gw = GripperWorld(self.cfg, 12)
+            self.gw = GripperWorld(self.cfg, max(12, sum(self.cfg.inventory.values())))
             if self.robot is not None:
                 self.robot.cfg = self.cfg
                 self.robot.depth_fit = self.cfg.depth_fit
             self.bridge.cfg = self.cfg
+            self.last_sim_ok = None
+            self.scan = None
 
     def table_plane(self) -> pc.Plane:
         return self.plane or pc.Plane(np.array([0, 0, 1.0]), -self.cfg.table_z)
@@ -115,8 +117,8 @@ def _structure(data: dict) -> Structure:
         _bad(f"bad structure: {e}")
 
 
-def _fingerprint(s: Structure) -> str:
-    return json.dumps([[b.orient, b.yaw, round(b.x, 2), round(b.y, 2), round(b.z, 2)] for b in s.blocks])
+def _fingerprint(s: Structure, cfg: Config) -> str:
+    return json.dumps([[b.kind or cfg.default_kind, b.orient, b.yaw, b.x, b.y, b.z] for b in s.blocks])
 
 
 # ============================================================================= design
@@ -124,6 +126,7 @@ def _fingerprint(s: Structure) -> str:
 def api_config():
     cfg = ST.cfg
     out = cfg.public()
+    out["default_supply_size"] = Config.load(calib=None)["workspace"]["supply"]["size"]
     out["presets"] = [{"id": k, "title": v["title"], "count": len(v["blocks"])} for k, v in Gn.presets(cfg).items()]
     out["block_set_locked"] = bool(os.environ.get("DOMINO_BLOCKS"))
     out["gl"] = os.environ.get("MUJOCO_GL", "")
@@ -140,7 +143,7 @@ def api_blockset(data: dict = Body(...)):
     if ST.jobs.busy():
         _bad(f"'{ST.jobs.current.title}' is running - wait or press Stop", 409)
     name = data.get("name")
-    if name not in (ST.cfg.d.get("block_sets") or {}):
+    if name not in (*ST.cfg.d["block_sets"], "mixed"):
         _bad("unknown block set")
     if os.environ.get("DOMINO_BLOCKS"):
         _bad("the block set is fixed by the environment variable DOMINO_BLOCKS")
@@ -186,7 +189,7 @@ def api_agent(data: dict = Body(...)):
     ST.llm_key = key
     log: list[str] = []
     try:
-        gw = GripperWorld(ST.cfg, 12)              # own collision world: the LLM call is slow, do not hold the lock
+        gw = GripperWorld(ST.cfg, max(12, sum(ST.cfg.inventory.values())))              # own collision world: the LLM call is slow, do not hold the lock
         s, info = Gn.llm_structure(ST.cfg, data.get("prompt", ""), api_key=key, model=data.get("model") or None,
                                    gw=gw, log=log.append)
     except Exception as e:  # noqa: BLE001
@@ -248,21 +251,32 @@ def api_sim_start(data: dict = Body(...)):
     if not verdict["ok"]:
         _bad(verdict["errors"][0]["msg"])
     cfg = ST.cfg
-    use_scan = data.get("source") == "scan" and ST.scan is not None
+    scan = ST.scan if data.get("source") == "scan" else None
+    if data.get("source") == "scan" and scan is None:
+        _bad("scan the work areas before starting a simulation with scanned blocks")
     seed = int(data.get("seed", cfg["sim"]["supply_seed"]))
     speed = float(data.get("speed", cfg["motion"]["speed"]))
-    n_supply = int(np.clip(int(data.get("blocks", cfg["block"]["max_count"])), len(s.blocks), 12))
-    fp = _fingerprint(s)
+    n_supply = int(data.get("blocks", sum(cfg.inventory.values())))
+    target_kinds = [b.kind or cfg.default_kind for b in s.blocks]
+    if scan is None:
+        try:
+            kinds = simsetup.supply_kinds(cfg, n_supply, seed, target_kinds)
+        except ValueError as e:
+            _bad(str(e))
+    else:
+        kinds = scan["kinds"]
+    fp = _fingerprint(s, cfg)
 
     def run(job: Job):
+        ST.last_sim_ok = None
         run_dir = RUNS_DIR / job.id
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "structure.json").write_text(json.dumps(s.to_json(), indent=1))
-        if use_scan:
-            supply = [np.array(T) for T in ST.scan["poses"]]
+        if scan is not None:
+            supply = [np.array(T) for T in scan["poses"]]
             job.log(f"digital twin: {len(supply)} blocks at the poses scanned on the real table")
         else:
-            supply = simsetup.random_supply(cfg, n_supply, seed)
+            supply = simsetup.random_supply(cfg, n_supply, seed, kinds=kinds)
             job.log(f"{len(supply)} upright blocks scattered in the supply area (seed {seed})")
         ST.sim_feed.clear()
         has_gl = S.gl_available()
@@ -270,19 +284,20 @@ def api_sim_start(data: dict = Body(...)):
         if not has_gl:
             job.log("no OpenGL backend: running the physics without video / simulated camera is impossible")
             raise RuntimeError("MuJoCo could not create an offscreen OpenGL context (tried egl, glfw, osmesa)")
-        sim = SimRobot(cfg, supply, video=video)
+        plane = scan["plane"] if scan else None
+        sim = SimRobot(cfg, supply, video=video, block_kinds=kinds, table_plane=plane)
         sim.stop_event = job.stop_event
         try:
             ex = Executor(cfg, sim, log=job.log, on_event=_progress_hook(job))
             ex.set_speed(speed)
             if data.get("guard") is not None:                 # set blocks down by feel (wrist force)?
                 ex.mo = dict(ex.mo, guarded_place=bool(data["guard"]))
-            ex.verify_each = bool(data.get("verify", False))
+            ex.verify_each = bool(data.get("verify", True))
             rep = ex.run(s)
-            targets = A.target_poses(s, ex.cfg, ex.T_base_build)
-            if rep.ok:
+            targets = A.target_poses(s, cfg, simsetup.true_build_frame(cfg, plane))
+            if not job.stop_event.is_set():
                 sim.wait(0.6)
-            errs = simsetup.placement_errors(targets, sim.block_poses()) if rep.ok else []
+            errs = simsetup.placement_errors(targets, sim.block_poses(), target_kinds, kinds)
         finally:
             sim.close()
         ok = bool(rep.ok and all(e["ok"] for e in errs))
@@ -291,10 +306,11 @@ def api_sim_start(data: dict = Body(...)):
             rep.error = f"blocks {bad} did not end up at their target pose in the physics simulation"
         job.result = {"ok": ok, "report": rep.to_json(), "placement": errs,
                       "video": f"/runs/{job.id}/rollout.mp4" if video and video.frames else None,
-                      "twin": use_scan}
+                      "twin": scan is not None}
         (run_dir / "result.json").write_text(json.dumps(job.result, indent=1, default=float))
         if ok:
-            ST.last_sim_ok = fp
+            if cfg is ST.cfg:
+                ST.last_sim_ok = fp
             job.log(f"simulation OK: {len(s.blocks)} blocks, robot time {rep.robot_time:.0f} s, "
                     f"max placement error {max(e['pos_mm'] for e in errs):.1f} mm")
         else:
@@ -417,7 +433,7 @@ def _status() -> dict:
     out = {"connected": ST.robot is not None, "ros": ros_available(), "robot_name": robot_name(),
            "calibration": Config.calibration_status(robot_name()), "workspace": cfg["workspace"],
            "gripper": cfg["gripper"], "scan": None if ST.scan is None else
-           {"count": len(ST.scan["poses"]), "age": time.time() - ST.scan["time"], "detections": ST.scan["detections"]},
+           {"count": len(ST.scan["detections"]), "age": time.time() - ST.scan["time"], "detections": ST.scan["detections"]},
            "sim_ok": ST.last_sim_ok is not None, "max_speed": cfg["real"]["max_speed"],
            "depth_fit": cfg.depth_fit, "touch_ready": ST.touch_ref is not None, "force": False,
            "session": None if ST.rec is None else ST.rec.root.name}
@@ -597,6 +613,11 @@ def api_calib_handeye(data: dict = Body(default={})):
     size = float(data["tag_size_mm"]) / 1000.0 if data.get("tag_size_mm") else None
 
     def run(job: Job):
+        # A failed recalibration after a mount change must not authorize a build with the old result.
+        Config.unset_done(robot_name(), ["handeye", "touch", "table"])
+        ST.touch_ref = None
+        ST.plane = None
+        ST.reload()
         if ST.cfg["workspace"].get("observe_q") is None:
             q = _robot().get_q()
             Config.write_calibration(robot_name(), {"workspace": {"observe_q": [float(v) for v in q]},
@@ -609,47 +630,30 @@ def api_calib_handeye(data: dict = Body(default={})):
         res = C.run_handeye(ex, job.log, tag_size=size, progress=lambda **k: job.set(**k))
         K, X, B = res["K"], res["X"], res["B"]
         dfit = res["depth_fit"]
-        f = ex.bk.capture()
+        # Persist the same corrected depth observation that passed the independent marker check.
+        plane, Tbc = res["table_plane"], res["table_camera"]
+        height, width = res["image_shape"]
         patch = {"camera": {"mount": {"matrix": X.tolist()}, "fx": float(K[0, 0]), "fy": float(K[1, 1]),
-                            "cx": float(K[0, 2]), "cy": float(K[1, 2]), "width": int(f.color.shape[1]),
-                            "height": int(f.color.shape[0]),
+                            "cx": float(K[0, 2]), "cy": float(K[1, 2]), "width": int(width), "height": int(height),
                             "depth_fit": None if dfit is None else [float(dfit[0]), float(dfit[1])]}}
-        Config.write_calibration(robot_name(), patch, step="handeye", info=_native({"handeye": {
-            "rms_px": res["rms_px"], "spread_mm": res["spread_mm"], "views": res["views"], "tag": res["tag"],
-            "depth_ratio": res["depth_ratio"], "depth_fit": patch["camera"]["depth_fit"], "depth_info": res["depth_info"],
-            "lateral": res["lateral"], "camera_xyz_mm": (X[:3, 3] * 1000).tolist()}}))
-        # the gripper length is measured against the depth image: a new camera calibration invalidates it
-        Config.unset_done(robot_name(), ["touch"])
-        ST.touch_ref = None
-        ST.reload()
-        # table plane from depth with the fresh calibration, and default work areas around the view centre
-        ex2 = _executor(job.log)
-        ex2.bk.stop_event = job.stop_event
-        f = ex2.bk.capture()                               # same pose as before, depth now corrected
-        plane = C.measure_table(ex2, f)
-        ST.plane = plane
-        Tbc = ex2.T_base_cam(f.q)
         o, zax = Tbc[:3, 3], Tbc[:3, 2]
         hit = o + zax * (-(plane.n @ o + plane.d) / (plane.n @ zax))
         ws = {"table_z": float(plane.z_at(hit[:2]))}
         if "workspace" not in Config.read_calibration(robot_name()).get("done", {}):
             ws.update(C.default_areas(ST.cfg, Tbc, plane))
         z_depth, z_tag = float(plane.z_at(B[:2, 3])), float(B[2, 3])
-        Config.write_calibration(robot_name(), {"workspace": ws}, step="table",
-                                 info={"table": {"z_mm": ws["table_z"] * 1000, "tilt_deg": plane.tilt_deg,
-                                                 "downhill_deg": float(np.degrees(np.arctan2(plane.n[1], plane.n[0]))),
-                                                 "tag_z_mm": z_tag * 1000, "depth_at_tag_mm": z_depth * 1000}})
+        patch["workspace"] = ws
+        info = {"handeye": {"rms_px": res["rms_px"], "spread_mm": res["spread_mm"], "views": res["views"],
+                            "tag": res["tag"], "depth_ratio": res["depth_ratio"], "depth_fit": dfit,
+                            "depth_info": res["depth_info"], "lateral": res["lateral"], "camera_xyz_mm": X[:3, 3] * 1000},
+                "table": {"z_mm": ws["table_z"] * 1000, "tilt_deg": plane.tilt_deg,
+                          "downhill_deg": float(np.degrees(np.arctan2(plane.n[1], plane.n[0]))),
+                          "tag_z_mm": z_tag * 1000, "depth_at_tag_mm": z_depth * 1000}}
+        Config.write_calibration(robot_name(), patch, step=("handeye", "table"), info=_native(info))
+        ST.plane = plane
         ST.reload()
-        job.log(f"table height at the tag, measured two ways: depth image {z_depth * 1000:.1f} mm, tag geometry "
-                f"{z_tag * 1000:.1f} mm (difference {(z_depth - z_tag) * 1000:+.1f} mm); the table is tilted "
-                f"{plane.tilt_deg:.2f} deg w.r.t. the robot base (that is normal and is handled)")
-        if abs(z_depth - z_tag) > 0.004:
-            job.log("WARNING: depth and tag still disagree by more than 4 mm - is the tag lying flat? "
-                    "Repeat the calibration with the tag ~40 cm below the camera.")
-        if res["rms_px"] > 1.5 or res["spread_mm"] > 2.5:
-            job.log(f"WARNING: this calibration is loose (reprojection {res['rms_px']:.2f} px, spread {res['spread_mm']:.1f} mm; "
-                    f"good is < 1 px / < 1.5 mm). Check: tag flat and not moving, camera mount screws tight, tag 35-45 cm "
-                    f"below the camera at the start, 'kinematics check vs TF' at Connect < 1 mm.")
+        job.log(f"table at marker: depth {z_depth * 1000:.1f} mm, marker geometry {z_tag * 1000:.1f} mm; "
+                f"tilt {plane.tilt_deg:.2f} deg")
         job.log("next: 5 - fingertip touch-off (has to be repeated after every camera calibration)")
         job.result = _native({"ok": True, "rms_px": res["rms_px"], "spread_mm": res["spread_mm"], "views": res["views"],
                               "tag": res["tag"], "table_z_mm": ws["table_z"] * 1000, "depth_fit": patch["camera"]["depth_fit"],
@@ -784,19 +788,32 @@ def api_real_workspace(data: dict = Body(...)):
 
 
 @app.post("/api/real/scan")
-def api_real_scan():
+def api_real_scan(data: dict = Body(default={})):
     _robot()
+    design = _structure(data["structure"]) if "structure" in data else None
+    if design is not None:
+        with ST.lock:
+            verdict = Gn.check(design, ST.cfg, ST.gw)
+        if not verdict["ok"]:
+            _bad(verdict["errors"][0]["msg"])
 
     def run(job: Job):
+        ST.scan = None
+        ST.last_sim_ok = None
         ex = _executor(job.log, _progress_hook(job))
         ex.bk.stop_event = job.stop_event
         ex.bk.set_gripper(False)
         dets = ex.scan(need=0, check_build=True)
         ST.plane = ex.table
-        ST.scan = {"poses": [d.T.tolist() for d in dets], "detections": [d.to_json() for d in dets], "time": time.time()}
+        # Include work already standing on the build plate in a resumed digital twin.
+        if design is not None:
+            ex._adopt_existing(design)
+        scanned = ex.supply
+        ex.go_home()
+        ST.scan = {"poses": [b.T.tolist() for b in scanned], "kinds": [b.kind for b in scanned],
+                   "detections": [d.to_json() for d in dets], "plane": ex.table, "time": time.time()}
         if ST.rec is not None:
             ST.rec.note("scan", detections=ST.scan["detections"], table={"n": ex.table.n.tolist(), "d": float(ex.table.d)})
-        ex.go_home()
         job.result = {"ok": True, "count": len(dets), "upright": sum(d.orient == "upright" for d in dets)}
 
     try:
@@ -819,7 +836,7 @@ def api_real_execute(data: dict = Body(...)):
     missing = [v for k, v in names.items() if k not in done]
     if missing and not data.get("force"):
         _bad("not ready yet - still to do: " + "; ".join(missing))
-    if ST.last_sim_ok != _fingerprint(s) and not data.get("force"):
+    if ST.last_sim_ok != _fingerprint(s, ST.cfg) and not data.get("force"):
         _bad("run the simulation for this exact structure first (it must succeed before the real robot moves)")
     speed = float(np.clip(float(data.get("speed", 0.3)), 0.05, ST.cfg["real"]["max_speed"]))
 

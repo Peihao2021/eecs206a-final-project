@@ -5,7 +5,7 @@
 # ---------------------------------------------------------------------------------------------
 
 # Which blocks are on the table.  Switch in the web UI (Design tab) - the choice is stored in
-# config/local.yaml - or set the environment variable DOMINO_BLOCKS=thin|thick.
+# config/local.yaml - or set the environment variable DOMINO_BLOCKS=thin|thick|mixed.
 block_set: thick
 block_sets:
   thin:                 # assets/domino.stl, white PLA
@@ -77,7 +77,7 @@ workspace:
   supply:
     center: [0.50, -0.19]
     yaw_deg: 90.0
-    size: [0.26, 0.30]
+    size: [0.32, 0.38]
   keepout_radius: 0.22         # the table collision model starts this far from the base axis
 
 motion:
@@ -94,7 +94,7 @@ motion:
   side_tilts_deg: [25, 35, 18, 45]
   side_heights: [0.034, 0.030, 0.038]
   flat_tip_clearance: 0.0025   # fingertip height above the surface when pinching a flat block
-  place_drop: 0.0010           # release this far above the support (only used without a wrist force signal)
+  place_drop: 0.0010           # release height above the support when contact-guided placement is inactive [m]
   guarded_place: false         # true: with a wrist force signal, lower the block until the support is FELT, then let go
   place_search: 0.004          # ... feeling for it from this far above to this far below the expected height
   place_force: 6.0             # N, contact threshold during the slow search (8 mm/s)
@@ -105,7 +105,7 @@ motion:
   slide_height: 0.0025         # slide towards a touching neighbour this far above the support, then lower
   step_retries: 2              # a step that went wrong is tried again this often (after looking at the tables again)
   check_tol: 0.005             # after a placement the block may be this far off [m] ...
-  check_tol_deg: 12.0          # ... and turned this much before it is picked up and placed again
+  check_tol_deg: 7.0           # re-grasp before the 8 degree final placement limit
   learn_release: true          # learn the offset blocks get when the fingers let go, and aim against it
   gripper_feedback: true       # use the gripper's own object detection if it can be reached
   knock_mode: auto             # auto | inplace | staging  (where upright blocks get knocked over)
@@ -113,6 +113,8 @@ motion:
   push_standoff: 0.012
   push_travel: 0.030
   settle: 0.35
+  adaptive_camera_settle: true  # end the camera wait early when joint feedback confirms the arm is still
+  compact_build_views: true     # check placed footprints from the nearest camera pose that covers them
 
 perception:
   cell: 0.001                  # height-map resolution

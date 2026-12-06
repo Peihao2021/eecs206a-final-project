@@ -32,33 +32,37 @@ if __name__ == "__main__":
     ap.add_argument("--video", default=None)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--blocks", type=int, default=None, help="supply blocks (default: all of the block set)")
-    ap.add_argument("--block-set", default=None, help="thin | thick (default: config)")
+    ap.add_argument("--block-set", default=None, choices=["thin", "thick", "mixed"], help="supply materials (default: config)")
     ap.add_argument("--speed", type=float, default=None)
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
     cfg = Config.load(calib=None, overrides={"block_set": args.block_set} if args.block_set else None)
-    dm = cfg.dims * 1000
     if args.json:
         s = St.Structure.from_json(json.loads(Path(args.json).read_text()))
     else:
         from domino import generator as Gn
-        s = Gn.preset(args.preset, cfg) if args.preset in Gn.PRESETS else St.make(SPECS[args.preset], dm, args.preset)
-    supply = simsetup.random_supply(cfg, args.blocks or cfg["block"]["max_count"], args.seed)
+        s = Gn.preset(args.preset, cfg) if args.preset in Gn.PRESETS else St.make(SPECS[args.preset], cfg, args.preset)
+    target_kinds = [b.kind or cfg.default_kind for b in s.blocks]
+    kinds = simsetup.supply_kinds(cfg, args.blocks if args.blocks is not None else sum(cfg.inventory.values()), args.seed, target_kinds)
+    supply = simsetup.random_supply(cfg, len(kinds), args.seed, kinds=kinds)
     video = VideoSink(Path(args.video), cfg["sim"]["video_fps"]) if args.video else None
     t0 = time.time()
-    sim = SimRobot(cfg, supply, video=video)
-    ex = Executor(cfg, sim, log=(lambda m: None) if args.quiet else print)
+    sim = SimRobot(cfg, supply, video=video, block_kinds=kinds)
+    ex = Executor(cfg, sim, verify=True, log=(lambda m: None) if args.quiet else print)
     if args.speed:
         ex.set_speed(args.speed)
     rep = ex.run(s)
     targets = A.target_poses(s, ex.cfg, ex.T_base_build)
     sim.wait(0.5)
-    errs = simsetup.placement_errors(targets, sim.block_poses())
+    errs = simsetup.placement_errors(targets, sim.block_poses(), target_kinds, kinds)
     sim.close()
     ok = rep.ok and all(e["ok"] for e in errs)
     print(f"\n[{args.preset}] ok={ok} planner_ok={rep.ok} error='{rep.error}' wall={time.time() - t0:.1f}s "
           f"robot_time={rep.robot_time:.0f}s collision_checks={ex.world.checks}")
     for e in errs:
+        if e["pos_mm"] is None:
+            print(f"  block {e['block']}: missing material")
+            continue
         print(f"  block {e['block']}: pos {e['pos_mm']:.2f} mm  ang {e['ang_deg']:.2f} deg  {'OK' if e['ok'] else 'BAD'}")
     if rep.verify:
         print("  verify:", [(b.get("block"), round(b.get("match", -1), 2), round(b.get("dz_mm", 0), 1)) for b in rep.verify["blocks"]])

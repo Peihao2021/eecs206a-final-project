@@ -28,11 +28,12 @@ FAULTS = ("sticky", "miss", "drop", "topple", "resume")
 def run_case(fault: str, feedback: bool, verbose: bool) -> bool:
     cfg = Config.load(calib=None, overrides={"sim": {"gripper_feedback": feedback}})
     s = Gn.preset("gate" if fault == "sticky" else "bridge", cfg)
-    sim = SimRobot(cfg, simsetup.random_supply(cfg, cfg["block"]["max_count"], 3))
+    target_kinds = [b.kind or cfg.default_kind for b in s.blocks]
+    kinds = simsetup.supply_kinds(cfg, sum(cfg.inventory.values()), 3, target_kinds)
+    sim = SimRobot(cfg, simsetup.random_supply(cfg, len(kinds), 3, kinds=kinds), block_kinds=kinds)
     log = print if verbose else (lambda m: None)
     st = {"held": None, "T0": None, "pending": fault, "released": 0}
     bc = np.array(cfg["workspace"]["build"]["center"])
-    dims = cfg.dims
 
     def teleport(i, T):
         sim.sc.set_block(sim.d, i, T)
@@ -68,6 +69,7 @@ def run_case(fault: str, feedback: bool, verbose: bool) -> bool:
         if np.linalg.norm(T[:2, 3] - bc) > 0.13:
             return
         st["released"] += 1
+        dims = cfg.dims_for(kinds[was])
         low = T[2, 3] - (np.abs(T[:3, :3]) @ (dims / 2))[2] < 0.004               # stands on the table
         if fault == "sticky" and abs(tcp[2, 2]) > 0.95:
             T[:3, 3] += tcp[:3, 1] * 0.006                                       # dragged along by one finger
@@ -84,6 +86,7 @@ def run_case(fault: str, feedback: bool, verbose: bool) -> bool:
         if st["pending"] == "drop" and traj.label == "carry" and st["held"] is not None:
             st["pending"] = None
             mid = (bc + np.array(cfg["workspace"]["supply"]["center"])) / 2
+            dims = cfg.dims_for(kinds[st["held"]])
             teleport(st["held"], g.block_pose_on(g.make_T(g.rot_z(1.0), [mid[0] + 0.01, mid[1], 0.0]), "flat", dims))
             st["held"] = None
 
@@ -96,7 +99,7 @@ def run_case(fault: str, feedback: bool, verbose: bool) -> bool:
         ex = Executor(cfg, sim, log=log, verify=True)
         rep = ex.run(s)
     sim.wait(0.5)
-    errs = simsetup.placement_errors(A.target_poses(s, cfg), sim.block_poses()) if rep.ok else []
+    errs = simsetup.placement_errors(A.target_poses(s, cfg), sim.block_poses(), target_kinds, kinds) if rep.ok else []
     ok = rep.ok and all(e["ok"] for e in errs)
     print(f"{'ok  ' if ok else 'FAIL'} {fault:7s} gripper feedback {'on ' if feedback else 'off'}: "
           f"{'built, worst error %.1f mm' % max(e['pos_mm'] for e in errs) if rep.ok else rep.error[:150]}, robot time {rep.robot_time:.0f} s")

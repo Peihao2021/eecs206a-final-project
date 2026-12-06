@@ -45,6 +45,7 @@ class Step:
     slide: np.ndarray = field(default_factory=lambda: np.zeros(3))   # unit vector (base_link) pointing away
     #                                                        from already placed blocks that touch this one sideways
     touch: list = field(default_factory=list)              # [(unit vector away from neighbour, neighbour id)]
+    kind: str | None = None
 
     @property
     def clearance(self) -> float:
@@ -56,14 +57,13 @@ class Step:
         for o in self.options:
             if o[0].kind not in kinds:
                 kinds.append(o[0].kind)
-        return {"block": self.block, "orient": self.orient, "mode": MODE_TEXT[self.orient], "grasps": kinds,
+        return {"block": self.block, "orient": self.orient, "kind": self.kind, "mode": MODE_TEXT[self.orient], "grasps": kinds,
                 "supports": self.supports, "clearance_mm": round(self.clearance * 1000, 1)}
 
 
 def target_poses(structure: Structure, cfg: Config, T_base_build: np.ndarray | None = None) -> list[np.ndarray]:
     Tb = cfg.T_base_build if T_base_build is None else T_base_build
-    dims_mm = cfg.dims * 1000
-    return [Tb @ b.pose_build(dims_mm) for b in structure.blocks]
+    return [Tb @ b.pose_build(cfg) for b in structure.blocks]
 
 
 SLIDE = 0.004        # descend this far away from a touching neighbour, then slide in sideways
@@ -118,18 +118,19 @@ def _place_class(gw: GripperWorld, cfg: Config, grasp: G.Grasp, T: np.ndarray, s
 def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = None,
                   T_base_build: np.ndarray | None = None, max_options: int = 10, placed=()) -> list[Step]:
     """Build order for the blocks that are not in ``placed`` yet (those already stand in the build area)."""
-    dims_mm = cfg.dims * 1000
-    rep = structure.validate(dims_mm, cfg["block"]["max_count"], np.array(cfg["workspace"]["build"]["size"]) * 1000)
+    rep = structure.validate(cfg)
     if not rep["ok"]:
         raise AssemblyError(rep["errors"][0]["msg"], rep["errors"])
     blocks = structure.blocks
     n = len(blocks)
     gw = gw or GripperWorld(cfg, max(n, 12))
     T_tgt = target_poses(structure, cfg, T_base_build)
-    lo = [b.lo(dims_mm) for b in blocks]
-    hi = [b.hi(dims_mm) for b in blocks]
+    lo = [b.lo(cfg) for b in blocks]
+    hi = [b.hi(cfg) for b in blocks]
     supports = {i: set(rep["supports"][i]) for i in range(n)}
-    cand_grasps = {o: G.grasps_for_target(cfg, o) for o in set(b.orient for b in blocks)}
+    kinds = [b.kind or cfg.default_kind for b in blocks]
+    cand_grasps = {(k, o): G.grasps_for_target(cfg.for_kind(k), o)
+                   for k, o in set(zip(kinds, (b.orient for b in blocks)))}
     reach = [float(np.linalg.norm(T[:2, 3])) for T in T_tgt]
     cache: dict[tuple[int, int], list] = {}
     reason: dict[int, str] = {}
@@ -215,13 +216,13 @@ def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = N
             slides[key] = slide
             touches[key] = [(R_bb @ (np.eye(3)[ax] * sgn), j) for ax, sgn, j in touch]
         placed = [k for k in range(n) if (mask >> k) & 1]
-        gw.set_blocks([T_tgt[k] for k in placed])
+        gw.set_blocks([T_tgt[k] for k in placed], kinds=[kinds[k] for k in placed])
         why = {}
         soft = tuple(placed.index(k) for k in supports[i])
         n_best = 0
         # a side grasp only works from some directions of the supply block: keep many variants to choose from
         max_opt = max_options * (5 if blocks[i].orient == "side" else 1)
-        for gr in cand_grasps[blocks[i].orient]:
+        for gr in cand_grasps[kinds[i], blocks[i].orient]:
             for T in G.place_poses(T_tgt[i], gr):
                 fc, v = _place_class(gw, cfg, gr, T, soft, slide)
                 if v is None:
@@ -281,11 +282,11 @@ def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = N
         msg = details[0]["msg"] if details else "no feasible build order"
         raise AssemblyError(msg, details)
     return [Step(i, blocks[i].orient, T_tgt[i], opts, sorted(supports[i]),
-                 slides.get((i, masks[i]), np.zeros(3)), touches.get((i, masks[i]), [])) for i, opts in order]
+                 slides.get((i, masks[i]), np.zeros(3)), touches.get((i, masks[i]), []), kinds[i]) for i, opts in order]
 
 
 # ----------------------------------------------------------------------------- physics verification
-def physics_check(cfg: Config, poses: list[np.ndarray], settle: float = 0.6) -> dict:
+def physics_check(cfg: Config, poses: list[np.ndarray], settle: float = 0.6, kinds=None) -> dict:
     """Add the blocks one by one (in build order) to a table-only MuJoCo world and let it settle.
     Returns {'ok', 'max_drift_mm', 'failed_at'} - catches unstable intermediate stages."""
     from . import scene as S
@@ -302,10 +303,14 @@ def physics_check(cfg: Config, poses: list[np.ndarray], settle: float = 0.6) -> 
     w.add_geom(type=mj.mjtGeom.mjGEOM_BOX, size=[3, 3, 0.05], pos=[0, 0, tz - 0.05], friction=[mu, 0.005, 0.0001])
     n = len(poses)
     for i in range(n):
-        b = w.add_body(name=f"b{i}", pos=[4 + 0.2 * i, 4, tz + cfg.dims[2] / 2])
+        kind = None if kinds is None else kinds[i]
+        dims = cfg.dims_for(kind)
+        spec_block = cfg.block_spec(kind)
+        b = w.add_body(name=f"b{i}", pos=[4 + 0.2 * i, 4, tz + dims[2] / 2])
         b.add_freejoint()
-        b.add_geom(type=mj.mjtGeom.mjGEOM_BOX, size=cfg.dims / 2, mass=cfg["block"]["mass"],
-                   friction=[mu, 0.004, 0.0001], condim=4, solref=[0.003, 1], solimp=[0.95, 0.995, 0.0005, 0.5, 2])
+        b.add_geom(type=mj.mjtGeom.mjGEOM_BOX, size=dims / 2, mass=spec_block["mass"],
+                   friction=[spec_block["friction"], 0.004, 0.0001], condim=4, solref=[0.003, 1],
+                   solimp=[0.95, 0.995, 0.0005, 0.5, 2])
     m = spec.compile()
     d = mj.MjData(m)
     worst, failed = 0.0, None
@@ -338,10 +343,9 @@ def robust_check(structure: Structure, order: list[int], cfg: Config, tol_mm: fl
     Returns {'ok', 'failed_block', 'delicate', 'max_drift_mm'}; 'delicate' means it only fails with
     the misplacement."""
     tol = cfg["design"]["tolerance_mm"] if tol_mm is None else tol_mm
-    dims_mm = cfg.dims * 1000
     blocks = structure.blocks
     n = len(blocks)
-    sup = {i: [j for j, _ in structure.supporters(i, dims_mm)] for i in range(n)}
+    sup = {i: [j for j, _ in structure.supporters(i, cfg)] for i in range(n)}
     depth: dict[int, int] = {}
 
     def level(i):
@@ -349,8 +353,8 @@ def robust_check(structure: Structure, order: list[int], cfg: Config, tol_mm: fl
             depth[i] = 0 if not sup[i] else 1 + max(level(j) for j in sup[i])
         return depth[i]
 
-    lo = [b.lo(dims_mm) for b in blocks]
-    hi = [b.hi(dims_mm) for b in blocks]
+    lo = [b.lo(cfg) for b in blocks]
+    hi = [b.hi(cfg) for b in blocks]
     Tb = cfg.T_base_build
     patterns = [None] if tol <= 0 else [None, (1, 0), (0, 1), (0.7071, 0.7071), (0.7071, -0.7071)]
     worst = 0.0
@@ -369,10 +373,10 @@ def robust_check(structure: Structure, order: list[int], cfg: Config, tol_mm: fl
                 placed.append(i)
         poses = []
         for i in order:
-            T = blocks[i].pose_build(dims_mm)
+            T = blocks[i].pose_build(cfg)
             T[:2, 3] += off[i] * 1e-3
             poses.append(Tb @ T)
-        res = physics_check(cfg, poses)
+        res = physics_check(cfg, poses, kinds=[blocks[i].kind for i in order])
         worst = max(worst, res["max_drift_mm"])
         if not res["ok"]:
             return {"ok": False, "failed_block": order[res["failed_at"]], "delicate": pat is not None,
@@ -383,13 +387,12 @@ def robust_check(structure: Structure, order: list[int], cfg: Config, tol_mm: fl
 def feasible_last(structure: Structure, cfg: Config, gw: GripperWorld) -> bool:
     """Can the LAST block of ``structure`` be placed when all the others are already there?
     (cheap incremental test used by the random generator)"""
-    dims_mm = cfg.dims * 1000
     blocks = structure.blocks
     i = len(blocks) - 1
-    lo = [b.lo(dims_mm) for b in blocks]
-    hi = [b.hi(dims_mm) for b in blocks]
+    lo = [b.lo(cfg) for b in blocks]
+    hi = [b.hi(cfg) for b in blocks]
     T_tgt = target_poses(structure, cfg)
-    sup = [j for j, _ in structure.supporters(i, dims_mm)]
+    sup = [j for j, _ in structure.supporters(i, cfg)]
     touch = []
     for j in range(i):
         ov = np.minimum(hi[i], hi[j]) - np.maximum(lo[i], lo[j])
@@ -408,8 +411,8 @@ def feasible_last(structure: Structure, cfg: Config, gw: GripperWorld) -> bool:
             return False
         v[ax] = sgn
     slide = cfg.T_base_build[:3, :3] @ (v / np.linalg.norm(v)) if touch else None
-    gw.set_blocks(T_tgt[:i])
-    for gr in G.grasps_for_target(cfg, blocks[i].orient):
+    gw.set_blocks(T_tgt[:i], kinds=[b.kind for b in blocks[:i]])
+    for gr in G.grasps_for_target(cfg.for_kind(blocks[i].kind), blocks[i].orient):
         for T in G.place_poses(T_tgt[i], gr):
             if _place_ok(gw, cfg, gr, T, tuple(sup), slide, LEVELS[1]) is None:
                 return True

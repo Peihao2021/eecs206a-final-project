@@ -143,11 +143,8 @@ class Bridge(Node):
 
         a = self.args
         color = pick(imgs, a.color, ["/color/image_raw", "/color/image_rect_raw", "/rgb/image_raw"])
-        depth = pick(imgs, a.depth, ["/aligned_depth_to_color/image_raw"])
-        aligned = True
-        if depth is None:
-            depth = pick(imgs, a.depth, ["/depth/image_rect_raw", "/depth/image_raw"])
-            aligned = False
+        depth = pick(imgs, a.depth, ["/aligned_depth_to_color/image_raw", "/depth/image_rect_raw", "/depth/image_raw"])
+        aligned = depth is not None and "/aligned_depth_to_color/" in depth
         info = pick(infos, a.info, ["/color/camera_info", "/rgb/camera_info"])
         dinfo = None if aligned else pick(infos, "auto", ["/depth/camera_info"])
         want = {"color": (color, Image), "depth": (depth, Image), "info": (info, CameraInfo), "dinfo": (dinfo, CameraInfo)}
@@ -188,7 +185,7 @@ class Bridge(Node):
             j = self.joint
         if j is None:
             return {"ok": False, "error": "no /joint_states received yet"}, []
-        return {"ok": True, "age": time.time() - j[0], "q": j[1], "qd": j[2]}, []
+        return {"ok": True, "age": time.time() - j[0], "received_at": j[0], "q": j[1], "qd": j[2]}, []
 
     def op_frame(self, p):
         """Latest colour (+ depth) frame received after ``after`` (bridge wall-clock seconds)."""
@@ -199,27 +196,40 @@ class Bridge(Node):
             with self.lock:
                 c, dpt, info, dinfo, j = self.color, self.depth, self.info, self.dinfo, self.joint
             fresh = c is not None and c[0] >= after and (not want_depth or (dpt is not None and dpt[0] >= after))
+            if fresh and want_depth:
+                # Use exposure stamps for the two imagers (same camera clock).
+                # For cameras without stamps, fall back to receipt time. Joint
+                # freshness uses receipt time because the UR has a separate clock.
+                tc, td = stamp_s(c[1]), stamp_s(dpt[1])
+                skew = abs(tc - td) if tc > 0 and td > 0 else abs(c[0] - dpt[0])
+                fresh = skew <= 0.04 and j is not None and abs(j[0] - c[0]) <= 0.12
             if fresh and info is not None:
                 break
             if time.time() > deadline:
                 miss = "colour image" if c is None else "depth image" if (want_depth and dpt is None) else \
-                    "camera_info" if info is None else "a fresh frame"
+                    "camera_info" if info is None else "a fresh RGB-D frame synchronized with joint feedback"
                 return {"ok": False, "error": f"camera: no {miss} (topics: {self.topics})"}, []
             time.sleep(0.01)
         cm = c[1]
         hdr = {"ok": True, "t": c[0], "now": time.time(), "width": cm.width, "height": cm.height,
                "encoding": cm.encoding, "step": cm.step, "K": [float(v) for v in info[1].k],
-               "D": [float(v) for v in info[1].d], "frame": cm.header.frame_id,
+               "D": [float(v) for v in info[1].d], "distortion_model": info[1].distortion_model,
+               "frame": cm.header.frame_id,
                "q": None if j is None else j[1], "depth": None}
         blobs = [bytes(cm.data)]
         if want_depth:
             dm = dpt[1]
+            hdr["t"] = max(c[0], dpt[0])   # next capture must advance both streams
+            aligned = self.depth_aligned or (bool(dm.header.frame_id) and dm.header.frame_id == cm.header.frame_id
+                                              and (dm.width, dm.height) == (cm.width, cm.height))
             hdr["depth"] = {"width": dm.width, "height": dm.height, "encoding": dm.encoding, "step": dm.step,
-                            "bigendian": bool(dm.is_bigendian), "aligned": self.depth_aligned,
+                            "bigendian": bool(dm.is_bigendian), "aligned": aligned,
                             "frame": dm.header.frame_id, "K": None, "T_color_depth": None}
-            if not self.depth_aligned:
+            if not aligned:
                 if dinfo is not None:
                     hdr["depth"]["K"] = [float(v) for v in dinfo[1].k]
+                    hdr["depth"]["D"] = [float(v) for v in dinfo[1].d]
+                    hdr["depth"]["distortion_model"] = dinfo[1].distortion_model
                 hdr["depth"]["T_color_depth"] = self._tf(cm.header.frame_id, dm.header.frame_id)
             blobs.append(bytes(dm.data))
         return hdr, blobs

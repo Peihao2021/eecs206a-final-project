@@ -30,9 +30,10 @@ class Detection:
     size: tuple[float, float]      # measured (long, short) footprint
     score: float
     T: np.ndarray = field(default_factory=lambda: np.eye(4))   # block pose in base_link
+    kind: str | None = None        # selected physical stock type (thin / thick)
 
     def to_json(self) -> dict:
-        return {"orient": self.orient, "x": float(self.xy[0]), "y": float(self.xy[1]), "yaw": float(self.yaw),
+        return {"orient": self.orient, "kind": self.kind, "x": float(self.xy[0]), "y": float(self.xy[1]), "yaw": float(self.yaw),
                 "height": float(self.height), "size": [float(self.size[0]), float(self.size[1])],
                 "score": float(self.score)}
 
@@ -163,11 +164,14 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                   ) -> tuple[list[Detection], np.ndarray, Plane | None, dict]:
     """Returns (detections, debug RGB image, table plane, info)."""
     pc = cfg["perception"]
-    dims = cfg.dims
+    shapes = {(kind, orient): cfg.dims_for(kind)
+              for kind in cfg.block_kinds for orient in orients}
     cell = pc["cell"]
     info: dict = {"warnings": []}
     debug = frame.color.copy()
-    Pc, pix = deproject(frame.depth, frame.K)
+    if not shapes:
+        return [], debug, table, info
+    Pc, _ = deproject(frame.depth, frame.K)
     if len(Pc) < 1000:
         info["warnings"].append("almost no valid depth pixels")
         return [], debug, table, info
@@ -193,8 +197,12 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
     info["table_tilt_deg"] = table.tilt_deg
 
     h = table.height(P)
-    sel = inbox & (h > -0.01) & (h < dims[0] + 0.03)
-    Ps, hs = P[sel], h[sel]
+    max_height = max(g.block_height(o, dims) for (_, o), dims in shapes.items())
+    sel = inbox & (h > -0.01) & (h < max_height + 0.03)
+    hs = h[sel]
+    # A top face moves sideways in base_link by height * table.normal when the
+    # table tilts. Measure its outline at the foot of the block, where poses are defined.
+    Ps = P[sel] - hs[:, None] * table.n
     W, H = int(np.ceil((x1 - x0) / cell)), int(np.ceil((y1 - y0) / cell))
     ix = np.clip(((Ps[:, 0] - x0) / cell).astype(int), 0, W - 1)
     iy = np.clip(((Ps[:, 1] - y0) / cell).astype(int), 0, H - 1)
@@ -217,23 +225,29 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
     k1 = max(int(round(0.001 / cell)), 1)
     k2 = max(int(round(0.002 / cell)), 1)
     max_rim = pc.get("max_rim", 0.004)
-    heights = {o: g.block_height(o, dims) for o in ("upright", "side", "flat") if o in orients}
-    tols = {o: min(pc["h_tol"], hgt * 0.48) for o, hgt in heights.items()}
+    heights = {shape: g.block_height(shape[1], dims) for shape, dims in shapes.items()}
+    footprints = {shape: g.block_footprint(shape[1], dims) for shape, dims in shapes.items()}
+    tols = {shape: min(pc["h_tol"], hgt * 0.48) for shape, hgt in heights.items()}
     # Resting orientations whose heights are too close to separate pixel by pixel (thick block: 25 mm on
     # its side, 20 mm flat) share one height layer; the blob's median height and its footprint decide.
-    groups: list[list[str]] = []
+    groups: list[list[tuple[str, str]]] = []
     for o in sorted(heights, key=lambda o_: -heights[o_]):
-        if groups and heights[groups[-1][-1]] - heights[o] < 2 * pc["h_tol"]:
+        if groups and heights[groups[-1][0]] - heights[o] < pc["h_tol"]:
             groups[-1].append(o)
         else:
             groups.append([o])
-    for grp in groups:
-        mask = ((hmap > heights[grp[-1]] - tols[grp[-1]]) & (hmap < heights[grp[0]] + tols[grp[0]]) & (taken == 0)).astype(np.uint8)
+    for gi, grp in enumerate(groups):
+        low, high = heights[grp[-1]] - tols[grp[-1]], heights[grp[0]] + tols[grp[0]]
+        if gi + 1 < len(groups):
+            low = max(low, (heights[grp[-1]] + heights[groups[gi + 1][0]]) / 2)
+        if gi > 0:
+            high = min(high, (heights[grp[0]] + heights[groups[gi - 1][-1]]) / 2)
+        mask = ((hmap > low) & (hmap <= high) & (taken == 0)).astype(np.uint8)
         # bridge the holes a glossy / narrow top face gets in stereo depth, then drop the speckle
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((2 * k2 + 1, 2 * k2 + 1), np.uint8))
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2 * k1 + 1, 2 * k1 + 1), np.uint8))
         n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        A_min = min(float(np.prod(g.block_footprint(o, dims))) for o in grp) / cell**2
+        A_min = min(float(np.prod(footprints[shape])) for shape in grp) / cell**2
         for ci in range(1, n):
             area = stats[ci, cv2.CC_STAT_AREA]
             if area < pc["min_fill"] * A_min:
@@ -252,20 +266,21 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                 continue
             hh = float(np.median(hmap[comp]))
             bnd = None
-            det, first = None, None
-            # best match first: height and footprint width together (a few mm of height bias must not flip it)
-            for orient in sorted(grp, key=lambda o_: abs(hh - heights[o_]) + abs(se - g.block_footprint(o_, dims)[1])):
-                Hh = heights[orient]
-                long_e, short_e = g.block_footprint(orient, dims)
+            matches, first = [], None
+            for shape in grp:
+                kind, orient = shape
+                dims = shapes[shape]
+                Hh = heights[shape]
+                long_e, short_e = footprints[shape]
                 A_exp = long_e * short_e / cell**2
                 c, yaw, why, warn, rim_ok = c0, yaw0, None, None, None
                 # cut off by the edge of the camera image (or of the height map)?  Then the pose would be wrong.
-                ch, sh = np.cos(yaw0), np.sin(yaw0)
-                cor = np.array([[c0[0] + a_ * ch * long_e / 2 - b_ * sh * short_e / 2, c0[1] + a_ * sh * long_e / 2 + b_ * ch * short_e / 2,
-                                 table.z_at(c0) + Hh] for a_, b_ in ((1, 1), (-1, 1), (-1, -1), (1, -1))])
+                cor = _top_corners(table, c0, yaw0, long_e, short_e, Hh)
                 px = project(cor, T_base_cam, frame.K)
                 # stereo depth "fattens" foreground edges by a few pixels: accept a generous rim, but not two blocks
-                if le > long_e + 2 * max_rim + 0.002 or se > short_e + 2 * max_rim + 0.001:
+                if abs(hh - Hh) > tols[shape]:
+                    why = "height"
+                elif le > long_e + 2 * max_rim + 0.002 or se > short_e + 2 * max_rim + 0.001:
                     why = "merged" if area > 1.3 * A_exp else "too big"
                     if area > 1.3 * A_exp:
                         warn = (f"blob at ({c0[0]:.3f}, {c0[1]:.3f}) looks like {orient} blocks touching each other "
@@ -294,18 +309,37 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                 if why is None:
                     score = float(np.clip(1.0 - abs(le - long_e) / long_e - abs(se - short_e) / short_e - abs(hh - Hh) / Hh, 0, 1))
                     T = g.block_pose_on(table.frame(c, yaw), orient, dims)      # stands perpendicular to the table
-                    det = Detection(orient, c, yaw, hh, (le, se), score, T)
-                    if rim_ok is not None:
-                        rims.append(rim_ok)
-                    break
-                if first is None:
+                    det = Detection(orient, c, yaw, hh, (le, se), score, T, kind)
+                    # Stereo bleed enlarges BOTH horizontal extents. Remove the
+                    # same rim from each edge before comparing 10 and 20 mm jaws.
+                    spread = pts - c
+                    ax = np.array([np.cos(yaw), np.sin(yaw)])
+                    ay = np.array([-ax[1], ax[0]])
+                    spans = np.diff(np.percentile(spread @ np.column_stack([ax, ay]), [1, 99], axis=0), axis=0)[0] + cell
+                    span_err = np.sort(spans)[::-1] - [long_e, short_e]
+                    rim = np.clip(span_err.mean(), -2 * cell, 2 * max_rim)
+                    loss = abs(hh - Hh) + np.max(np.abs(span_err - rim)) + rms
+                    matches.append((loss, det, rim_ok))
+                    continue
+                if first is None or first[1] == "height":
                     first = (orient, why, warn)
-            if det is None:
+            matches.sort(key=lambda match: match[0])
+            alternatives = []
+            if len(matches) >= 2 and matches[1][0] - matches[0][0] < 0.002:
+                first = (matches[0][1].orient, "ambiguous", f"block at ({c0[0]:.3f}, {c0[1]:.3f}) has an ambiguous size or orientation")
+                alternatives = [{"kind": detection.kind, "orient": detection.orient}
+                                for loss, detection, _ in matches if loss - matches[0][0] < 0.002]
+                matches.clear()
+            if not matches:
                 rejected.append({"orient": first[0], "x": float(c0[0]), "y": float(c0[1]), "yaw": float(yaw0),
-                                 "size_mm": [round(le * 1000, 1), round(se * 1000, 1)], "why": first[1]})
+                                 "height": hh, "size_mm": [round(le * 1000, 1), round(se * 1000, 1)], "why": first[1],
+                                 "reobserve": bool(alternatives), "candidates": alternatives})
                 if first[2]:
                     info["warnings"].append(first[2])
                 continue
+            _, det, rim_ok = matches[0]
+            if rim_ok is not None:
+                rims.append(rim_ok)
             dets.append(det)
             # lower layers must not re-detect the skirt of this block
             grow = max(int(round(0.005 / cell)), 1)
@@ -317,7 +351,7 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
     info["hmap_shape"] = [int(H), int(W)]
     debug = draw_detections(debug, dets, T_base_cam, frame.K, cfg, table)
     for r in rejected:                                   # show what was seen but not accepted, and why
-        z = table.z_at((r["x"], r["y"])) + g.block_height(r["orient"], dims)
+        z = table.z_at((r["x"], r["y"])) + r["height"]
         px = project(np.array([[r["x"], r["y"], z]]), T_base_cam, frame.K)[0]
         if 0 <= px[0] < debug.shape[1] and 0 <= px[1] < debug.shape[0]:
             p_ = (int(px[0]), int(px[1]))
@@ -335,22 +369,27 @@ def project(Pb: np.ndarray, T_base_cam: np.ndarray, K: np.ndarray) -> np.ndarray
     return np.column_stack([K[0, 0] * Pc[:, 0] / z + K[0, 2], K[1, 1] * Pc[:, 1] / z + K[1, 2]])
 
 
+def _top_corners(table: Plane, xy, yaw, long_edge, short_edge, height):
+    T = table.frame(xy, yaw)
+    corners = np.array([[a * long_edge / 2, b * short_edge / 2, height]
+                        for a, b in ((1, 1), (-1, 1), (-1, -1), (1, -1))])
+    return corners @ T[:3, :3].T + T[:3, 3]
+
+
 def draw_detections(img: np.ndarray, dets: list[Detection], T_base_cam, K, cfg: Config, table: Plane | None) -> np.ndarray:
     out = img.copy()
-    dims = cfg.dims
+    plane = table or Plane.level(cfg.table_z)
     for i, dt in enumerate(dets):
+        dims = cfg.dims_for(dt.kind)
         le, se = g.block_footprint(dt.orient, dims)
         Hh = g.block_height(dt.orient, dims)
-        z = (table.z_at(dt.xy) if table is not None else cfg.table_z) + Hh
-        c, s = np.cos(dt.yaw), np.sin(dt.yaw)
-        corners = [dt.xy + np.array([c * a * le / 2 - s * b * se / 2, s * a * le / 2 + c * b * se / 2])
-                   for a, b in ((1, 1), (-1, 1), (-1, -1), (1, -1))]
-        px = project(np.array([[p[0], p[1], z] for p in corners]), T_base_cam, K)
+        px = project(_top_corners(plane, dt.xy, dt.yaw, le, se, Hh), T_base_cam, K)
         col = COLORS[dt.orient]
         cv2.polylines(out, [np.round(px).astype(np.int32)], True, col, 2, cv2.LINE_AA)
         ctr = np.round(px.mean(0)).astype(int)
-        cv2.putText(out, str(i), (int(ctr[0]) + 6, int(ctr[1]) - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA)
-        cv2.putText(out, str(i), (int(ctr[0]) + 6, int(ctr[1]) - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
+        label = f"{i} {dt.kind}" if len(cfg.block_kinds) > 1 else str(i)
+        cv2.putText(out, label, (int(ctr[0]) + 6, int(ctr[1]) - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(out, label, (int(ctr[0]) + 6, int(ctr[1]) - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
     return out
 
 
@@ -371,6 +410,70 @@ def draw_polygon(img: np.ndarray, poly_xy: np.ndarray, z: float, T_base_cam, K, 
     return img
 
 
+def _measure_top(mask, lo, hi, centre, neighbour_centres=()):
+    """Measure a separated, fully visible rectangular top in the build frame [mm]."""
+    expected = np.asarray(hi[:2]) - lo[:2]
+    target = (np.asarray(lo[:2]) + hi[:2]) / 2
+    # The window may include a neighbour. Accept only a complete outline with this
+    # physical size and with one unambiguous association to the predicted target.
+    x0, y0 = np.maximum(np.floor(lo[:2] + centre - 24).astype(int), 0)
+    x1, y1 = np.minimum(np.ceil(hi[:2] + centre + 24).astype(int), mask.shape[::-1])
+    sub = mask[y0:y1, x0:x1].astype(np.uint8)
+    if not sub.size:
+        return None
+    sub = cv2.morphologyEx(sub, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    contours, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    candidates = []
+    long_e, short_e = sorted(expected, reverse=True)
+    for contour in contours:
+        area = cv2.contourArea(contour)
+        if not 0.65 * np.prod(expected) <= area <= 1.4 * np.prod(expected):
+            continue
+        x, y, w, h = cv2.boundingRect(contour)
+        if x == 0 or y == 0 or x + w >= sub.shape[1] or y + h >= sub.shape[0]:
+            continue
+        pts = contour[:, 0, :].astype(float) + [x0 + 0.5, y0 + 0.5] - centre
+        c, yaw, le, se = _pca_rect(pts / 1000)
+        if abs(le * 1000 - long_e) > 6 or abs(se * 1000 - short_e) > 6:
+            continue
+        c, yaw, rim, rms = _fit_rect(pts / 1000, c, yaw, long_e / 1000, short_e / 1000)
+        delta = c * 1000 - target
+        if abs(rim) > 0.003 or rms > 0.0018 or np.linalg.norm(delta) > 22:
+            continue
+        # A nearby block of the same height can also fit inside the search window.
+        # Never use its contour to repair the absent block next to it.
+        if any(np.linalg.norm(c * 1000 - neighbour) <= np.linalg.norm(delta) + 2 for neighbour in neighbour_centres):
+            continue
+        angle = yaw - (np.pi / 2 if expected[0] < expected[1] else 0)
+        angle = float(np.degrees(g.wrap_pi(2 * angle)) / 2)
+        candidates.append((np.linalg.norm(delta), delta, angle))
+    candidates.sort(key=lambda v: v[0])
+    if not candidates or len(candidates) > 1 and candidates[1][0] - candidates[0][0] < 5:
+        return None
+    _, delta, angle = candidates[0]
+    return {"offset_mm": delta.tolist(), "yaw_error_deg": angle}
+
+
+def _mask_foreground_returns(visible, hmap, z0, top, boxes, camera, centre, rim, tol):
+    """Exclude measured canopy/side returns that project into a partially covered support."""
+    ys, xs = np.nonzero(visible & (hmap - z0 > top + tol))
+    if not xs.size or camera[2] <= top:
+        return
+    xy = np.column_stack([xs + 0.5, ys + 0.5]) - centre
+    z = hmap[ys, xs] - z0
+    # The camera ray through a cell on the support crosses an overlying part
+    # at a different XY. Stereo foreground bleed broadens that boundary.
+    fraction = (z - top) / (camera[2] - top)
+    at_foreground = xy + (camera[:2] - xy) * fraction[:, None]
+    for lo, hi in boxes:
+        if hi[2] <= top:
+            continue
+        fits = ((z >= lo[2] - tol) & (z <= hi[2] + tol)
+                & np.all(at_foreground >= np.asarray(lo[:2]) - rim, axis=1)
+                & np.all(at_foreground <= np.asarray(hi[:2]) + rim, axis=1))
+        visible[ys[fits], xs[fits]] = False
+
+
 def measure_structure(frame, T_base_cam: np.ndarray, cfg: Config, T_base_build: np.ndarray, blocks_mm: list,
                       table: Plane | None = None) -> dict:
     """Compare the measured top-height map of the build area with the expected one.
@@ -380,14 +483,16 @@ def measure_structure(frame, T_base_cam: np.ndarray, cfg: Config, T_base_build: 
     mean height error; used to verify a placement.
     """
     Pc, _ = deproject(frame.depth, frame.K)
-    out = {"blocks": [], "ok": False}
+    out = {"blocks": [{"index": i, "visible": False, "status": "unknown"} for i in range(len(blocks_mm))],
+           "ok": False}
     if len(Pc) < 1000 or not blocks_mm:
         return out
     P = Pc @ T_base_cam[:3, :3].T + T_base_cam[:3, 3]
     Tbb = g.inv_T(T_base_build)
     Q = (P @ Tbb[:3, :3].T + Tbb[:3, 3]) * 1000.0           # build frame, mm
     size = np.array(cfg["workspace"]["build"]["size"]) * 1000.0
-    sel = (np.abs(Q[:, 0]) < size[0] / 2 + 20) & (np.abs(Q[:, 1]) < size[1] / 2 + 20) & (Q[:, 2] > -8) & (Q[:, 2] < 200)
+    max_height = max(hi[2] for _, hi in blocks_mm)
+    sel = (np.abs(Q[:, 0]) < size[0] / 2 + 20) & (np.abs(Q[:, 1]) < size[1] / 2 + 20) & (Q[:, 2] > -12) & (Q[:, 2] < max_height + 35)
     Q = Q[sel]
     if len(Q) < 500:
         return out
@@ -416,12 +521,29 @@ def measure_structure(frame, T_base_cam: np.ndarray, cfg: Config, T_base_build: 
     out["table_mm"] = z0
     tol = 5.0
     ok_all = True
+    any_visible = False
+    centre = np.array([W / 2, H / 2])
+    camera = (Tbb @ T_base_cam)[:3, 3] * 1000
+    rim_mm = cfg["perception"]["max_rim"] * 1000 + 0.5  # include the half-cell rasterization error
     for bi, (lo, hi) in enumerate(blocks_mm):
         m = (owner == bi)
+        area = max(float(np.prod(np.asarray(hi[:2]) - lo[:2])), 1.0)
+        exposed = min(float(m.sum()) / area, 1.0)
+        out["blocks"][bi]["expected_visible_fraction"] = exposed
         m_in = cv2.erode(m.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0     # ignore the 2 mm rim
+        if m_in.sum() < 12:
+            out["blocks"][bi]["status"] = "occluded"
+            continue
         vis = m_in & seen
-        if vis.sum() < 12:
-            out["blocks"].append({"index": bi, "visible": False})
+        if exposed < 0.95:
+            _mask_foreground_returns(vis, hmap, z0, hi[2], blocks_mm, camera, centre, rim_mm, tol)
+        if vis.sum() < max(12, 0.35 * m_in.sum()):
+            if exposed < 0.65:
+                # A cap leaves only a narrow rim on its support. Stereo cameras
+                # lose depth at that discontinuity even when the cap itself is seen.
+                out["blocks"][bi]["status"] = "occluded"
+            else:
+                ok_all = False
             continue
         err = hmap[vis] - z0 - hi[2]
         good = float((np.abs(err) < tol).mean())
@@ -430,9 +552,22 @@ def measure_structure(frame, T_base_cam: np.ndarray, cfg: Config, T_base_build: 
         foot[int(round(lo[1] + H / 2)):int(round(hi[1] + H / 2)), int(round(lo[0] + W / 2)):int(round(hi[0] + W / 2))] = 1
         grown = (cv2.dilate(foot, np.ones((25, 25), np.uint8)) > 0) & seen
         near = float(min((np.abs(hmap[grown] - z0 - hi[2]) < tol).sum() / max(int(foot.sum()), 1), 1.0))
-        res = {"index": bi, "visible": True, "match": good, "near": near, "dz_mm": float(np.median(err))}
-        out["blocks"].append(res)
-        if good < 0.55:
+        any_visible = True
+        status = "ok" if good >= 0.55 else "missing"
+        res = {"index": bi, "visible": True, "expected_visible_fraction": exposed, "match": good,
+               "near": near, "dz_mm": float(np.median(err))}
+        if m.sum() >= 0.95 * foot.sum():
+            neighbours = [(other_lo[:2] + other_hi[:2]) / 2 for i, (other_lo, other_hi) in enumerate(blocks_mm)
+                          if i != bi and abs(other_hi[2] - hi[2]) < tol]
+            outline = _measure_top((np.abs(hmap - z0 - hi[2]) < tol) & seen, np.asarray(lo), np.asarray(hi), centre, neighbours)
+            if outline is not None:
+                res.update(outline)
+                shifted = (np.linalg.norm(outline["offset_mm"]) > cfg["motion"]["check_tol"] * 1000
+                           or abs(outline["yaw_error_deg"]) > cfg["motion"]["check_tol_deg"])
+                status = "shifted" if shifted else "ok"
+        res["status"] = status
+        out["blocks"][bi] = res
+        if status != "ok":
             ok_all = False
-    out["ok"] = ok_all
+    out["ok"] = ok_all and any_visible
     return out

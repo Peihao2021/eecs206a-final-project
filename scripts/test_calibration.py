@@ -57,6 +57,13 @@ def aim_test(cfg_b: Config, sim: SimRobot, ex: Executor, n: int = 5) -> list[np.
         truth = min(sim.block_poses(), key=lambda Tb: np.linalg.norm(Tb[:2, 3] - sb.T[:2, 3]))
         t_top = truth[:3, 3] + np.array([0, 0, cfg_b.dims[0] / 2 + 0.004])
         out.append((tcp - t_top) * 1000)
+        # The aim point only clears the part by 4 mm. Retract vertically with
+        # the approach clearance before the next free-space camera transfer.
+        retreat = ex.world.fk(ex.q())
+        retreat[2, 3] += 0.04
+        path = P.plan_cartesian(ex.world, ex.q(), retreat, step=0.002,
+                                **ex._kw(clearance=0.0005, finger_clearance=0.0005))
+        ex.run_actions([Action("traj", ex._traj(path, fine=True, label="leave aim point"))])
     return out
 
 
@@ -112,10 +119,65 @@ def run_case(idx: int, verbose: bool) -> dict:
     return out
 
 
+def check_saved_calibration():
+    """Exercise the web calibration job against a simulated wrist, including a failed recalibration."""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    import os
+    from domino import config, server
+
+    with TemporaryDirectory() as tmp, patch.object(config, "CALIB_DIR", Path(tmp)), \
+            patch.dict(os.environ, {"DOMINO_ROBOT": "testbench"}):
+        app = server.AppState()
+        cfg = app.cfg
+        tag = {"id": 0, "size": 0.15, "xy": [0.50, 0.0], "yaw": 0.3, "dictionary": "DICT_4X4_250"}
+        sim = SimRobot(cfg, [], tag=tag)
+        try:
+            q, _ = Executor(cfg, sim).look_q(tag["xy"], 0.42)
+            sim.sc.set_arm(sim.d, q)
+            sim.d.ctrl[sim.sc.act_pos] = q
+            sim.wait(0.4)
+            Config.write_calibration("testbench", {"workspace": {"observe_q": q.tolist()},
+                                                  "robot": {"seed_q": np.degrees(q).tolist()}}, step="observe")
+            app.robot = sim
+            app.reload()
+            with patch.object(server, "ST", app):
+                server.api_calib_handeye({"tag_size_mm": 150})
+                job = app.jobs.current
+                job.thread.join(90)
+                assert job.state == "done", job.error
+                first = Config.read_calibration("testbench")
+                assert {"handeye", "table"}.issubset(first["done"])
+                Config.write_calibration("testbench", {}, step="touch")
+                app.last_sim_ok = "previous structure"
+                with patch.object(C, "run_handeye", side_effect=C.CalibError("unreadable marker")):
+                    server.api_calib_handeye({"tag_size_mm": 150})
+                    job = app.jobs.current
+                    job.thread.join(5)
+                saved = Config.read_calibration("testbench")
+                assert job.state == "failed", job.state
+                assert not {"handeye", "table", "touch"} & saved["done"].keys(), saved["done"]
+                assert app.last_sim_ok is None and saved["config"] == first["config"]
+                print("PASS: camera and table saved together; failed recalibration invalidates touch and prior rollout")
+                app.scan, app.last_sim_ok = {"poses": []}, "previous structure"
+                with patch.object(Executor, "scan", side_effect=RuntimeError("depth unavailable")):
+                    server.api_real_scan({})
+                    job = app.jobs.current
+                    job.thread.join(5)
+                assert job.state == "failed" and app.scan is None and app.last_sim_ok is None
+                print("PASS: a new scan that loses depth invalidates the previous table and rollout")
+        finally:
+            sim.close()
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--case", type=int, default=None)
+    ap.add_argument("--api-state", action="store_true", help="check calibration persistence and failure through the web job")
     a = ap.parse_args()
+    if a.api_state:
+        check_saved_calibration()
+        sys.exit(0)
     ids = range(len(CASES)) if a.case is None else [a.case]
     ok = True
     for i in ids:

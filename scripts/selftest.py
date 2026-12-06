@@ -42,14 +42,16 @@ def main() -> int:
     print(f"{'ok  ' if verdict['ok'] else 'FAIL'}  assembly planner + physics check on preset 'gate' "
           f"(order {[p['block'] for p in verdict['plan'] or []]})")
     ok &= verdict["ok"]
-    sim = SimRobot(cfg, simsetup.random_supply(cfg, 6, 1))
-    ex = Executor(cfg, sim, log=lambda m: None)
+    target_kinds = [b.kind or cfg.default_kind for b in s.blocks]
+    kinds = simsetup.supply_kinds(cfg, min(sum(cfg.inventory.values()), 6), 1, target_kinds)
+    sim = SimRobot(cfg, simsetup.random_supply(cfg, len(kinds), 1, kinds=kinds), block_kinds=kinds)
+    ex = Executor(cfg, sim, log=lambda m: None, verify=True)
     rep = ex.run(s)
     sim.wait(0.5)
-    errs = simsetup.placement_errors(A.target_poses(s, ex.cfg, ex.T_base_build), sim.block_poses())
+    errs = simsetup.placement_errors(A.target_poses(s, cfg), sim.block_poses(), target_kinds, kinds)
     sim.close()
     good = rep.ok and all(e["ok"] for e in errs)
-    worst = max((e["pos_mm"] or 99) for e in errs)
+    worst = max((e["pos_mm"] if e["pos_mm"] is not None else float("inf")) for e in errs)
     print(f"{'ok  ' if good else 'FAIL'}  full simulated build (scan -> plan -> upright / knock-down / side pick -> place): "
           f"{len(errs)} blocks, worst error {worst:.2f} mm, robot time {rep.robot_time:.0f} s {rep.error}")
     ok &= good

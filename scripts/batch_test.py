@@ -9,6 +9,7 @@ scripts/test_calibration.py measures after the spin-checked calibration), grippe
 than believed, 3x depth noise, and a table that is tilted 0.2-0.9 deg with respect to the robot base.
 """
 import argparse
+import json
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -23,8 +24,8 @@ def _parse(sets):
     for item in sets or []:
         key, val = item.split("=", 1)
         try:
-            val = float(val)
-        except ValueError:
+            val = json.loads(val)
+        except json.JSONDecodeError:
             pass
         d = out
         parts = key.split(".")
@@ -70,31 +71,38 @@ def one(job):
             truth = cfg.copy(ov)
             if "tilt" in parts:
                 plane = simsetup.tilted_table(truth, r_tilt, r_dir)
-        supply = simsetup.random_supply(truth, truth["block"]["max_count"], seed * 7 + 1, plane=plane)
-        sim = SimRobot(truth, supply, T_flange_cam=T_cam, table_plane=plane)
+        target_kinds = [b.kind or cfg.default_kind for b in s.blocks]
+        kinds = simsetup.supply_kinds(truth, sum(truth.inventory.values()), seed * 7 + 1, target_kinds)
+        supply = simsetup.random_supply(truth, len(kinds), seed * 7 + 1, plane=plane, kinds=kinds)
+        sim = SimRobot(truth, supply, T_flange_cam=T_cam, table_plane=plane, block_kinds=kinds)
         log = []
         ex = Executor(cfg, sim, log=log.append, verify=bool(over.get("_verify")))
-        rep = ex.run(s)
-        sim.wait(0.5)
-        errs = simsetup.placement_errors(A.target_poses(s, truth, simsetup.true_build_frame(truth, plane)),
-                                         sim.block_poses()) if rep.ok else []
-        sim.close()
+        try:
+            start = sim.d.time
+            rep = ex.run(s)
+            elapsed = sim.d.time - start
+            sim.wait(0.5)
+            errs = simsetup.placement_errors(A.target_poses(s, truth, simsetup.true_build_frame(truth, plane)),
+                                             sim.block_poses(), target_kinds, kinds)
+        finally:
+            sim.close()
         ok = rep.ok and all(e["ok"] for e in errs)
-        worst = max((e["pos_mm"] for e in errs), default=0.0)
-        err = rep.error or ("" if ok else f"misplaced: {[(e['block'], round(e['pos_mm'], 1)) for e in errs if not e['ok']]}")
+        worst = max((e["pos_mm"] for e in errs if e["pos_mm"] is not None), default=0.0)
+        err = rep.error or ("" if ok else f"misplaced: {[(e['block'], e['pos_mm']) for e in errs if not e['ok']]}")
         return dict(name=f"{name if kind == 'preset' else 'random'}#{seed}", n=len(s.blocks), ok=ok, worst=worst,
-                    err=err, robot=rep.robot_time, wall=time.time() - t0,
+                    err=err, robot=rep.robot_time, elapsed=elapsed, wall=time.time() - t0,
                     orients="".join(b.orient[0] for b in s.blocks))
     except Exception as e:  # noqa: BLE001
         import traceback
         return dict(name=f"{name}#{seed}", n=0, ok=False, worst=0, err=f"EXC {e!r} {traceback.format_exc()[-300:]}",
-                    robot=0, wall=time.time() - t0, orients="")
+                    robot=0, elapsed=0, wall=time.time() - t0, orients="")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--stress", nargs="?", const="all", default=None,
                     help="'all' (default) or a comma list out of cam,trim,noise,friction,tilt")
+    ap.add_argument("--preset", action="append", help="run only these presets (repeatable)")
     ap.add_argument("--random", type=int, default=16)
     ap.add_argument("--seeds", type=int, default=2, help="supply layouts per preset")
     ap.add_argument("--workers", type=int, default=12)
@@ -108,7 +116,11 @@ if __name__ == "__main__":
         over["_verify"] = True
     stress = None if a.stress is None else True if a.stress == "all" else a.stress.split(",")
     from domino.config import Config
-    jobs = [("preset", n, sd, stress, over) for n in Gn.presets(Config.load(calib=None, overrides=over)) for sd in range(a.seeds)]
+    available = Gn.presets(Config.load(calib=None, overrides=over))
+    presets = a.preset or list(available)
+    if any(n not in available for n in presets):
+        ap.error(f"available presets: {', '.join(available)}")
+    jobs = [("preset", n, sd, stress, over) for n in presets for sd in range(a.seeds)]
     jobs += [("random", "random", 100 + k, stress, over) for k in range(a.random)]
     t0 = time.time()
     with ProcessPoolExecutor(a.workers) as pool:
@@ -118,7 +130,7 @@ if __name__ == "__main__":
         if a.quiet and r["ok"]:
             continue
         print(f"{'ok  ' if r['ok'] else 'FAIL'} {r['name']:18s} n={r['n']:2d} [{r['orients']:10s}] worst {r['worst']:5.2f} mm  "
-              f"robot {r['robot']:4.0f}s  {r['err'][:150]}")
+              f"motion {r['robot']:5.1f}s  sim elapsed {r['elapsed']:5.1f}s  {r['err'][:150]}")
     n_ok = sum(r["ok"] for r in res)
     print(f"\n{n_ok}/{len(res)} succeeded  ({'stress' if a.stress else 'nominal'})  wall {time.time() - t0:.0f}s")
     sys.exit(0 if n_ok == len(res) else 1)

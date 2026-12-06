@@ -91,10 +91,14 @@ def tag_plane_from_depth(corners: np.ndarray, depth: np.ndarray, K: np.ndarray):
 
 def tag_size_from_depth(corners: np.ndarray, depth: np.ndarray, K: np.ndarray) -> float | None:
     C3, _ = tag_plane_from_depth(corners, depth, K)
-    if C3 is None:
+    return _mean_side(C3)
+
+
+def _mean_side(points):
+    if points is None:
         return None
-    sides = [np.linalg.norm(C3[i] - C3[(i + 1) % 4]) for i in range(4)]
-    if max(sides) / max(min(sides), 1e-6) > 1.12:
+    sides = np.linalg.norm(points - np.roll(points, -1, axis=0), axis=1)
+    if sides.max() / max(sides.min(), 1e-6) > 1.12:
         return None
     return float(np.mean(sides))
 
@@ -128,12 +132,12 @@ def observe_tag(frame: Frame, size: float | None, want: dict | None = None) -> d
         return None
     t = tags[0]
     C3, n = tag_plane_from_depth(t["corners"], frame.depth, frame.K)
-    sd = tag_size_from_depth(t["corners"], frame.depth, frame.K)
+    sd = _mean_side(C3)
     s = size or sd
     if s is None:
         return None
     T, err = tag_pose(t["corners"], s, frame.K, frame.dist, n)
-    t.update(size=float(s), T_cam_tag=T, err=err, normal=n, K=frame.K, size_depth=sd,
+    t.update(size=float(s), T_cam_tag=T, err=err, normal=n, K=frame.K, size_depth=sd, depth_corners=C3,
              depth_dist=None if C3 is None else float(np.linalg.norm(C3.mean(0))))
     return t
 
@@ -171,6 +175,37 @@ def solve_handeye(T_bf: list[np.ndarray], T_ct: list[np.ndarray]) -> tuple[np.nd
     return best
 
 
+def _probe_handeye(samples, size):
+    """Choose a probe solution supported by the other views before using it to move.
+
+    A nearly face-on planar tag can produce the other valid PnP orientation
+    in one image. Including that view in AX=XB can lift the reconstructed
+    table by many centimetres. Score each leave-one-out fit on identical data.
+    """
+    poses = [s["T_bf"] for s in samples]
+    tags = [s["T_cam_tag"] for s in samples]
+    corners = [s["corners"] for s in samples]
+    K = samples[0]["K"]
+    best = None
+    for omit in [None, *range(len(samples))]:
+        chosen = [i for i in range(len(samples)) if i != omit]
+        if len(chosen) < 5:
+            continue
+        try:
+            A = [poses[i] for i in chosen]
+            X0, B0, _ = solve_handeye(A, [tags[i] for i in chosen])
+            X, B, _, _, _ = refine_handeye(X0, B0, A, [corners[i] for i in chosen], size, K)
+        except (CalibError, np.linalg.LinAlgError):
+            continue
+        residuals = np.sqrt(np.mean(_corner_errors(X, B, samples, size, K) ** 2, axis=1) / 2)
+        score = float(np.mean(sorted(residuals)[:max(5, len(samples) - 1)]))
+        if best is None or score < best[0]:
+            best = score, X, B
+    if best is None or not np.isfinite(best[0]) or best[0] > 3.0:
+        raise CalibError("the initial tag views disagree; centre the marker and keep the entire square visible")
+    return best[1], best[2], best[0]
+
+
 def _pack(X, B):
     return np.concatenate([g.R_to_rotvec(X[:3, :3]), X[:3, 3], g.R_to_rotvec(B[:3, :3]), B[:3, 3]])
 
@@ -179,7 +214,55 @@ def _unpack(p):
     return g.make_T(g.rotvec_to_R(p[:3]), p[3:6]), g.make_T(g.rotvec_to_R(p[6:9]), p[9:12])
 
 
-def refine_handeye(X, B, T_bf, corners, size, K, fit_scale: bool = False):
+def _corner_errors(X, B, samples, size, K):
+    square = np.column_stack([_obj(size), np.ones(4)])
+    errors = []
+    for s in samples:
+        pts = (g.inv_T(s["T_bf"] @ X) @ B @ square.T).T[:, :3] @ K.T
+        errors.append(np.linalg.norm(pts[:, :2] / np.maximum(pts[:, 2, None], 1e-8) - s["corners"], axis=1))
+    return np.array(errors)
+
+
+def _fit_views(X, B, samples, size, K):
+    """Fit the stationary square across viewpoints, masking independently occluded corner observations."""
+    keep = np.ones((len(samples), 4), bool)
+    for ceiling in (float("inf"), 8.0, 5.0, 3.0, 2.5):
+        errors = _corner_errors(X, B, samples, size, K)
+        typical = np.median(errors)
+        deviation = np.median(np.abs(errors - typical))
+        valid = errors <= min(ceiling, max(1.5, typical + 3.0 * 1.4826 * deviation))
+        valid[valid.sum(axis=1) < 3] = False
+        if np.count_nonzero(valid.any(axis=1)) < max(8, len(samples) // 2):
+            raise CalibError("too few consistent tag views; clear the marker corners and repeat calibration")
+        keep = valid
+        X, B, rms, _, _ = refine_handeye(X, B, [s["T_bf"] for s in samples], [s["corners"] for s in samples],
+                                         size, K, corner_mask=keep)
+    return X, B, rms, keep
+
+
+def _tag_centres(sample, valid, size):
+    """Independent metric tag centre and raw depth at its centre from observed diagonals.
+
+    Each ray intersects the plane measured inside the marker. A visible pair of
+    opposite corners has known metric separation, so their midpoint yields range
+    even when a neighbouring part hides the fourth corner. No hand-eye estimate
+    enters this range or subsequent 3-D spread check.
+    """
+    points = sample.get("depth_corners")
+    if points is None:
+        return (sample["T_cam_tag"][:3, 3], None) if all(valid) else (None, None)
+    true, raw = [], []
+    for i, j in ((0, 2), (1, 3)):
+        if valid[i] and valid[j]:
+            mid = (points[i] + points[j]) / 2
+            span = np.linalg.norm(points[i] - points[j])
+            if span > size * 0.8:
+                true.append(mid * (size * np.sqrt(2) / span))
+                raw.append(mid)
+    return (np.mean(true, axis=0), np.mean(raw, axis=0)) if true else (None, None)
+
+
+def refine_handeye(X, B, T_bf, corners, size, K, fit_scale: bool = False, corner_mask=None):
     """Levenberg-Marquardt on the corner reprojection error over all views (X and the tag pose B).
 
     With ``fit_scale`` the tag size is a 13th unknown.  The arm moves the camera by known distances,
@@ -200,7 +283,8 @@ def refine_handeye(X, B, T_bf, corners, size, K, fit_scale: bool = False):
             z = np.maximum(Pc[:, 2], 1e-6)
             uv = np.column_stack([K[0, 0] * Pc[:, 0] / z + K[0, 2], K[1, 1] * Pc[:, 1] / z + K[1, 2]])
             out.append((uv - c).ravel())
-        return np.concatenate(out)
+        residuals = np.concatenate(out)
+        return residuals if corner_mask is None else residuals.reshape(-1, 4, 2)[corner_mask].ravel()
 
     def jac(p):
         J = np.zeros((len(r), n_par))
@@ -382,8 +466,8 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
             grab(f"probe {k + 1}", "probe")
     if len(samples) < 5:
         raise CalibError("the tag left the image during the first wrist motions - centre it under the camera")
-    X, B, spread = solve_handeye([s["T_bf"] for s in samples], [s["T_cam_tag"] for s in samples])
-    log(f"rough hand-eye from {len(samples)} views (spread {spread * 1000:.1f} mm)")
+    X, B, probe_error = _probe_handeye(samples, size)
+    log(f"rough hand-eye from {len(samples)} views (corner reprojection {probe_error:.2f} px)")
 
     # --- stage 2: well-spread views on a spherical cap around the tag, at several distances
     tagp = pc.Plane.from_frame(B)
@@ -397,7 +481,6 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
     e1 = cam0[:3, 0] - up * (cam0[:3, 0] @ up)
     e1 /= np.linalg.norm(e1)
     e2 = np.cross(up, e1)
-    n_ok = 0
     for k in range(n_views):
         bk.check_stop()
         progress(stage="views", done=len(probes) + k, total=total)
@@ -411,32 +494,18 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
         x_c /= np.linalg.norm(x_c)
         Rc = np.column_stack([x_c, np.cross(z_c, x_c), z_c]) @ g.rot_z(roll)
         T_cam = g.make_T(Rc, B[:3, 3] + rk * dvec)
-        if goto(T_cam @ g.inv_T(X), f"view {k + 1}/{n_views}") and grab(f"view {k + 1}/{n_views}"):
-            n_ok += 1
-            if n_ok == 5:                                    # tighten the estimate half way
-                X, B, spread = solve_handeye([s["T_bf"] for s in samples], [s["T_cam_tag"] for s in samples])
+        if goto(T_cam @ g.inv_T(X), f"view {k + 1}/{n_views}"):
+            grab(f"view {k + 1}/{n_views}")
     if len(samples) < 10:
         raise CalibError(f"only {len(samples)} usable views - make sure the tag stays visible and the arm has room")
 
-    # --- solve, reject outliers, refine
-    def solve(smp):
-        X_, B_, _ = solve_handeye([s["T_bf"] for s in smp], [s["T_cam_tag"] for s in smp])
-        dev = np.array([np.linalg.norm((s["T_bf"] @ X_ @ s["T_cam_tag"])[:3, 3] - B_[:3, 3]) for s in smp])
-        keep = dev < max(3.0 * np.median(dev), 0.004)
-        good_ = [s for s, k_ in zip(smp, keep) if k_]
-        if len(good_) >= 8 and len(good_) < len(smp):
-            X_, B_, _ = solve_handeye([s["T_bf"] for s in good_], [s["T_cam_tag"] for s in good_])
-        else:
-            good_ = list(smp)
-        return X_, B_, good_
-
-    X, B, good = solve(samples)
-    K = bk.capture().K
-    X, B, rms, _, _ = refine_handeye(X, B, [s["T_bf"] for s in good], [s["corners"] for s in good], size, K)
+    K = samples[0]["K"]
+    X, B, rms, mask = _fit_views(X, B, samples, size, K)
 
     # --- is the tag really that big?  The arm's own motion is the ruler.
     size_given = size
-    _, _, rms_s, scale, sig = refine_handeye(X, B, [s["T_bf"] for s in good], [s["corners"] for s in good], size, K, True)
+    _, _, rms_s, scale, sig = refine_handeye(X, B, [s["T_bf"] for s in samples], [s["corners"] for s in samples],
+                                            size, K, True, mask)
     size_motion = size * scale
     scale_used = False
     log(f"tag size check: {'entered' if tag_size else 'depth says'} {size * 1000:.1f} mm, the robot's own motion says "
@@ -450,12 +519,26 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
         for s_ in samples:
             s_["T_cam_tag"], s_["err"] = tag_pose(s_["corners"], size, K, None, s_.get("normal"))
             s_["size"] = size
-        X, B, good = solve(samples)
-        X, B, rms, _, _ = refine_handeye(X, B, [s["T_bf"] for s in good], [s["corners"] for s in good], size, K)
-    devs = np.array([np.linalg.norm((s["T_bf"] @ X @ s["T_cam_tag"])[:3, 3] - B[:3, 3]) for s in good])
+        X, B, rms, mask = _fit_views(X, B, samples, size, K)
+    good, depth_pairs, devs = [], [], []
+    for s, valid in zip(samples, mask):
+        centre, raw = _tag_centres(s, valid, size)
+        if centre is None:
+            continue
+        good.append(s)
+        camera = s["T_bf"] @ X
+        devs.append(np.linalg.norm(camera[:3, :3] @ centre + camera[:3, 3] - B[:3, 3]))
+        if raw is not None:
+            depth_pairs.append((np.linalg.norm(raw), np.linalg.norm(centre)))
+    if len(good) < 6 or len(depth_pairs) < 6 or sum(s["kind"] == "cap" for s in good) < 4:
+        raise CalibError("too few observed tag diagonals to verify range; move blocks clear of the marker")
+    devs = np.asarray(devs)
     spread_mm = float(np.sqrt(np.mean(devs ** 2)) * 1000)
-    log(f"hand-eye: {len(good)} views, reprojection RMS {rms:.2f} px, tag position spread {spread_mm:.2f} mm, "
+    log(f"hand-eye: {int(mask.any(axis=1).sum())} views, {int(mask.sum())}/{mask.size} corners, "
+        f"reprojection RMS {rms:.2f} px, tag position spread {spread_mm:.2f} mm, "
         f"camera at {np.round(X[:3, 3] * 1000, 1)} mm in the flange frame")
+    if not np.isfinite(rms + spread_mm) or rms > 1.5 or spread_mm > 2.5:
+        raise CalibError("tag views failed the final accuracy check; clear the marker and repeat calibration")
 
     # --- stage 3: spin check at the working distances
     # Straight down at the tag with the camera turned -90 / 0 / +90 deg (the wrist stays within a quarter
@@ -481,10 +564,18 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
                 T_cam = g.make_T(Rc, B[:3, 3] + h * up)
                 if goto(T_cam @ g.inv_T(X), f"spin {k}/6"):
                     grab(f"spin {k}/6", "spin")
-        sp = samples[n0:]
+        sp, centres = [], []
+        for s in samples[n0:]:
+            valid = _corner_errors(X, B, [s], size, K)[0] <= 2.5
+            centre, raw = _tag_centres(s, valid, size)
+            if valid.sum() >= 3 and centre is not None:
+                sp.append(s)
+                centres.append(centre)
+                if raw is not None:
+                    depth_pairs.append((np.linalg.norm(raw), np.linalg.norm(centre)))
         heads = {int(round(np.degrees(np.arctan2((s_["T_bf"] @ X)[:3, 0] @ e2, (s_["T_bf"] @ X)[:3, 0] @ e1)) / 90.0)) % 4 for s_ in sp}
         if len(sp) >= 3 and len(heads) >= 2:
-            E, p_tag, before, after = spin_correction([s_["T_bf"] @ X for s_ in sp], [s_["T_cam_tag"][:3, 3] for s_ in sp])
+            E, p_tag, before, after = spin_correction([s_["T_bf"] @ X for s_ in sp], centres)
             sh, tilt = np.linalg.norm(E[:2, 3]) * 1000, np.degrees(np.linalg.norm(g.R_to_rotvec(E[:3, :3])))
             if sh < 25.0 and tilt < 3.0:
                 X = X @ E
@@ -495,8 +586,7 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
                 log(f"spin check ({len(sp)} views straight down, {len(heads)} headings): the tag centre wandered "
                     f"{before * 1000:.2f} mm -> {after * 1000:.2f} mm after a {sh:.1f} mm / {tilt:.2f} deg correction")
                 if after > 0.0015:
-                    log("WARNING: the spin check still scatters by more than 1.5 mm - is the camera mount loose, or "
-                        "does the robot's TF disagree with our kinematic model?")
+                    raise CalibError("spin views disagree by more than 1.5 mm; check the camera mount and repeat calibration")
             else:
                 log(f"WARNING: spin check wants an implausible correction ({sh:.0f} mm / {tilt:.1f} deg) - ignored")
         else:
@@ -504,9 +594,8 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
                 "usable; for the best accuracy put the tag where the arm can turn above it and calibrate again")
 
     # --- depth vs. tag geometry
-    use = [s for s in samples if s.get("depth_dist")]
-    z_meas = np.array([s["depth_dist"] for s in use])
-    z_true = np.array([np.linalg.norm(s["T_cam_tag"][:3, 3]) for s in use])
+    pairs = np.asarray(depth_pairs).reshape(-1, 2)
+    z_meas, z_true = pairs.T
     dfit, dinfo = fit_depth(z_meas, z_true)
     if dinfo.get("ratio_median") is not None:
         log(f"depth check over {dinfo['n']} views ({z_true.min() * 100:.0f}-{z_true.max() * 100:.0f} cm): the depth image reads "
@@ -526,6 +615,19 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
         ex.move_joint(q0, "back to start", clearance=0.02, finger_clearance=0.02)
     except P.PlanError:
         pass
+    # Validate a fresh, independent tabletop observation using the proposed
+    # transform and depth correction before the server can persist either.
+    bk.settle_for_camera(settle)
+    frame = bk.capture()
+    corrected = frame.depth if dfit is None else dfit[0] * frame.depth + dfit[1] * frame.depth**2
+    points, _ = pc.deproject(corrected, frame.K)
+    camera = ur.fk_flange(frame.q) @ X
+    base_points = points @ camera[:3, :3].T + camera[:3, 3]
+    near_tag = (points[:, 2] > 0.22) & (np.linalg.norm(base_points[:, :2] - B[:2, 3], axis=1) < size * 1.3)
+    plane = pc.fit_table(base_points[near_tag], z_guess=B[2, 3])
+    if plane is None or abs(plane.z_at(B[:2, 3]) - B[2, 3]) > 0.004:
+        raise CalibError("the observed table and tag disagree in height; clear and flatten the marker before repeating calibration")
+    res.update(table_plane=plane, table_camera=camera, image_shape=frame.color.shape[:2])
     return res
 
 

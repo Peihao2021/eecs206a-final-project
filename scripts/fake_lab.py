@@ -18,6 +18,7 @@ Run with a Python that has rclpy + mujoco + opencv (e.g. the RoboStack env):
 """
 import argparse
 import json
+import os
 import sys
 import threading
 import time
@@ -52,6 +53,7 @@ class FakeLab(Node):
     def __init__(self, args):
         super().__init__("fake_lab")
         self.rate = args.rate
+        self.state_file = Path(os.environ.get("FAKE_LAB_STATE", "/tmp/fake_lab_state.json"))
         # --- the truth
         cfg = Config.load(calib=None, overrides={
             "workspace": {"table_z": args.table_z},
@@ -69,9 +71,10 @@ class FakeLab(Node):
         self.T_cam = T_cam
         plane = simsetup.tilted_table(cfg, args.tilt, 1.1) if args.tilt > 0 else None
         self.plane = plane
-        supply = simsetup.random_supply(cfg, args.blocks or cfg["block"]["max_count"], args.seed, plane=plane)
+        self.block_kinds = simsetup.supply_kinds(cfg, args.blocks or sum(cfg.inventory.values()), args.seed)
+        supply = simsetup.random_supply(cfg, len(self.block_kinds), args.seed, plane=plane, kinds=self.block_kinds)
         tag = {"id": 0, "size": args.tag_size, "xy": [0.50, 0.0], "yaw": 0.3, "dictionary": "DICT_4X4_250"}
-        self.sim = SimRobot(cfg, supply, T_flange_cam=T_cam, tag=tag, table_plane=plane)
+        self.sim = SimRobot(cfg, supply, T_flange_cam=T_cam, tag=tag, table_plane=plane, block_kinds=self.block_kinds)
         if args.depth_scale != 1.0:
             self.sim.depth_err = (args.depth_scale, 0.0)
         # start like after `tuck`: camera looking down between the two areas
@@ -168,15 +171,15 @@ class FakeLab(Node):
         tip = sim.sc.tcp_pose(sim.d)[2, 3]
         tcp = sim.sc.tcp_pose(sim.d)
         zt = self.plane.z_at(tcp[:2, 3]) if self.plane is not None else self.cfg.table_z
-        state = {"t": sim.d.time, "blocks": [T.tolist() for T in sim.block_poses()],
+        state = {"t": sim.d.time, "block_kinds": self.block_kinds, "blocks": [T.tolist() for T in sim.block_poses()],
                  "fingertip_gap": float(tip - zt), "T_flange_cam": self.T_cam.tolist(),
                  "closing_axis_deg": float(self.cfg["gripper"]["closing_axis_deg"]),
                  "plane": None if self.plane is None else {"n": self.plane.n.tolist(), "d": float(self.plane.d)},
                  "table_z": self.cfg.table_z, "gripper_length": self.cfg.tcp_length,
                  "tcp": sim.sc.tcp_pose(sim.d).tolist(), "gripper_closed": self.grip_closed}
-        tmp = Path("/tmp/fake_lab_state.json.tmp")
+        tmp = self.state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(state))
-        tmp.replace("/tmp/fake_lab_state.json")
+        tmp.replace(self.state_file)
 
     # ------------------------------------------------------------------ ROS callbacks
     def pub_joints(self):

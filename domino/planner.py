@@ -52,7 +52,7 @@ def _steps(qa, qb, res):
     return max(n, 1)
 
 
-def edge_free(world: PlanningWorld, qa, qb, res: float = 0.035, **kw) -> bool:
+def edge_free(world: PlanningWorld, qa, qb, res: float = 0.010, **kw) -> bool:
     n = _steps(qa, qb, res)
     # check the far end first, then bisect-ish order to fail fast
     order = sorted(range(1, n + 1), key=lambda i: -abs(i - n / 2))
@@ -127,9 +127,11 @@ def _shortcut(world: PlanningWorld, path, rng, iters=150, **kw):
         i0 = int(np.searchsorted(L, s0, side="right") - 1)
         i1 = int(np.searchsorted(L, s1, side="right") - 1)
         i0, i1 = min(i0, len(path) - 2), min(i1, len(path) - 2)
+        if i0 == i1:
+            continue
         pa = path[i0] + (path[i0 + 1] - path[i0]) * ((s0 - L[i0]) / max(L[i0 + 1] - L[i0], 1e-12))
         pb = path[i1] + (path[i1 + 1] - path[i1]) * ((s1 - L[i1]) / max(L[i1 + 1] - L[i1], 1e-12))
-        if edge_free(world, pa, pb, **kw):
+        if world.free(pa, **kw) and edge_free(world, pa, pb, **kw):
             path = path[:i0 + 1] + [pa, pb] + path[i1 + 1:]
     # drop duplicates
     out = [path[0]]
@@ -157,11 +159,22 @@ def plan_joint(world: PlanningWorld, q0, q1, seed: int = 0, **kw) -> list[np.nda
     if edge_free(world, q0, q1, **kw):
         return [q0, q1]
     rng = np.random.default_rng(seed)
+    # Leave a small interpolation margin around obstacles when shortening the RRT path.
+    # For a path starting close to a surface, fall back to the caller's original clearance.
+    guarded = dict(kw)
+    clearance = kw.get("clearance")
+    clearance = world.cfg["motion"]["clearance"] if clearance is None else clearance
+    finger_clearance = kw.get("finger_clearance")
+    guarded["clearance"] = clearance + 0.002
+    guarded["finger_clearance"] = (clearance if finger_clearance is None else finger_clearance) + 0.002
     for attempt in range(3):
-        path = _rrt_connect(world, q0, q1, rng, **kw)
+        limits = guarded if attempt == 0 and world.free(q0, **guarded) and world.free(q1, **guarded) else kw
+        path = _rrt_connect(world, q0, q1, rng, **limits)
         if path is not None:
-            out = JointPath(_shortcut(world, path, rng, **kw))
-            out.free = lambda q: world.free(q, **kw)
+            out = JointPath(_shortcut(world, path, rng, **limits))
+            if not all(edge_free(world, a, b, res=0.003, **kw) for a, b in zip(out, out[1:])):
+                continue
+            out.free = lambda q: world.free(q, **limits)
             return out
     raise PlanError("RRT-Connect found no path")
 
@@ -223,7 +236,7 @@ def _smooth_corners(P: np.ndarray, window: int = 9, passes: int = 2) -> np.ndarr
     return Q
 
 
-def retime(path, vmax, amax, tcp_vmax: float | None = None, fk=None, dt: float = 0.01,
+def retime(path, vmax, amax, tcp_vmax=None, fk=None, dt: float = 0.01,
            smooth: bool = True, label: str = "") -> Trajectory:
     """Time-parameterise a joint path: numerical forward/backward pass along the arc length
     (velocity, acceleration and optional TCP speed limits; zero velocity at both ends)."""
@@ -266,7 +279,8 @@ def retime(path, vmax, amax, tcp_vmax: float | None = None, fk=None, dt: float =
         dx = np.linalg.norm(np.diff(X, axis=0), axis=1)
         ratio = dx / ds                                       # metres per rad of arc length
         r_node = np.concatenate([ratio[:1], np.maximum(ratio[:-1], ratio[1:]), ratio[-1:]])
-        v_lim = np.minimum(v_lim, tcp_vmax / (r_node + 1e-6))
+        cap = tcp_vmax(X) if callable(tcp_vmax) else tcp_vmax
+        v_lim = np.minimum(v_lim, cap / (r_node + 1e-6))
     a_lim = np.min(0.5 * amax / (np.abs(t_node) + eps), axis=1)
     v = v_lim.copy()
     v[0] = v[-1] = 0.0

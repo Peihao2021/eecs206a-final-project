@@ -8,9 +8,11 @@ from .config import Config
 
 
 def random_supply(cfg: Config, n: int, seed: int = 0, orients: list[str] | None = None,
-                  min_gap: float = 0.058, plane=None) -> list[np.ndarray]:
+                  min_gap: float = 0.058, plane=None, kinds: list[str] | None = None) -> list[np.ndarray]:
     """n upright blocks scattered in the supply area with random yaw (like a person would drop them)."""
     rng = np.random.default_rng(seed)
+    if kinds is not None and len(kinds) != n:
+        raise ValueError("supply poses and kinds must have the same length")
     sup = cfg["workspace"]["supply"]
     c = np.array(sup["center"], float)
     hx, hy = sup["size"][0] / 2 - 0.035, sup["size"][1] / 2 - 0.035
@@ -28,10 +30,11 @@ def random_supply(cfg: Config, n: int, seed: int = 0, orients: list[str] | None 
     for k, p in enumerate(pts):
         orient = orients[k] if orients else "upright"
         yaw = rng.uniform(-np.pi, np.pi)
+        dims = cfg.dims_for(kinds[k] if kinds is not None else cfg.default_kind)
         if plane is None:
-            out.append(g.block_pose(orient, yaw, c + R @ p, cfg.table_z, cfg.dims))
+            out.append(g.block_pose(orient, yaw, c + R @ p, cfg.table_z, dims))
         else:
-            out.append(g.block_pose_on(plane.frame(c + R @ p, yaw), orient, cfg.dims))
+            out.append(g.block_pose_on(plane.frame(c + R @ p, yaw), orient, dims))
     return out
 
 
@@ -52,15 +55,21 @@ def true_build_frame(cfg: Config, plane=None) -> np.ndarray:
     return plane.frame(b["center"], np.radians(b["yaw_deg"]))
 
 
-def placement_errors(targets: list[np.ndarray], actual: list[np.ndarray]) -> list[dict]:
+def placement_errors(targets: list[np.ndarray], actual: list[np.ndarray],
+                     target_kinds=None, actual_kinds=None) -> list[dict]:
     """Match every target pose with the closest physical block (ground truth) and report the error."""
+    if (target_kinds is None) != (actual_kinds is None):
+        raise ValueError("supply and target material lists must be provided together")
+    if target_kinds is not None and (len(target_kinds) != len(targets) or len(actual_kinds) != len(actual)):
+        raise ValueError("each physical and target pose needs a material")
     out = []
     free = list(range(len(actual)))
     for k, Tt in enumerate(targets):
-        if not free:
+        candidates = free if target_kinds is None else [i for i in free if actual_kinds[i] == target_kinds[k]]
+        if not candidates:
             out.append({"block": k, "pos_mm": None, "ang_deg": None, "ok": False})
             continue
-        j = min(free, key=lambda j: np.linalg.norm(actual[j][:3, 3] - Tt[:3, 3]))
+        j = min(candidates, key=lambda j: np.linalg.norm(actual[j][:3, 3] - Tt[:3, 3]))
         free.remove(j)
         Ta = actual[j]
         pos = float(np.linalg.norm(Ta[:3, 3] - Tt[:3, 3]))
@@ -68,3 +77,24 @@ def placement_errors(targets: list[np.ndarray], actual: list[np.ndarray]) -> lis
         out.append({"block": k, "pos_mm": pos * 1000, "ang_deg": float(np.degrees(ang)),
                     "ok": bool(pos < 0.006 and ang < np.radians(8))})
     return out
+
+
+def supply_kinds(cfg: Config, count: int, seed: int, required=()) -> list[str]:
+    """Fill a simulated tray from the available stock, reserving each requested target material first."""
+    required = [kind or cfg.default_kind for kind in required]
+    if len(required) > count:
+        raise ValueError(f"structure needs {len(required)} blocks but the supply has {count}")
+    remaining = dict(cfg.inventory)
+    for kind in required:
+        if remaining.get(kind, 0) <= 0:
+            raise ValueError(f"not enough {kind} blocks in the inventory")
+        remaining[kind] -= 1
+    stock = [kind for kind, n in remaining.items() for _ in range(n)]
+    extra = count - len(required)
+    if extra > len(stock) or count < 0:
+        raise ValueError(f"supply count must be between 0 and {sum(cfg.inventory.values())}")
+    rng = np.random.default_rng(seed)
+    rng.shuffle(stock)
+    kinds = required + stock[:extra]
+    rng.shuffle(kinds)
+    return kinds

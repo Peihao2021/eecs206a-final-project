@@ -14,7 +14,9 @@ moves, so an infeasible candidate is discarded without touching anything.
 from __future__ import annotations
 
 import time
+from collections import Counter
 from dataclasses import dataclass, field
+from typing import Callable
 
 import numpy as np
 
@@ -31,6 +33,10 @@ from .world import GripperWorld, PlanningWorld
 
 class TaskError(Exception):
     pass
+
+
+class UncertainPlacement(TaskError):
+    """The occupied slot cannot be re-grasped safely from the available images."""
 
 
 class GraspError(TaskError):
@@ -75,10 +81,13 @@ class SupplyBlock:
     used: bool = False
     failed: int = 0
     refined: bool = False         # pose comes from a close-up look (not only from the overview scan)
+    kind: str | None = None
+    support_slots: tuple[int, ...] = ()   # original supports of a displaced upper-storey block
 
 
 # no collision checks: for the last millimetres of a move that is meant to end in contact
 FREE = dict(clearance=-1.0, finger_clearance=-1.0, held_clearance=-1.0, held_table=False)
+SpeedCap = float | Callable[[np.ndarray], np.ndarray]
 
 
 @dataclass
@@ -95,7 +104,9 @@ class Action:
     miss: str = ""                # what to log if nothing was felt
     backoff: float = 0.0          # lift this much after the contact
     check: bool = False           # 'grip': afterwards ask the gripper whether it really holds something
-    tcp_v: float | None = None    # TCP speed cap if the move has to be re-planned from where the arm really is
+    tcp_v: SpeedCap | None = None
+    checks: dict | None = None    # collision limits for a retreat re-planned after guarded contact
+    world_state: tuple | None = None   # held block geometry during a lift re-planned after contact
 
 
 @dataclass
@@ -107,10 +118,12 @@ class Report:
     robot_time: float = 0.0
     verify: dict | None = None
     placement: list | None = None     # sim only: ground-truth placement errors
+    final_repairs: list[int] = field(default_factory=list)
 
     def to_json(self) -> dict:
         return {"ok": self.ok, "error": self.error, "steps": self.steps, "duration": self.duration,
-                "robot_time": self.robot_time, "verify": self.verify, "placement": self.placement}
+                "robot_time": self.robot_time, "verify": self.verify, "placement": self.placement,
+                "final_repairs": self.final_repairs}
 
 
 class Executor:
@@ -120,8 +133,9 @@ class Executor:
         self.log = log
         self.on_event = on_event or (lambda e: None)
         self.verify_each = verify
-        self.world = PlanningWorld(cfg, max(cfg["block"]["max_count"] + 6, 16))
-        self.gw = GripperWorld(cfg, max(cfg["block"]["max_count"] + 6, 16))
+        slots = max(sum(cfg.inventory.values()) + 6, 16)
+        self.world = PlanningWorld(cfg, slots)
+        self.gw = GripperWorld(cfg, slots)
         self.ur = self.world.ur
         self.mo = cfg["motion"]
         self.open_w = cfg["gripper"]["open_width"]
@@ -129,20 +143,21 @@ class Executor:
         self.table: pc.Plane | None = None            # table plane fitted in the supply area
         self.table_build: pc.Plane | None = None      # ... and in the build area (they differ by mm)
         self.supply: list[SupplyBlock] = []
+        self._unidentified: set[int] = set()
         self.slot_of: dict[int, int] = {}          # structure block id -> world slot
         self.shift: dict[int, np.ndarray] = {}     # structure block id -> deliberate offset from its design pose
         self.supply_dirty = False                  # set when a neighbour in the supply area may have been nudged
         self.refine_on = bool(cfg["perception"].get("refine_before_pick", True))
-        self._refine_miss = 0
         self._side_ok: set[int] = set()            # supply blocks that can be taken with a side grasp
-        self._side_left = 0                        # 'side' steps still to do (those blocks are kept for them)
+        self._side_left: Counter = Counter()
         self._guard_on: bool | None = None         # wrist force available -> blocks are set down by feel
         self._build_view = None                    # (frame, T_base_cam, detections) of the last look at the build area
-        self.release_bias = np.zeros(2)            # mean offset (TCP x, y) blocks get when the fingers let go [m]
-        self._bias_n = 0
+        self.release_bias: dict[tuple, np.ndarray] = {}   # offset (TCP x,y) by material and grasp family
         self._bias_used = np.zeros(2)
         self._bias_on = True
         self._last_place: dict | None = None
+        self._latest_verification: dict | None = None
+        self._camera_half_fov: np.ndarray | None = None
         self.contacts: list[float] = []            # where the support was felt, relative to the expected height [m]
         self._pick_fc = 0.006
         self.T_base_build = cfg.T_base_build
@@ -189,9 +204,14 @@ class Executor:
             return self.mo["tcp_speed_carry"] * float(np.clip(self.speed / 0.5, 0.3, 2.0))
         return None
 
-    def _traj(self, path, fine: bool = False, carry: bool = False, label: str = "", tcp_v: float | None = None) -> P.Trajectory:
+    def _traj(self, path, fine: bool = False, carry: bool = False, label: str = "", tcp_v: SpeedCap | None = None) -> P.Trajectory:
         tcp_v = self._tcp_v(fine, carry) if tcp_v is None else tcp_v
         return P.retime(path, self.vmax, self.amax, tcp_vmax=tcp_v, fk=self.world.fk, label=label)
+
+    def _exit_speed(self, clear_z: float) -> SpeedCap:
+        """Stay slow while fingertips or the held block are among obstacles; ramp up only above them."""
+        fine, carry = self._tcp_v(fine=True), self._tcp_v(carry=True)
+        return lambda xyz: fine + (carry - fine) * np.clip((xyz[:, 2] - clear_z) / 0.020, 0, 1)
 
     def _holding(self) -> bool | None:
         """Ask the gripper whether something is between its fingers (None: it cannot tell)."""
@@ -241,13 +261,14 @@ class Executor:
                 err = e
         raise err
 
-    def _from_here(self, tr: P.Trajectory, tcp_v: float | None) -> P.Trajectory:
+    def _from_here(self, tr: P.Trajectory, tcp_v: SpeedCap | None, checks: dict | None = None) -> P.Trajectory:
         """``tr`` re-planned as a straight TCP line from where the arm really is to the planned end pose
         (after a contact the arm stands a few mm away from where the plan continues)."""
         q = self.q()
         if np.abs(q - tr.q[0]).max() < 1e-4:
             return tr
-        path = P.plan_cartesian(self.world, q, self.world.fk(tr.q[-1]), step=0.002, **dict(FREE, opening=self.opening))
+        limits = dict(FREE, opening=self.opening) if checks is None else checks
+        path = P.plan_cartesian(self.world, q, self.world.fk(tr.q[-1]), step=0.002, **limits)
         return P.retime(path, self.vmax, self.amax, tcp_vmax=self._tcp_v(fine=True) if tcp_v is None else tcp_v,
                         fk=self.world.fk, label=tr.label)
 
@@ -271,7 +292,13 @@ class Executor:
                 guarded = a.kind == "touch" and self._guard()
                 tr = a.traj if (a.kind == "traj" or guarded or a.alt is None) else a.alt
                 if off:
-                    tr = self._from_here(tr, a.tcp_v)
+                    snapshot = self._snapshot()
+                    try:
+                        if a.world_state is not None:
+                            self._restore(a.world_state)
+                        tr = self._from_here(tr, a.tcp_v, a.checks)
+                    finally:
+                        self._restore(snapshot)
                     off = False
                 if not guarded:
                     self.bk.execute(tr)
@@ -370,18 +397,83 @@ class Executor:
     def look(self, center_xy, height: float, long_axis: float | None = None, label: str = "look"):
         q, _ = self.look_q(center_xy, height, long_axis)
         self.move_joint(q, label)
-        self.bk.wait(self.mo["settle"])
+        if self.mo.get("adaptive_camera_settle", True):
+            self.bk.settle_for_camera(self.mo["settle"])
+        else:
+            self.bk.wait(self.mo["settle"])
         frame = self.bk.capture()
+        h, w = frame.depth.shape
+        self._camera_half_fov = np.array([
+            min(frame.K[0, 2], w - frame.K[0, 2]) / frame.K[0, 0],
+            min(frame.K[1, 2], h - frame.K[1, 2]) / frame.K[1, 1],
+        ])
         return frame, self.T_base_cam(frame.q)
 
     # ------------------------------------------------------------------ scanning
+    def _reobserve_supply(self, dets: list[pc.Detection], rejected: list[dict]):
+        """Acquire one closer depth view of an isolated, plausible but ambiguous outline."""
+        for slot in self._unidentified:
+            self.world.set_block(slot, None)
+        self._unidentified.clear()
+        if not rejected:
+            return
+        pending = []
+        for item in rejected:
+            if not item.get("reobserve"):
+                continue
+            slot = self._free_slot()
+            if slot is None:
+                break
+            xy = np.array([item["x"], item["y"]])
+            # Use the observed outline as an obstacle until the closer image identifies it. A
+            # bounding volume does not enter stock counts or become available for a pick.
+            size = np.array([*(np.array(item["size_mm"]) / 1000), item["height"]]) + 0.006
+            T = self.table.frame(xy, item["yaw"])
+            T[:3, 3] += T[:3, 2] * size[2] / 2
+            self.world.set_observed_obstacle(slot, T, size)
+            self._unidentified.add(slot)
+            # The top might have been split from a neighbour. Look only at separated components.
+            neighbours = [(d.xy, np.linalg.norm(d.size) / 2) for d in dets]
+            neighbours += [(np.array([r["x"], r["y"]]), np.linalg.norm(r["size_mm"]) / 2000)
+                           for r in rejected if r is not item]
+            radius = np.linalg.norm(size[:2]) / 2 + 0.006
+            if all(np.linalg.norm(xy - centre) > radius + r for centre, r in neighbours):
+                pending.append((slot, xy, item))
+        limit = min(3, max(0, sum(self.cfg.inventory.values()) - len(dets)))
+        for slot, xy, item in pending[:limit]:
+            try:
+                frame, Tbc = self.look(xy, self.cfg["perception"]["refine_height"], None, "identify supply block")
+            except (TaskError, P.PlanError) as e:
+                self.log(f"  close-up of ambiguous stock unavailable: {e}")
+                continue
+            roi = xy + np.array([[-0.06, -0.06], [0.06, -0.06], [0.06, 0.06], [-0.06, 0.06]])
+            observed, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=roi)
+            allowed = {(h["kind"], h["orient"]) for h in item["candidates"]}
+            near = [d for d in observed if np.linalg.norm(d.xy - xy) <= 0.012]
+            self.bk.show_debug(dbg, 1.2)
+            self.emit(type="detect", image=dbg, detections=[d.to_json() for d in observed], warnings=info["warnings"])
+            if len(near) != 1 or (near[0].kind, near[0].orient) not in allowed:
+                continue
+            d = near[0]
+            if not _inside(self.cfg.supply_polygon(), d.xy) or any(np.linalg.norm(d.xy - old.xy) <= 0.018 for old in dets):
+                continue
+            self.world.set_block(slot, d.T, d.kind)
+            self._unidentified.remove(slot)
+            self.supply.append(SupplyBlock(slot, d.orient, d.T, kind=d.kind))
+            dets.append(d)
+            self.log(f"  close-up confirmed another {d.kind} {d.orient} supply block")
+
     def scan(self, need: int = 0, check_build: bool = True) -> list[pc.Detection]:
         ws = self.cfg["workspace"]
+        self._build_view = None
+        self.slot_of.clear()
+        self.shift.clear()
+        self.supply_dirty = False
         sup = ws["supply"]
         long_axis = np.radians(sup.get("yaw_deg", 0.0)) + (0.0 if sup["size"][0] >= sup["size"][1] else np.pi / 2)
         self.table_build = None
         self.note("Scanning the supply area", "wrist RGB-D -> height map -> block poses")
-        frame, Tbc = self.look(sup["center"], ws["observe_height"], long_axis, "scan supply")
+        frame, Tbc = self.look(sup["center"], self.cfg.supply_observe_height, long_axis, "scan supply")
         dets, dbg, table, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=self.cfg.supply_polygon())
         pc.draw_polygon(dbg, self.cfg.supply_polygon(), table.z_at(sup["center"]) if table else self.cfg.table_z,
                         Tbc, frame.K, (90, 160, 255), 1, "supply")
@@ -403,9 +495,11 @@ class Executor:
             dets = sorted(dets, key=lambda d: -d.score)[:self.world.n_blocks]
         self.supply = []
         self.world.clear_blocks()
+        self._unidentified.clear()
         for k, dt in enumerate(dets):
-            self.supply.append(SupplyBlock(k, dt.orient, dt.T))
-            self.world.set_block(k, dt.T)
+            self.supply.append(SupplyBlock(k, dt.orient, dt.T, kind=dt.kind))
+            self.world.set_block(k, dt.T, dt.kind)
+        self._reobserve_supply(dets, rej)
         n_up = sum(d.orient == "upright" for d in dets)
         self.log(f"found {len(dets)} blocks in the supply area ({n_up} upright); table z = "
                  f"{table.z_at(sup['center']) * 1000:.1f} mm, tilt {table.tilt_deg:.2f} deg")
@@ -434,7 +528,7 @@ class Executor:
         sup = ws["supply"]
         long_axis = np.radians(sup.get("yaw_deg", 0.0)) + (0.0 if sup["size"][0] >= sup["size"][1] else np.pi / 2)
         self.note(self._label, "re-scanning the supply area")
-        frame, Tbc = self.look(sup["center"], ws["observe_height"], long_axis, "re-scan supply")
+        frame, Tbc = self.look(sup["center"], self.cfg.supply_observe_height, long_axis, "re-scan supply")
         dets, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=self.cfg.supply_polygon(), table=self.table)
         self.bk.show_debug(dbg, 1.5)
         self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
@@ -443,18 +537,22 @@ class Executor:
         free = list(dets)
         moved = 0
         for sb in mine:
-            if not free:
+            same = [d for d in free if d.kind == sb.kind]
+            if not same:
                 self.world.set_block(sb.idx, None)
                 self.supply.remove(sb)
                 continue
-            dt = min(free, key=lambda d: np.linalg.norm(d.xy - sb.T[:2, 3]))
+            dt = min(same, key=lambda d: np.linalg.norm(d.xy - sb.T[:2, 3]))
             dist = float(np.linalg.norm(dt.xy - sb.T[:2, 3]))
             if dist > 0.05:
                 self.world.set_block(sb.idx, None)       # gone from where we left it
                 self.supply.remove(sb)
                 continue
             free.remove(dt)
-            moved += dist > 0.004 or dt.orient != sb.orient
+            changed = dist > 0.004 or dt.orient != sb.orient
+            moved += changed
+            if changed:
+                sb.refined = False
             sb.orient, sb.T = dt.orient, dt.T
             self.world.set_block(sb.idx, dt.T)
         for dt in free:                                   # blocks we did not know about (or that moved far)
@@ -462,8 +560,9 @@ class Executor:
             slot = next((k for k in range(self.world.n_blocks) if k not in taken), None)
             if slot is None:
                 break
-            self.supply.append(SupplyBlock(slot, dt.orient, dt.T))
-            self.world.set_block(slot, dt.T)
+            self.supply.append(SupplyBlock(slot, dt.orient, dt.T, kind=dt.kind))
+            self.world.set_block(slot, dt.T, dt.kind)
+        self._reobserve_supply(dets, info.get("rejected", []))
         self.supply_dirty = False
         if moved:
             self.log(f"  supply re-scan: {moved} block(s) were not where they had been left")
@@ -472,36 +571,33 @@ class Executor:
         """Close-up look at one supply block right before it is picked.  The block then sits in the
         image centre, where calibration errors (hand-eye rotation, depth scale, lens) matter least, it
         is seen from a pose next to the pick pose, and the picture is fresh.  Neighbours in view are
-        updated too.  Returns False (and keeps the overview pose) if the block is not seen."""
-        sb.refined = True
+        updated too. A failed close-up makes this candidate ineligible until a fresh overview."""
         c = sb.T[:2, 3].copy()
         self.bk.annotate(self._label, "close-up look at the block")
-        try:
-            frame, Tbc = self.look(c, self.cfg["perception"]["refine_height"], None, "close-up")
-        except (TaskError, P.PlanError) as e:
-            self.log(f"  no close-up look at supply #{sb.idx} ({e}) - using the overview pose")
-            return False
         r = 0.07
         roi = np.array([c + v for v in ((-r, -r), (r, -r), (r, r), (-r, r))])
-        dets, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=roi)
-        self.bk.show_debug(dbg, 1.2)
-        self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
         others = [o for o in self.supply if o is not sb and not o.used]
-        mine = [d for d in dets if d.orient == sb.orient and np.linalg.norm(d.xy - c) < 0.03
-                and not any(np.linalg.norm(d.xy - o.T[:2, 3]) < np.linalg.norm(d.xy - c) for o in others)]
-        if not mine:
-            self._refine_miss += 1
-            why = "; ".join(f"{x['why']} blob {x['size_mm'][0]:.0f}x{x['size_mm'][1]:.0f} mm" for x in info.get("rejected", [])[:2])
-            self.log(f"  close-up: supply #{sb.idx} not recognised{' (' + why + ')' if why else ''} - using the overview pose")
-            if self._refine_miss >= 2 and self.refine_on:
-                self.refine_on = False
-                self.log("  close-up looks keep failing - switching them off for this run")
+        for dz in (0.0, 0.045):
+            try:
+                frame, Tbc = self.look(c, self.cfg["perception"]["refine_height"] + dz, None, "close-up")
+            except (TaskError, P.PlanError):
+                continue
+            dets, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=roi)
+            self.bk.show_debug(dbg, 1.2)
+            self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
+            mine = [d for d in dets if d.kind == sb.kind and d.orient == sb.orient and np.linalg.norm(d.xy - c) < 0.03
+                    and not any(np.linalg.norm(d.xy - o.T[:2, 3]) < np.linalg.norm(d.xy - c) for o in others)]
+            if mine:
+                break
+        else:
+            sb.failed += 1
+            self.log(f"  close-up: could not confirm supply #{sb.idx} ({sb.kind} {sb.orient}) in two views")
             return False
-        self._refine_miss = 0
+        sb.refined = True
         dt = min(mine, key=lambda d: np.linalg.norm(d.xy - c))
 
         def adopt(o: SupplyBlock, d: pc.Detection):
-            o.T = g.block_pose_on(self.plane_at(d.xy).frame(d.xy, d.yaw), o.orient, self.cfg.dims)
+            o.T = g.block_pose_on(self.plane_at(d.xy).frame(d.xy, d.yaw), o.orient, self.cfg.dims_for(o.kind))
             self.world.set_block(o.idx, o.T)
 
         shift = float(np.linalg.norm(dt.xy - c))
@@ -509,7 +605,8 @@ class Executor:
         for d in dets:                                   # neighbours seen in the same picture
             if d is dt:
                 continue
-            near = [o for o in others if o.orient == d.orient and not o.refined and np.linalg.norm(d.xy - o.T[:2, 3]) < 0.012]
+            near = [o for o in others if o.kind == d.kind and o.orient == d.orient and not o.refined
+                    and np.linalg.norm(d.xy - o.T[:2, 3]) < 0.012]
             if near:
                 adopt(min(near, key=lambda o: np.linalg.norm(d.xy - o.T[:2, 3])), d)
         if shift > 0.0015:
@@ -537,10 +634,10 @@ class Executor:
         self.gw.set_table(n, d)
 
     # ------------------------------------------------------------------ pick & place cycle
-    def _held_span(self, T_tcp_block: np.ndarray, T_tcp: np.ndarray) -> tuple[float, float]:
+    def _held_span(self, T_tcp_block: np.ndarray, T_tcp: np.ndarray, kind: str | None) -> tuple[float, float]:
         """(lowest, highest) world z of the held block when the TCP is at T_tcp."""
         Tb = T_tcp @ T_tcp_block
-        ext = np.abs(Tb[:3, :3]) @ (self.cfg.dims / 2)
+        ext = np.abs(Tb[:3, :3]) @ (self.cfg.dims_for(kind) / 2)
         return float(Tb[2, 3] - ext[2]), float(Tb[2, 3] + ext[2])
 
     def _scene_top(self, exclude: int | None = None) -> float:
@@ -549,17 +646,24 @@ class Executor:
         for i, T in self.world.block_T.items():
             if i == exclude:
                 continue
-            top = max(top, float(T[2, 3] + (np.abs(T[:3, :3]) @ (self.cfg.dims / 2))[2] - self.z_table(T[:2, 3])))
+            half = self.world.block_dims(i) / 2
+            top = max(top, float(T[2, 3] + (np.abs(T[:3, :3]) @ half)[2] - self.z_table(T[:2, 3])))
         return top
 
     def touch_shift(self, step: A.Step) -> np.ndarray:
-        """Where a block that touches already placed neighbours in the design really goes: a small gap
-        (``touch_gap``) away from each of them - measured from where THEY really went, so that gaps add
-        up along a row instead of cancelling."""
+        """Leave a positive gap to measured neighbours without accumulating unnecessary error along a row."""
         disp = np.zeros(3)
         gap = self.mo["touch_gap"]
+        if not step.touch:
+            return disp
+        axes = 1 if all(abs(a @ step.touch[0][0]) > 0.99 for a, _ in step.touch) else 2
+        budget = 0.75 * self.mo["check_tol"] / np.sqrt(axes)
         for a, j in step.touch:
-            need = gap + max(0.0, float(self.shift.get(j, np.zeros(3)) @ a))
+            occupied = max(0.0, float(self.shift.get(j, np.zeros(3)) @ a))
+            # Keep at least 1.5 mm (or the configured gap if smaller). The collision checker still
+            # validates the complete descent, lateral slide and retreat against the measured poses.
+            margin = max(min(gap, 0.0015), min(gap, budget - occupied))
+            need = occupied + margin
             disp += a * max(0.0, need - float(disp @ a))
         return disp
 
@@ -591,14 +695,16 @@ class Executor:
         T_pick = sb.T @ grasp.T_block_tcp
         up = np.array([0, 0, 1.0])
         tz = self.z_table(sb.T[:2, 3])
+        dims = self.cfg.dims_for(sb.kind)
+        source_supports = sb.support_slots
         kw_pick = self._kw(opening=self.open_w, ignore=(i,), finger_clearance=pick_fc, clearance=0.003,
-                           soft=("table",), soft_clearance=0.0008)
+                           soft=("table",) + source_supports, soft_clearance=0.0008)
         # --- approach
         T_pre = T_pick.copy()
         if grasp.kind == "side":
             T_pre[:3, 3] -= T_pick[:3, 2] * 0.09
         else:
-            top = sb.T[2, 3] + (np.abs(sb.T[:3, :3]) @ (self.cfg.dims / 2))[2]
+            top = sb.T[2, 3] + (np.abs(sb.T[:3, :3]) @ (dims / 2))[2]
             T_pre[2, 3] = top + mo["pregrasp_up"]
         with _stage("pick"):
             q_grasp = self._ik_free(T_pick, q0, **kw_pick)
@@ -630,21 +736,25 @@ class Executor:
         w.block_T.pop(i, None)
         # --- lift: clear the neighbours in the supply area
         kw_hold = dict(opening=grasp.width, held_table=False, held_clearance=min(pick_fc, 0.002), ignore=(i,),
-                       clearance=0.003, finger_clearance=pick_fc, soft=("table",), soft_clearance=0.0008)
-        lo, _ = self._held_span(grasp.T_tcp_block, T_pick)
-        dz = max(mo["lift"], (self.cfg.dims[0] + mo["carry_clearance"] + 0.012) - (lo - tz))
+                       clearance=0.003, finger_clearance=pick_fc, soft=("table",) + source_supports,
+                       held_ignore=source_supports, soft_clearance=0.0008)
+        lo, _ = self._held_span(grasp.T_tcp_block, T_pick, sb.kind)
+        dz = max(mo["lift"], (dims[0] + mo["carry_clearance"] + 0.012) - (lo - tz))
         T_lift = T_pick.copy()
         T_lift[:3, 3] += up * dz
         with _stage("lift"):
             path = P.plan_cartesian(w, q, T_lift, **kw_hold)
-        acts.append(Action("traj", self._traj(path, fine=True, label="lift")))
+        lift_speed = self._exit_speed(tz + self._scene_top(exclude=i) + mo["clearance"] + T_pick[2, 3] - lo)
+        acts.append(Action("traj", self._traj(path, tcp_v=lift_speed, label="lift"), tcp_v=lift_speed,
+                           checks=kw_hold, world_state=self._snapshot() if guard and grasp.kind == "flat" else None))
         q = path[-1]
         # --- transfer above the slot (offset sideways if the block will touch a neighbour)
         sliding = slide is not None and np.linalg.norm(slide) > 0.5
         # blocks get a (learned) offset when the fingers let go, e.g. because one pad sticks: aim against it
         self._bias_used = np.zeros(2)
-        if self._bias_on and not sliding and grasp.tilt == 0 and self._bias_n > 0 and self.mo.get("learn_release", True):
-            self._bias_used = self.release_bias.copy()
+        bias = self.release_bias.get((sb.kind, grasp.kind))
+        if self._bias_on and not sliding and bias is not None and self.mo.get("learn_release", True):
+            self._bias_used = bias.copy()
             T_place = T_place.copy()
             T_place[:3, 3] -= T_place[:3, :3] @ np.array([self._bias_used[0], self._bias_used[1], 0.0])
         T_set = T_place.copy()
@@ -657,7 +767,7 @@ class Executor:
             T_target[:3, 3] += disp                                # ... and that is where we believe it is
             T_set = T_place.copy()
             T_set[:3, 3] += slide * A.SLIDE + up * mo["slide_height"]
-        lo_p, _ = self._held_span(grasp.T_tcp_block, T_place)
+        lo_p, _ = self._held_span(grasp.T_tcp_block, T_place, sb.kind)
         cc = mo["carry_clearance"]
         hover = max(0.045, (self._scene_top(exclude=i) + cc + 0.02) - (lo_p - self.z_table(T_target[:2, 3])))
         T_hover = T_set.copy()
@@ -723,7 +833,9 @@ class Executor:
                       soft_clearance=0.0008, finger_clearance=pfc, clearance=0.003)
         with _stage("retreat"):
             path = P.plan_cartesian(w, q, T_out, **kw_out)
-        acts.append(Action("traj", self._traj(path, fine=True, label="retreat")))
+        retreat_speed = self._exit_speed(self.z_table(T_target[:2, 3]) + self._scene_top() + mo["clearance"])
+        acts.append(Action("traj", self._traj(path, tcp_v=retreat_speed, label="retreat"),
+                           tcp_v=retreat_speed, checks=kw_out))
         return acts, path[-1]
 
     def _snapshot(self):
@@ -739,9 +851,9 @@ class Executor:
         self.world.held = held
         self.opening = opening
 
-    def _side_capable(self, sb: SupplyBlock) -> bool:
-        """Can this upright supply block be taken with a side grasp (reach and room for the tilted gripper)?"""
-        for gr in G.grasps_for_target(self.cfg, "side"):
+    def _side_capable(self, sb: SupplyBlock, steps: list[A.Step]) -> bool:
+        """Reserve only blocks pickable with a side grasp that actually fits a remaining target."""
+        for gr in (opt[0] for step in steps if step.orient == "side" and step.kind == sb.kind for opt in step.options):
             if not G.pick_ok(sb.T, gr):
                 continue
             T_pick = sb.T @ gr.T_block_tcp
@@ -755,49 +867,68 @@ class Executor:
 
     def _keep(self, sb: SupplyBlock) -> bool:
         """Is this block better left alone for now (it is one of the few a later 'side' step can use)?"""
-        return self._side_left > 0 and sb.idx in self._side_ok
+        return self._side_left[sb.kind] > 0 and sb.idx in self._side_ok
 
     def _isolation(self, sb: SupplyBlock) -> float:
         d = [np.linalg.norm(o.T[:2, 3] - sb.T[:2, 3]) for o in self.supply if o is not sb and not o.used]
         return min(d) if d else 1.0
 
-    def _place_options(self, step: A.Step) -> list[tuple[G.Grasp, np.ndarray, float]]:
+    def _place_options(self, step: A.Step, supply_orient: str | None = None) -> list[tuple[G.Grasp, np.ndarray, float]]:
         """(grasp, place pose raised by the release height, finger clearance class) candidates."""
         out = []
-        for gr, T, fc in step.options:
+        choices = step.options
+        if step.orient == "side" and supply_orient == "side":
+            # Re-grasp a side block from above (a side grasp of an upright block cannot lift it).
+            choices = [(gr, T, 0.003) for gr in G.edge_grasps(self.cfg.for_kind(step.kind))
+                       for T in G.place_poses(step.T_target, gr)]
+        for gr, T, fc in choices:
             Tp = T.copy()
             Tp[2, 3] += self.mo["place_drop"]
             out.append((gr, Tp, fc))
         return out
 
-    def do_pick_place(self, step: A.Step, sb_filter: str, label: str) -> SupplyBlock:
+    def do_pick_place(self, step: A.Step, sb_filter: str, label: str, source_slot: int | None = None) -> SupplyBlock:
         """Find a feasible (supply block, grasp, place pose), take a close-up look at that block, plan
         again with the refined pose and execute the whole cycle."""
         supports = tuple(self.slot_of[s] for s in step.supports)
         on_table = not step.supports
-        opts = self._place_options(step)
+        opts = self._place_options(step, sb_filter)
         disp = self.touch_shift(step)
         last = "no candidates"
-        for _ in range(5):
-            cands = [s for s in self.supply if not s.used and s.orient == sb_filter]
+        missed = set()
+        for _ in range(len(self.supply) + 1):
+            cands = [s for s in self.supply if not s.used and s.orient == sb_filter and s.kind == step.kind
+                     and s.idx not in missed and (source_slot is None or s.idx == source_slot)]
             if not cands:
-                raise TaskError(f"no {sb_filter} block left in the supply area for block {step.block}")
+                raise TaskError(f"no confirmed {step.kind} {sb_filter} block available for block {step.block}")
             bpoly = self.cfg.build_polygon(0.03)
             stray = {s.idx for s in cands if _inside(bpoly, s.T[:2, 3])}        # standing in the build area: use it first
-            if step.orient == "side":
-                cands.sort(key=lambda s: (s.failed, s.idx not in stray, s.idx not in self._side_ok, not s.refined, self._isolation(s)))
-            else:
-                cands.sort(key=lambda s: (s.failed, s.idx not in stray, self._keep(s), not s.refined, self._isolation(s)))
+            # Clear the more crowded upright stock first. This preserves open approaches for the
+            # sideways wrist later; used/failed candidates and displaced blocks take priority.
+            cands.sort(key=lambda s: (s.idx not in stray, s.failed, s.idx not in self._side_ok if step.orient == "side" else self._keep(s),
+                                      not s.refined, self._isolation(s)))
             q0 = self.q()
             t0 = time.time()
             look_at = None
             # first pass: only picks that keep the fingers well away from the neighbours in the supply area
             passes = [(True, (0.006,)), (True, (0.003, 0.0015))]
-            if self._bias_n and np.linalg.norm(self.release_bias) > 0.0005:
+            if self.release_bias:
                 passes += [(False, (0.006, 0.003, 0.0015))]          # last resort: without the release compensation
             for self._bias_on, levels in passes:
                 for sb in cands:
                     for gr, T_place, fc in opts:
+                        if self.refine_on and not sb.refined:
+                            # Only pre-screen the pick. The complete collision-checked cycle needs the fresh pose.
+                            if not G.pick_ok(sb.T, gr):
+                                continue
+                            try:
+                                self._ik_free(sb.T @ gr.T_block_tcp, q0, opening=self.open_w, ignore=(sb.idx,),
+                                              clearance=0.003, finger_clearance=min(levels), soft=("table",))
+                            except P.PlanError as e:
+                                last = str(e)
+                                continue
+                            look_at = sb
+                            break
                         snap = self._snapshot()
                         try:
                             acts, _ = self.plan_cycle(q0, sb, gr, T_place, step.T_target, supports, on_table, step.slide,
@@ -807,10 +938,6 @@ class Executor:
                                 last = str(e)
                             self._restore(snap)
                             continue
-                        if self.refine_on and not sb.refined:
-                            self._restore(snap)
-                            look_at = sb
-                            break
                         tight = self._pick_fc < 0.006
                         self.log(f"  plan: supply #{sb.idx} with grasp '{gr.kind}'"
                                  + (f" tilt {gr.params['tilt_deg']:.0f} deg" if gr.kind == "side" else "")
@@ -823,8 +950,10 @@ class Executor:
                             self._restore(snap)            # belief as before this cycle; the caller looks again
                             raise
                         self._last_place = {"R": T_place[:3, :3].copy(), "bias": self._bias_used.copy(),
-                                            "learn": bool(on_table and gr.tilt == 0 and not np.linalg.norm(step.slide) > 0.5)}
+                                            "key": (sb.kind, gr.kind),
+                                            "learn": self.mo.get("learn_release", True) and not np.linalg.norm(step.slide) > 0.5}
                         sb.used = True
+                        sb.support_slots = ()
                         sb.T = step.T_target.copy()
                         sb.T[:3, 3] += disp
                         self.slot_of[step.block] = sb.idx
@@ -838,15 +967,16 @@ class Executor:
                     break
             if look_at is None:
                 break
-            self.refine(look_at)
+            if not self.refine(look_at):
+                missed.add(look_at.idx)
         raise TaskError(f"no feasible pick-and-place for block {step.block} ({label}): {last}")
 
     # ------------------------------------------------------------------ knock-down
-    def _corridor_clear(self, c: np.ndarray, d: np.ndarray, skip: int, margin: float = 0.010) -> bool:
+    def _corridor_clear(self, c: np.ndarray, d: np.ndarray, skip: int, kind: str, margin: float = 0.010) -> bool:
         """Room for a knock-down of an upright block at ``c`` falling along ``d``:
         behind it the closed fingers need space, in front the block lands flat, and around the landing
         zone the fully opened fingers must later fit on both sides of it."""
-        L, W, T = self.cfg.dims
+        L, W, T = self.cfg.dims_for(kind)
         gr = self.cfg["gripper"]
         back = T / 2 + self.mo["push_standoff"] + 2 * gr["finger_thickness"] + self.closed_w + margin
         front = T / 2 + L + margin + 0.008
@@ -856,7 +986,9 @@ class Executor:
         for i, Tb in self.world.block_T.items():
             if i == skip:
                 continue
-            r = 0.0145 if g.classify_block_R(Tb[:3, :3])[0] == "upright" else 0.028
+            dims = self.world.block_dims(i)
+            horizontal_axes = np.argsort(np.abs(Tb[2, :3]))[:2]
+            r = np.linalg.norm(dims[horizontal_axes]) / 2
             v = Tb[:2, 3] - c
             a, b = float(v @ d), float(v @ n)
             if -back - r < a < front + r and abs(b) < half_push + r:
@@ -879,16 +1011,66 @@ class Executor:
         cb, cs = np.array(ws["build"]["center"], float), np.array(ws["supply"]["center"], float)
         u = (cb - cs) / max(np.linalg.norm(cb - cs), 1e-9)
         v = np.array([-u[1], u[0]])
-        s_edge = float((self.cfg.supply_polygon() @ u).max()) + 0.0145      # a supply block may stick out
+        s_edge = float((self.cfg.supply_polygon() @ u).max())
         b_edge = float((self.cfg.build_polygon() @ u).min())
         need = self.open_w + 2 * self.cfg["gripper"]["finger_thickness"] + 0.02
         if b_edge - s_edge < need:
             return None
         return u * (s_edge + b_edge) / 2 + v * float(((cb + cs) / 2) @ v), u, v
 
+    def _staging_sites(self):
+        """Try the shared strip first, then interior patches of the scanned supply rectangle."""
+        primary = self.staging_spot()
+        if primary is not None:
+            xy, u, v = primary
+            # Stay within the table span shared by the calibrated work areas.
+            spans = [p @ v for p in (self.cfg.supply_polygon(), self.cfg.build_polygon())]
+            lo, hi = max(s.min() for s in spans), min(s.max() for s in spans)
+            for off in (0.0, 0.05, -0.05, 0.09, -0.09):
+                pt = xy + off * v
+                if lo <= pt @ v <= hi:
+                    yield pt, u, v
+        sup = self.cfg.supply_polygon()
+        edge = sup[1] - sup[0]
+        u = edge / np.linalg.norm(edge)
+        v = np.array([-u[1], u[0]])
+        for pt in self._free_supply_spots():
+            # Both possible landing positions stay on the calibrated supply surface.
+            if all(_inside(self.cfg.supply_polygon(-0.032), pt + sign * 0.065 * v) for sign in (-1, 1)):
+                yield pt, u, v
+
+    def _staging_surface(self, xy, across, directions):
+        """Confirm continuous, level table in each proposed working corridor using local RGB-D."""
+        try:
+            frame, Tbc = self.look(xy, self.cfg["workspace"]["observe_height"], None, "inspect staging area")
+        except (TaskError, P.PlanError):
+            return []
+        cloud, _ = pc.deproject(frame.depth, frame.K)
+        points = cloud @ Tbc[:3, :3].T + Tbc[:3, 3]
+        plane = self.plane_at(xy)
+        offset = points[:, :2] - xy
+        lateral = offset @ across
+        width = self.open_w / 2 + self.cfg["gripper"]["finger_thickness"] + 0.010
+        clear = []
+        for d in directions:
+            along = offset @ d
+            region = (abs(lateral) < width) & (along > -0.052) & (along < 0.076)
+            heights = plane.height(points[region])
+            # Reject raised objects and gaps in depth coverage, including table edges.
+            if len(heights) < 100:
+                continue
+            args = dict(bins=(12, 18), range=((-width, width), (-0.052, 0.076)))
+            samples = np.histogram2d(lateral[region], along[region], **args)[0]
+            near = abs(heights) < 0.006
+            coverage = np.histogram2d(lateral[region][near], along[region][near], **args)[0]
+            if np.all(coverage >= 3) and np.all(coverage >= 0.80 * samples):
+                clear.append(d)
+        return clear
+
     def plan_knock(self, q0, sb: SupplyBlock, d: np.ndarray) -> tuple[list[Action], np.ndarray]:
         w, mo, gr = self.world, self.mo, self.cfg["gripper"]
-        L, W, T = self.cfg.dims
+        dims = self.cfg.dims_for(sb.kind)
+        L, W, T = dims
         i = sb.idx
         blade = self.closed_w / 2 + gr["finger_thickness"]
         d3 = np.array([d[0], d[1], 0.0])
@@ -917,7 +1099,7 @@ class Executor:
         path = P.plan_cartesian(w, path[-1], T_up, **kw)
         acts.append(Action("traj", self._traj(path, carry=True, label="retreat")))
         acts.append(Action("grip", closed=False))
-        T_pred = g.block_pose_on(plane.frame(c[:2] + d * (L / 2 + T / 2), float(np.arctan2(d[1], d[0]))), "flat", self.cfg.dims)
+        T_pred = g.block_pose_on(plane.frame(c[:2] + d * (L / 2 + T / 2), float(np.arctan2(d[1], d[0]))), "flat", dims)
         return acts, T_pred
 
     def redetect(self, sb: SupplyBlock, T_pred: np.ndarray, origin_xy: np.ndarray) -> bool:
@@ -929,7 +1111,7 @@ class Executor:
         self.bk.show_debug(dbg, 2.0)
         self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
         known = [o.T[:2, 3] for o in self.supply if o is not sb and not o.used]
-        fresh = [d for d in dets if not any(np.linalg.norm(d.xy - k) < 0.012 for k in known)]
+        fresh = [d for d in dets if d.kind == sb.kind and not any(np.linalg.norm(d.xy - k) < 0.012 for k in known)]
         flat = [d for d in fresh if d.orient == "flat" and np.linalg.norm(d.xy - T_pred[:2, 3]) < 0.06]
         if flat:
             dt = min(flat, key=lambda d: np.linalg.norm(d.xy - T_pred[:2, 3]))
@@ -954,7 +1136,7 @@ class Executor:
         snap = self._snapshot()
         try:
             acts, T_pred = self.plan_knock(q0, sb, d)
-            ghost = SupplyBlock(sb.idx, "flat", T_pred)
+            ghost = SupplyBlock(sb.idx, "flat", T_pred, kind=sb.kind)
             self.world.set_block(sb.idx, T_pred)
             last = None
             for gr, T_place, fc in self._place_options(step):
@@ -974,7 +1156,10 @@ class Executor:
         finally:
             self._restore(snap)
         if not execute:
-            return
+            return acts, T_pred
+        return self._execute_knock(sb, acts, T_pred)
+
+    def _execute_knock(self, sb: SupplyBlock, acts: list[Action], T_pred: np.ndarray) -> bool:
         origin = sb.T[:2, 3].copy()
         self.opening = self.closed_w
         self.run_actions(acts)
@@ -985,22 +1170,32 @@ class Executor:
         return self.redetect(sb, T_pred, origin)
 
     def _stage(self, step: A.Step) -> tuple[SupplyBlock, np.ndarray]:
-        """Carry an upright block to the staging spot (still upright), ready to be knocked over there."""
-        spot = self.staging_spot()
-        if spot is None:
-            raise TaskError("no room for a knock-down spot between the supply area and the build plate "
-                            "(leave at least 10 cm of empty table between them)")
-        xy, u, v = spot
+        """Reposition an upright so the complete next pick or knock-down can be planned."""
+        if not any(not b.used and b.orient == "upright" and b.kind == step.kind for b in self.supply):
+            raise TaskError(f"no upright {step.kind} block left to stage")
+        last = "no observed patch with room for the gripper and block"
+        for xy, u, v in self._staging_sites():
+            headings = [(u, v), (v, -u)] if step.orient == "side" else [(u, v)]
+            for heading, transverse in headings:
+                dirs = [d for d in (transverse, -transverse) if self._corridor_clear(xy, d, skip=-1, kind=step.kind)]
+                if dirs:
+                    dirs = self._staging_surface(xy, heading, dirs)
+                if dirs:
+                    try:
+                        return self._stage_at(step, xy, heading, dirs)
+                    except P.PlanError as e:
+                        last = str(e)
+        raise TaskError(f"cannot stage a {step.kind} block for {step.orient} placement: {last}")
+
+    def _stage_at(self, step: A.Step, xy, u, dirs) -> tuple[SupplyBlock, np.ndarray]:
         plane = self.plane_at(xy)
-        T_stage = g.block_pose_on(plane.frame(xy, float(np.arctan2(u[1], u[0]))), "upright", self.cfg.dims)
-        dirs = [d for d in (v, -v) if self._corridor_clear(xy, d, skip=-1)]
-        if not dirs:
-            raise TaskError("the table between the supply area and the build plate is not empty "
-                            "(that spot is needed to knock blocks over)")
-        grasps = G.grasps_for_target(self.cfg, "upright")
+        T_stage = g.block_pose_on(plane.frame(xy, float(np.arctan2(u[1], u[0]))), "upright", self.cfg.dims_for(step.kind))
+        grasps = G.grasps_for_target(self.cfg.for_kind(step.kind), "upright")
         last = "no upright block left in the supply area"
-        for _ in range(5):
-            cands = [s for s in self.supply if not s.used and s.orient == "upright"]
+        missed = set()
+        for _ in range(len(self.supply) + 1):
+            cands = [s for s in self.supply if not s.used and s.orient == "upright" and s.kind == step.kind
+                     and s.idx not in missed]
             cands.sort(key=lambda s: (s.failed, self._keep(s), not s.refined, self._isolation(s)))
             q0 = self.q()
             look_at = None
@@ -1012,17 +1207,8 @@ class Executor:
                         snap = self._snapshot()
                         try:
                             acts, q_end = self.plan_cycle(q0, sb, gr, Tp, T_stage, (), True)
-                            ghost = SupplyBlock(sb.idx, "upright", T_stage)
-                            ok_dir = None
-                            for d in dirs:
-                                try:
-                                    self._knock(step, ghost, d, q0=q_end, execute=False)
-                                    ok_dir = d
-                                    break
-                                except P.PlanError as e:
-                                    last = str(e)
-                            if ok_dir is None:
-                                raise P.PlanError(last)
+                            ghost = SupplyBlock(sb.idx, "upright", T_stage, kind=sb.kind)
+                            ok_dir = self._staged_followup(step, ghost, q_end, dirs)
                         except P.PlanError as e:
                             if "resting pose" not in str(e):
                                 last = str(e)
@@ -1032,10 +1218,23 @@ class Executor:
                             self._restore(snap)
                             look_at = sb
                             break
-                        self.log(f"  moving supply #{sb.idx} to the knock-down spot")
+                        purpose = "knock-down" if step.orient == "flat" else "isolated side grasp"
+                        self.log(f"  moving supply #{sb.idx} to a depth-checked staging spot for {purpose}")
                         self.opening = self.open_w
-                        self.run_actions(acts)
-                        sb.T = T_stage
+                        try:
+                            self.run_actions(acts)
+                        except (P.PlanError, TaskError) as e:
+                            self._restore(snap)
+                            raise TaskError(f"staging motion was interrupted ({e}); re-scan before retrying") from e
+                        sb.T, sb.refined, sb.support_slots = T_stage, False, ()
+                        if not self.refine(sb):
+                            raise TaskError("could not confirm the repositioned upright at the staging spot")
+                        if step.orient == "flat":
+                            # Use the measured thickness axis; a sticky release can turn the staged block.
+                            axis = sb.T[:2, 2] / np.linalg.norm(sb.T[:2, 2])
+                            ok_dir = axis if axis @ ok_dir >= 0 else -axis
+                            if not self._corridor_clear(sb.T[:2, 3], ok_dir, skip=sb.idx, kind=sb.kind):
+                                raise TaskError("the measured staged pose no longer has a clear knock-down corridor")
                         return sb, ok_dir
                     if look_at is not None:
                         break
@@ -1043,33 +1242,60 @@ class Executor:
                     break
             if look_at is None:
                 break
-            self.refine(look_at)
-        raise TaskError(f"cannot bring a block to the knock-down spot: {last}")
+            if not self.refine(look_at):
+                missed.add(look_at.idx)
+        raise P.PlanError(last)
+
+    def _staged_followup(self, step, ghost, q_end, dirs):
+        """Preflight the entire second operation before committing to relocation."""
+        last = "no collision-free re-grasp from this heading"
+        if step.orient == "flat":
+            for d in dirs:
+                try:
+                    self._knock(step, ghost, d, q0=q_end, execute=False)
+                    return d
+                except P.PlanError as e:
+                    last = str(e)
+        else:
+            supports = tuple(self.slot_of[s] for s in step.supports)
+            for gr, T_place, fc in self._place_options(step):
+                if not G.pick_ok(ghost.T, gr):
+                    continue
+                snap = self._snapshot()
+                try:
+                    self.plan_cycle(q_end, ghost, gr, T_place, step.T_target, supports, not supports,
+                                    step.slide, fc, self.touch_shift(step))
+                    return dirs[0]
+                except P.PlanError as e:
+                    last = str(e)
+                finally:
+                    self._restore(snap)
+        raise P.PlanError(last)
 
     def do_flat(self, step: A.Step) -> SupplyBlock:
         """Flat target.  Preference: a block that already lies flat -> knock one over where it stands
         (only if there is generous room) -> carry one to the staging spot and knock it over there."""
         mode = self.mo.get("knock_mode", "auto")
-        if any(s.orient == "flat" and not s.used for s in self.supply):
+        if any(s.orient == "flat" and s.kind == step.kind and not s.used for s in self.supply):
             try:
                 return self.do_pick_place(step, "flat", "flat block")
             except TaskError as e:
                 self.log(f"  the flat block on the table is not usable ({e})")
         last = "no upright block left in the supply area"
         for attempt in range(4):
-            sb, d = None, None
+            sb, d, planned = None, None, None
             if mode in ("auto", "inplace"):
-                cands = [s for s in self.supply if not s.used and s.orient == "upright"]
+                cands = [s for s in self.supply if not s.used and s.orient == "upright" and s.kind == step.kind]
                 cands.sort(key=lambda s: (s.failed, self._keep(s), -self._isolation(s)))
                 mid = np.array(self.cfg["workspace"]["supply"]["center"])
                 for c in cands:
                     ax = c.T[:2, 2] / max(np.linalg.norm(c.T[:2, 2]), 1e-9)      # block T axis, horizontal
                     for dd in sorted((ax, -ax), key=lambda x: -float(x @ (mid - c.T[:2, 3]))):
-                        if not self._corridor_clear(c.T[:2, 3], dd, skip=c.idx):
+                        if not self._corridor_clear(c.T[:2, 3], dd, skip=c.idx, kind=c.kind):
                             last = "no free space around the supply blocks to knock one over"
                             continue
                         try:
-                            self._knock(step, c, dd, execute=False)
+                            planned = self._knock(step, c, dd, execute=False)
                             sb, d = c, dd
                             break
                         except P.PlanError as e:
@@ -1085,7 +1311,7 @@ class Executor:
                 break
             self.log(f"  knocking supply #{sb.idx} over")
             try:
-                landed_flat = self._knock(step, sb, d)
+                landed_flat = self._execute_knock(sb, *planned) if planned is not None else self._knock(step, sb, d)
             except P.PlanError as e:
                 last = str(e)
                 sb.failed += 1
@@ -1111,87 +1337,117 @@ class Executor:
         taken = {s_.idx for s_ in self.supply} | set(self.world.block_T)
         return next((k for k in range(self.world.n_blocks) if k not in taken), None)
 
-    def check_placed(self, structure: Structure, step: A.Step, placed_ids: list[int], final: bool = False) -> str:
-        """Look at the build area after a placement.  Returns 'ok' or what is wrong, and brings the belief in
-        line with what the camera sees: a block that moved or fell over becomes a supply block again (right
-        where it is), a block that is gone is forgotten.  With ``final`` a block that merely moved is accepted."""
+    def _check_view(self, boxes, target, height):
+        """Nearest close view that contains all placed footprints, with bare table around them."""
         ws = self.cfg["workspace"]
-        dims_mm = self.cfg.dims * 1000
-        boxes = [(structure.blocks[i].lo(dims_mm), structure.blocks[i].hi(dims_mm)) for i in placed_ids]
-        top = max(b[1][2] for b in boxes) / 1000.0
-        self.bk.annotate(self._label, "checking the placement")
-        frame, Tbc = self.look(ws["build"]["center"], max(ws["observe_height"], top + 0.33),
-                               np.radians(ws["build"]["yaw_deg"]), "check")
-        res = pc.measure_structure(frame, Tbc, self.cfg, self.T_base_build, boxes, self.table)
-        r = res["blocks"][placed_ids.index(step.block)]
-        seen = bool(r.get("visible"))
-        present = seen and r["match"] >= 0.5
-        sb = next(s_ for s_ in self.supply if s_.idx == self.slot_of[step.block])
-        T_b = sb.T
+        if self._camera_half_fov is None or not self.mo.get("compact_build_views", True):
+            return ws["build"]["center"], height
+        lows, highs = np.array(boxes, dtype=float).transpose(1, 0, 2) / 1000
+        low, high = lows[:, :2].min(axis=0) - 0.03, highs[:, :2].max(axis=0) + 0.03
+        top = highs[:, 2].max()
+        depth = max(0.28, float(np.max((high - low) / (2 * self._camera_half_fov))))
+        if depth + top >= height:
+            return ws["build"]["center"], height
+        half = depth * self._camera_half_fov
+        local = g.inv_T(self.T_base_build) @ np.array([*target[:3, 3], 1.0])
+        centre = np.clip(local[:2], high - half, low + half)
+        xy = (self.T_base_build @ np.array([*centre, 0, 1]))[:2]
+        return xy, depth + top
 
-        def forget(to_supply=None):
+    def check_placed(self, structure: Structure, step: A.Step, placed_ids: list[int], design_reference: bool = False) -> str:
+        """Measure a release. Reuse a displaced block only after locating it unambiguously."""
+        ws = self.cfg["workspace"]
+        boxes = [(structure.blocks[i].lo(self.cfg), structure.blocks[i].hi(self.cfg)) for i in placed_ids]
+        top = max(b[1][2] for b in boxes) / 1000.0
+        height = max(ws["observe_height"], top + 0.33)
+        yaw = np.radians(ws["build"]["yaw_deg"])
+        self.bk.annotate(self._label, "checking the placement")
+        idx = placed_ids.index(step.block)
+        views = (self._check_view(boxes, step.T_target, height), (ws["build"]["center"], height + 0.035))
+        for v, (centre, h) in enumerate(views):
+            frame, Tbc = self.look(centre, h, yaw, "check")
+            res = pc.measure_structure(frame, Tbc, self.cfg, self.T_base_build, boxes, self.table)
+            r = res["blocks"][idx]
+            if r["status"] != "unknown" and (r["status"] != "missing" or v == 1):
+                break
+        else:
+            raise UncertainPlacement(f"cannot verify block {step.block} in two depth views; its slot is still occupied")
+        for entry, bi in zip(res["blocks"], placed_ids):
+            entry["block"] = bi
+        self._latest_verification = res
+        sb = next(s_ for s_ in self.supply if s_.idx == self.slot_of[step.block])
+
+        def forget(T=None, orient=None, supports=()):
             del self.slot_of[step.block]
             self.shift.pop(step.block, None)
-            if to_supply is None:
-                self.world.set_block(sb.idx, None)
+            self.world.set_block(sb.idx, T)
+            if T is None:
                 self.supply.remove(sb)
             else:
-                sb.used, sb.orient, sb.T, sb.refined = False, to_supply.orient, to_supply.T, True
-                self.world.set_block(sb.idx, to_supply.T)
+                sb.used, sb.orient, sb.T, sb.refined = False, orient, T, True
+                sb.support_slots = supports
 
-        # every block lying or standing on the table in the build area, measured in this image
         dets, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=self.cfg.build_polygon(0.04))
         self.bk.show_debug(dbg, 1.2)
         self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
-        known = [self.world.block_T[self.slot_of[i]] for i in placed_ids if i != step.block and i in self.slot_of]
-        known += [o.T for o in self.supply if not o.used]
-        free = [d for d in dets if not any(np.linalg.norm(d.xy - T_k[:2, 3]) < 0.012 for T_k in known)]
-        d = min(free, key=lambda d_: np.linalg.norm(d_.xy - T_b[:2, 3])) if free else None
-        pct = f"{r['match'] * 100:.0f} % of its top surface is where it should be" if seen else "its top is hidden"
+        known = [s_.T[:2, 3] for s_ in self.supply if s_ is not sb]
+        free = [d for d in dets if d.kind == sb.kind and np.linalg.norm(d.xy - sb.T[:2, 3]) < 0.085
+                and not any(np.linalg.norm(d.xy - xy) < 0.012 for xy in known)]
+        d = min(free, key=lambda d_: np.linalg.norm(d_.xy - sb.T[:2, 3])) if free else None
+        measured = None
+        if not step.supports and d is not None:
+            if d.orient != step.orient:
+                forget(d.T, d.orient)
+                return f"fell over (it lies {d.orient} now)"
+            measured = d.T
+        elif "offset_mm" in r:
+            measured = step.T_target.copy()
+            delta = np.array([*r["offset_mm"], 0.0]) / 1000
+            Rbb = self.T_base_build[:3, :3]
+            measured[:3, 3] += Rbb @ delta
+            turn = Rbb @ g.rot_z(np.radians(r["yaw_error_deg"])) @ Rbb.T
+            measured[:3, :3] = turn @ measured[:3, :3]
+        elif r["status"] == "ok":
+            self.log(f"  check: block #{step.block} matches its expected top surface")
+            return "ok"
 
-        if step.supports:                       # stands on other blocks: is its top surface where it should be?
-            if present or not seen:
-                self.log(f"  check: block #{step.block} is in place ({pct})")
-                return "ok"
-            if r.get("near", 0.0) >= 0.4:
-                self.log(f"  check: block #{step.block} sits shifted on its supports ({pct}) - leaving it there")
-                return "ok"
-            if d is not None:                   # it came down and lies on the table
-                forget(d)
-                return f"fell off its supports (it lies {d.orient} on the table now)"
-            forget()
-            return f"is missing (nothing at its height on its supports; {pct})"
-        if d is None:
-            if present or r.get("near", 0.0) >= 0.4:
-                self.log(f"  check: block #{step.block} is there ({pct}); its outline cannot be measured (it touches a neighbour)")
-                return "ok"
-            forget()
-            return f"is missing (nothing seen in the build area; {pct})"
-        if d.orient != step.orient:
-            forget(d)
-            return f"fell over (it lies {d.orient} now)"
-        exy = float(np.linalg.norm(d.xy - T_b[:2, 3]))
-        _, yaw_t, _ = g.classify_block_R(T_b[:3, :3])
-        eyaw = float(np.degrees(abs(g.wrap_pi(2 * (d.yaw - yaw_t))) / 2))
+        if measured is None:
+            if r["status"] == "missing":
+                if d is not None and step.supports:
+                    forget(d.T, d.orient)
+                    return f"fell off its supports (it lies {d.orient} on the table)"
+                if r.get("near", 0.0) < 0.4:
+                    forget()
+                    return "is missing (nothing at the target height)"
+            raise UncertainPlacement(f"cannot localise block {step.block} for repair ({r['status']})")
+
+        desired = step.T_target if design_reference else sb.T
+        residual = measured[:3, 3] - desired[:3, 3]
+        exy = float(np.linalg.norm(residual[:2]))
+        _, yaw_t, _ = g.classify_block_R(desired[:3, :3])
+        _, yaw_m, _ = g.classify_block_R(measured[:3, :3])
+        eyaw = float(np.degrees(abs(g.wrap_pi(2 * (yaw_m - yaw_t))) / 2))
         lp = self._last_place
-        if lp and lp["learn"] and exy < 0.012:              # what the release did, in the gripper frame
-            off = (lp["R"].T @ np.array([d.xy[0] - T_b[0, 3], d.xy[1] - T_b[1, 3], 0.0]))[:2] + lp["bias"]
-            self._bias_n += 1
-            self.release_bias = self.release_bias + (off - self.release_bias) / self._bias_n
-            nb = float(np.linalg.norm(self.release_bias))
-            if nb > 0.008:
-                self.release_bias *= 0.008 / nb
+        if lp and lp["learn"] and exy < 0.015:
+            off = (lp["R"].T @ residual)[:2] + lp["bias"]
+            n = float(np.linalg.norm(off))
+            off *= min(1.0, 0.008 / max(n, 1e-9))
+            key = lp["key"]
+            self.release_bias[key] = 0.5 * (self.release_bias[key] + off) if key in self.release_bias else off
             self._last_place = None
+
         what = f"{exy * 1000:.1f} mm / {eyaw:.0f} deg from its target"
-        if exy <= self.mo.get("check_tol", 0.005) and eyaw <= self.mo.get("check_tol_deg", 12.0):
-            self.log(f"  check: block #{step.block} is {what} - fine")
+        if exy <= self.mo["check_tol"] and eyaw <= self.mo["check_tol_deg"]:
+            self.world.set_block(sb.idx, measured)
+            self.shift[step.block] = measured[:3, 3] - step.T_target[:3, 3]
+            sb.T = measured
+            self.log(f"  check: block #{step.block} is {what}")
             return "ok"
-        if final:
-            sb.T = d.T                                      # accept it, but remember where it really stands
-            self.world.set_block(sb.idx, d.T)
-            self.log(f"  check: block #{step.block} is still {what} - leaving it there")
-            return "ok"
-        forget(d)
+        # If another part is sitting on this block, it is unsafe to pull it out from underneath.
+        if r["status"] == "occluded":
+            raise UncertainPlacement(f"block {step.block} is obstructed; cannot re-grasp it")
+        supports = tuple(self.slot_of[k] for k in step.supports)
+        forget(measured, step.orient, supports)
         return f"ended up {what}"
 
     def _scan_between(self):
@@ -1216,8 +1472,8 @@ class Executor:
             slot = self._free_slot()
             if slot is None:
                 break
-            self.supply.append(SupplyBlock(slot, d.orient, d.T, refined=True))
-            self.world.set_block(slot, d.T)
+            self.supply.append(SupplyBlock(slot, d.orient, d.T, refined=True, kind=d.kind))
+            self.world.set_block(slot, d.T, d.kind)
             self.log(f"  found a block lying {d.orient} between the areas - it can be used")
 
     def _recover(self):
@@ -1240,14 +1496,25 @@ class Executor:
         return free
 
     def _evict(self, sb: SupplyBlock) -> bool:
-        """Carry a block that lies in the build area (fallen over, or left there) to a free spot of the
-        supply area, as it lies: out of the way, and available again."""
-        fam = {"flat": G.flat_grasps(self.cfg), "side": G.edge_grasps(self.cfg),
-               "upright": G.grasps_for_target(self.cfg, "upright")}[sb.orient]
+        """Remove a misplaced block without changing its orientation. Keep it available for reuse."""
+        block_cfg = self.cfg.for_kind(sb.kind)
+        fam = {"flat": G.flat_grasps(block_cfg), "side": G.edge_grasps(block_cfg),
+               "upright": G.grasps_for_target(block_cfg, "upright")}[sb.orient]
         _, yaw, _ = g.classify_block_R(sb.T[:3, :3])
-        q0 = self.q()
-        for xy in self._free_supply_spots()[:8]:
-            T_to = g.block_pose_on(self.plane_at(xy).frame(xy, yaw), sb.orient, self.cfg.dims)
+
+        def destinations():
+            for xy in self._free_supply_spots()[:8]:
+                yield xy, yaw, "supply area"
+            build = self.cfg.build_polygon(0.03)
+            for xy, u, v in self._staging_sites():
+                if _inside(build, xy):
+                    continue
+                if self._staging_surface(xy, u, (v, -v)):
+                    yield xy, float(np.arctan2(v[1], v[0])), "depth-checked staging area"
+
+        for xy, heading, destination in destinations():
+            q0 = self.q()
+            T_to = g.block_pose_on(self.plane_at(xy).frame(xy, heading), sb.orient, block_cfg.dims)
             for gr in fam:
                 for T_place in G.place_poses(T_to, gr):
                     Tp = T_place.copy()
@@ -1258,23 +1525,24 @@ class Executor:
                     except P.PlanError:
                         self._restore(snap)
                         continue
-                    self.log(f"  moving the block that lies {sb.orient} in the build area back to the supply area")
+                    self.log(f"  moving the {sb.kind} block that lies {sb.orient} in the build area to the {destination}")
                     self.opening = self.open_w
                     try:
                         self.run_actions(acts)
                     except (TaskError, P.PlanError):
                         self._restore(snap)
                         raise
-                    sb.T = T_to
+                    sb.T, sb.refined, sb.support_slots = T_to, False, ()
+                    if not self.refine(sb):
+                        raise TaskError("could not confirm the relocated block at its new position")
                     return True
         return False
 
     def _clear_build(self, step: A.Step):
         """Blocks lying in the build area that the next step cannot use where they are get carried away."""
         poly = self.cfg.build_polygon(0.03)
-        need = "flat" if step.orient == "flat" else "upright"
         for sb in [s_ for s_ in self.supply if not s_.used and _inside(poly, s_.T[:2, 3])]:
-            if sb.orient == need:
+            if sb.kind == step.kind and (sb.orient == step.orient or step.orient == "side" and sb.orient == "upright"):
                 continue
             if not self._evict(sb):
                 raise TaskError(f"a block lies {sb.orient} in the build area and the arm cannot move it away - "
@@ -1287,20 +1555,30 @@ class Executor:
             return set()
         frame, Tbc, dets = self._build_view
         n = len(structure.blocks)
-        dims_mm = self.cfg.dims * 1000
         T_tgt = A.target_poses(structure, self.cfg, self.T_base_build)
-        sup = structure.validate(dims_mm, self.cfg["block"]["max_count"],
+        sup = structure.validate(self.cfg, sum(self.cfg.inventory.values()),
                                  np.array(self.cfg["workspace"]["build"]["size"]) * 1000)["supports"]
-        boxes = [(b.lo(dims_mm), b.hi(dims_mm)) for b in structure.blocks]
+        boxes = [(b.lo(self.cfg), b.hi(self.cfg)) for b in structure.blocks]
         res = pc.measure_structure(frame, Tbc, self.cfg, self.T_base_build, boxes, self.table)["blocks"]
         if len(res) != n:
             return set()
-        present = {i for i in range(n) if res[i].get("visible") and res[i]["match"] >= 0.6}
+        present = {i for i in range(n) if res[i].get("status") == "ok" and res[i]["match"] >= 0.6}
+        for i in list(present):
+            if not sup[i]:
+                near = [d for d in dets if np.linalg.norm(d.xy - T_tgt[i][:2, 3]) < 0.015]
+                if near and not any(d.kind == (structure.blocks[i].kind or self.cfg.default_kind)
+                                    and d.orient == structure.blocks[i].orient for d in near):
+                    present.remove(i)
+                elif len(self.cfg.block_kinds) > 1 and not near and res[i].get("expected_visible_fraction", 1) > 0.95:
+                    # A 50 mm standing top matches either material. Without a dimension-checked
+                    # footprint, accepting it or treating its occupied location as empty is unsafe.
+                    if "offset_mm" not in res[i]:
+                        raise UncertainPlacement(f"cannot identify the material of the existing block at target {i}")
         changed = True
         while changed:                           # what carries a block that is there must be there, too
             changed = False
             for i in range(n):
-                if i not in present and not res[i].get("visible") and any(i in sup[j] and j in present for j in range(n)):
+                if i not in present and res[i].get("status") == "occluded" and any(i in sup[j] and j in present for j in range(n)):
                     present.add(i)
                     changed = True
         placed: set[int] = set()
@@ -1313,19 +1591,23 @@ class Executor:
                     changed = True
         for i in sorted(placed):
             slot = self._free_slot()
-            self.world.set_block(slot, T_tgt[i])
+            if slot is None:
+                raise TaskError("too many detections to track the existing build")
+            kind = structure.blocks[i].kind or self.cfg.default_kind
+            self.world.set_block(slot, T_tgt[i], kind)
             self.slot_of[i] = slot
             self.shift[i] = np.zeros(3)
-            self.supply.append(SupplyBlock(slot, structure.blocks[i].orient, T_tgt[i], used=True, refined=True))
+            self.supply.append(SupplyBlock(slot, structure.blocks[i].orient, T_tgt[i], used=True, refined=True, kind=kind))
         for d in dets:                           # table-level blocks that are not part of what stands: strays
-            if any(not sup[i] and structure.blocks[i].orient == d.orient and np.linalg.norm(d.xy - T_tgt[i][:2, 3]) < 0.015
+            if any(not sup[i] and (structure.blocks[i].kind or self.cfg.default_kind) == d.kind
+                   and structure.blocks[i].orient == d.orient and np.linalg.norm(d.xy - T_tgt[i][:2, 3]) < 0.015
                    for i in placed):
                 continue
             slot = self._free_slot()
             if slot is None:
                 break
-            self.supply.append(SupplyBlock(slot, d.orient, d.T, refined=True))
-            self.world.set_block(slot, d.T)
+            self.supply.append(SupplyBlock(slot, d.orient, d.T, refined=True, kind=d.kind))
+            self.world.set_block(slot, d.T, d.kind)
             self.log(f"  a block stands {d.orient} in the build area where the structure has none - it will be used or moved away")
         return placed
 
@@ -1333,73 +1615,140 @@ class Executor:
         if step.orient == "flat":
             self.do_flat(step)
             return
+        if step.orient == "side" and any(s.orient == "side" and s.kind == step.kind and not s.used
+                                         and _inside(self.cfg.build_polygon(0.03), s.T[:2, 3]) for s in self.supply):
+            self.do_pick_place(step, "side", "correcting side block")
+            return
         try:
             self.do_pick_place(step, "upright", step.orient)
+        except GraspError:
+            raise
         except TaskError:
-            if step.orient == "side" and any(s_.orient == "side" and not s_.used for s_ in self.supply):
-                self.do_pick_place(step, "side", "side block")
-            else:
+            if step.orient != "side":
                 raise
+            if any(s_.orient == "side" and s_.kind == step.kind and not s_.used for s_ in self.supply):
+                try:
+                    self.do_pick_place(step, "side", "side block")
+                    return
+                except GraspError:
+                    raise
+                except TaskError as e:
+                    self.log(f"  the side-lying block could not be picked directly ({e})")
+            staged, _ = self._stage(step)
+            self._side_ok.add(staged.idx)
+            self.do_pick_place(step, "upright", "side after staging")
 
     # ------------------------------------------------------------------ verification
-    def verify(self, structure: Structure, upto: list[int] | None = None) -> dict:
+    def verify(self, structure: Structure, upto: list[int] | None = None, height_offset: float = 0.0) -> dict:
         ws = self.cfg["workspace"]
-        dims_mm = self.cfg.dims * 1000
         ids = list(range(len(structure.blocks))) if upto is None else upto
-        boxes = [(structure.blocks[i].lo(dims_mm), structure.blocks[i].hi(dims_mm)) for i in ids]
+        boxes = [(structure.blocks[i].lo(self.cfg), structure.blocks[i].hi(self.cfg)) for i in ids]
         top = max((b[1][2] for b in boxes), default=0.0) / 1000.0
-        frame, Tbc = self.look(ws["build"]["center"], max(ws["observe_height"], top + 0.33),
+        frame, Tbc = self.look(ws["build"]["center"], max(ws["observe_height"], top + 0.33) + height_offset,
                                np.radians(ws["build"]["yaw_deg"]), "verify")
         res = pc.measure_structure(frame, Tbc, self.cfg, self.T_base_build, boxes, self.table)
         for r, i in zip(res["blocks"], ids):
             r["block"] = i
         return res
 
+    def _repair_final_shift(self, structure: Structure, report: Report):
+        """One final correction for a uniquely localised, unloaded block. Keep all neighbours in the plan."""
+        bad = [r for r in report.verify["blocks"] if r["status"] not in ("ok", "occluded")]
+        if len(bad) != 1 or bad[0]["status"] != "shifted" or "offset_mm" not in bad[0]:
+            return
+        i = bad[0]["block"]
+        ids = list(range(len(structure.blocks)))
+        if any(any(k == i for k, _ in structure.supporters(j, self.cfg)) for j in ids if j != i):
+            self.log(f"  final depth check: block #{i} carries another block; leaving it in place")
+            return
+        candidates = A.plan_assembly(structure, self.cfg, self.gw, self.T_base_build, placed=set(ids) - {i})
+        if len(candidates) != 1 or candidates[0].block != i:
+            return
+        step = candidates[0]
+        self._last_place = None          # this displacement happened after, or apart from, the last release
+        self.note(f"Rechecking block #{i}", "final depth check found a shifted block")
+        slot = self.slot_of[i]
+        status = self.check_placed(structure, step, ids, design_reference=True)
+        if status.startswith("ended up") and slot in self.world.block_T:
+            self.log(f"  final repair: re-grasping the measured {step.kind} block #{i} once")
+            self.do_pick_place(step, step.orient, "final correction", source_slot=slot)
+            self.check_placed(structure, step, ids, design_reference=True)
+            report.final_repairs.append(i)
+        report.verify = self.verify(structure)
+
     # ------------------------------------------------------------------ the task
     def run(self, structure: Structure, final_verify: bool = True) -> Report:
         rep = Report()
+        self._latest_verification = None
+        self._last_place = None
+        self.contacts.clear()
+        self.robot_time = 0.0
         t_start = time.time()
         n = len(structure.blocks)
         try:
             self.bk.set_gripper(False)
             self.opening = self.open_w
-            self.log("wrist force signal found: every block is lowered until its support is felt, then released" if self._guard()
-                     else f"no wrist force signal: blocks are released {self.mo['place_drop'] * 1000:.1f} mm above the expected height")
+            if self._guard():
+                self.log("wrist contact feedback enabled: release when the support is felt")
+            else:
+                why = "contact feedback disabled" if not self.mo.get("guarded_place", True) else "no wrist force signal"
+                self.log(f"{why}: release {self.mo['place_drop'] * 1000:.1f} mm above the expected support")
             self.emit(type="stage", stage="scan")
             self.scan(need=0)
             placed = self._adopt_existing(structure)
-            have = sum(not s_.used for s_ in self.supply)
-            if have < n - len(placed):
-                raise TaskError(f"only {have} usable block(s) seen on the table but {n - len(placed)} are needed. "
-                                f"Stand the blocks upright, a few cm apart, inside the supply area.")
+            for kind in self.cfg.block_kinds:
+                have = sum(not s_.used and s_.kind == kind for s_ in self.supply)
+                need = sum((b.kind or self.cfg.default_kind) == kind and i not in placed
+                           for i, b in enumerate(structure.blocks))
+                if have < need:
+                    raise TaskError(f"only {have} usable {kind} block(s) seen but {need} are needed. "
+                                    f"Stand the blocks upright, a few cm apart, inside the supply area.")
             self.emit(type="stage", stage="plan")
             steps = A.plan_assembly(structure, self.cfg, self.gw, self.T_base_build, placed=placed)
             self.emit(type="plan", steps=[s_.to_json() for s_ in steps])
             if placed:
                 self.log(f"resuming: block(s) {sorted(placed)} of the structure already stand in the build area")
             self.log("build order: " + ", ".join(f"#{s_.block}({s_.orient})" for s_ in steps))
-            self._side_left = sum(st.orient == "side" for st in steps)
+            self._side_left = Counter(st.kind for st in steps if st.orient == "side")
             if self._side_left:
-                self._side_ok = {sb.idx for sb in self.supply if sb.orient == "upright" and self._side_capable(sb)}
+                self._side_ok = {sb.idx for sb in self.supply if sb.orient == "upright" and self._side_left[sb.kind]
+                                 and not sb.used and self._side_capable(sb, steps)}
                 self.log(f"  {len(self._side_ok)} supply block(s) can be taken from the side - kept for the "
-                         f"{self._side_left} 'side' step(s)")
+                         f"{sum(self._side_left.values())} 'side' step(s)")
             done = sorted(placed)
-            tries = 1 + int(self.mo.get("step_retries", 2))
+            unavailable: dict[int, str] = {}
+            tries = max(1, 1 + int(self.mo.get("step_retries", 2)))
             for k, step in enumerate(steps):
                 self.bk.check_stop()
                 t0 = time.time()
                 rt0 = self.robot_time
+                blocked_supports = sorted(set(step.supports) & unavailable.keys())
+                if blocked_supports:
+                    reason = f"depends on unconfirmed support(s) {blocked_supports}"
+                    unavailable[step.block] = reason
+                    rep.steps.append({"block": step.block, "kind": step.kind, "state": "skipped", "reason": reason})
+                    self.emit(type="step", index=k, total=len(steps), block=step.block, state="skipped", info={"reason": reason})
+                    self.log(f"skipping block #{step.block}: {reason}")
+                    continue
                 self.note(f"Step {k + 1}/{len(steps)}: block #{step.block} -> {step.orient}", A.MODE_TEXT[step.orient])
                 self.emit(type="step", index=k, total=len(steps), block=step.block, orient=step.orient, state="running")
                 # A step that goes wrong does not end the build: look again, put things right, try again.
+                repair_slot = None
                 for attempt in range(tries):
                     final = attempt == tries - 1
                     try:
                         if self.supply_dirty:
                             self.refresh_supply()
-                        self._clear_build(step)
-                        self._do_step(step)
-                        status = self.check_placed(structure, step, done + [step.block], final) if self.verify_each else "ok"
+                        if step.block not in self.slot_of:   # a failed camera move can leave a real block in the slot
+                            self._clear_build(step)
+                            if repair_slot is None:
+                                self._do_step(step)
+                            else:
+                                self.do_pick_place(step, step.orient, "correcting a shifted block", source_slot=repair_slot)
+                        slot = self.slot_of[step.block]
+                        status = self.check_placed(structure, step, done + [step.block]) if self.verify_each else "ok"
+                    except UncertainPlacement:
+                        raise
                     except (TaskError, P.PlanError) as e:
                         if final:
                             raise
@@ -1409,23 +1758,50 @@ class Executor:
                     if status == "ok":
                         break
                     if final:
-                        raise TaskError(f"block {step.block} could not be put in place: it {status}")
+                        item = next((s for s in self.supply if s.idx == slot), None)
+                        if item is None or self.world.block_T.get(slot) is None:
+                            raise TaskError(f"lost block {step.block} after {tries} attempts: {status}")
+                        item.used = True        # keep its measured pose as an obstacle, never use it again
+                        # A bias that could not correct this site is poor evidence for another site.
+                        self.release_bias = {key: bias for key, bias in self.release_bias.items() if key[0] != item.kind}
+                        unavailable[step.block] = status
+                        rep.steps.append({"block": step.block, "kind": step.kind, "state": "failed",
+                                          "attempts": tries, "reason": status})
+                        self.emit(type="step", index=k, total=len(steps), block=step.block, state="failed", info={"reason": status})
+                        self.log(f"  leaving block #{step.block} at its measured pose after {tries} attempts; continuing independent steps")
+                        break
                     self.log(f"  block #{step.block} {status} - doing this step again")
+                    repair_slot = slot if status.startswith("ended up") else None
                     if status.startswith("is missing"):
                         self._recover()
+                if step.block in unavailable:
+                    continue
                 if step.orient == "side":
-                    self._side_left -= 1
+                    self._side_left[step.kind] -= 1
                 done.append(step.block)
-                info = {"block": step.block, "orient": step.orient, "plan_s": round(time.time() - t0, 2),
+                info = {"block": step.block, "kind": step.kind, "orient": step.orient, "attempts": attempt + 1,
+                        "plan_s": round(time.time() - t0, 2),
                         "robot_s": round(self.robot_time - rt0, 1)}
                 rep.steps.append(info)
                 self.emit(type="step", index=k, total=len(steps), block=step.block, orient=step.orient, state="done", info=info)
-            if self._bias_n and np.linalg.norm(self.release_bias) > 0.001:
-                self.log(f"blocks moved {np.round(self.release_bias * 1000, 1).tolist()} mm (gripper x, y) on average when the "
-                         f"fingers let go - this was compensated")
+            for (kind, grasp), bias in self.release_bias.items():
+                if np.linalg.norm(bias) > 0.001:
+                    self.log(f"release offset of {kind} blocks with {grasp}: {np.round(bias * 1000, 1).tolist()} mm")
+            if unavailable:
+                rep.verify = self.verify(structure) if final_verify else None
+                self.go_home()
+                raise TaskError(f"partial build: {len(done)}/{n} blocks completed; unconfirmed blocks {sorted(unavailable)}")
             if final_verify:
                 self.note("Verifying the structure", "wrist depth vs. expected height map")
-                rep.verify = self.verify(structure)
+                rep.verify = self._latest_verification or self.verify(structure)
+                if not rep.verify.get("ok"):
+                    # A second, slightly higher view distinguishes temporary dropout from a real miss.
+                    rep.verify = self.verify(structure, height_offset=0.035)
+                    if not rep.verify.get("ok"):
+                        self._repair_final_shift(structure, rep)
+                    if not rep.verify.get("ok"):
+                        bad = [(r["block"], r["status"]) for r in rep.verify["blocks"] if r["status"] not in ("ok", "occluded")]
+                        raise TaskError(f"final depth check did not confirm the structure: {bad}")
             if self.contacts:
                 c = np.array(self.contacts) * 1000
                 self.log(f"supports were felt {np.median(c):+.1f} mm from the expected height "

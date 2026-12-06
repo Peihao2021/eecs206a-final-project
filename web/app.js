@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-let BLOCK_COLOR = 0xf2efe6;      // set from the block set in use (white thin / dark grey thick)
+const COLORS = {};
 import { OrbitControls } from './vendor/OrbitControls.js';
 
 const $ = (s) => document.querySelector(s);
@@ -37,20 +37,20 @@ let DIM = [50, 25, 10];
 let PLATE = [240, 200];
 const SNAP = 5;
 const S = {
-  blocks: [], sel: null, tool: null, yaw: 0, history: [], check: null, tab: 'design',
+  blocks: [], sel: null, tool: null, kind: null, yaw: 0, history: [], check: null, tab: 'design',
   jobId: null, logNext: 0, jobState: 'idle', simVideo: null, status: null, connected: false, geomFilled: false,
 };
 
-const EXT = () => ({ flat: [DIM[0], DIM[1], DIM[2]], side: [DIM[0], DIM[2], DIM[1]], upright: [DIM[1], DIM[2], DIM[0]] });
-function ext(orient, yaw) {
-  const e = EXT()[orient];
+function ext(orient, yaw, kind) {
+  const [L, W, T] = CFG?.block_sets[kind]?.mm || DIM;
+  const e = { flat: [L, W, T], side: [L, T, W], upright: [W, T, L] }[orient];
   return yaw === 90 ? [e[1], e[0], e[2]] : [e[0], e[1], e[2]];
 }
-const lo = (b) => { const e = ext(b.orient, b.yaw); return [b.x - e[0] / 2, b.y - e[1] / 2, b.z - e[2] / 2]; };
-const hi = (b) => { const e = ext(b.orient, b.yaw); return [b.x + e[0] / 2, b.y + e[1] / 2, b.z + e[2] / 2]; };
+const lo = (b) => { const e = ext(b.orient, b.yaw, b.kind); return [b.x - e[0] / 2, b.y - e[1] / 2, b.z - e[2] / 2]; };
+const hi = (b) => { const e = ext(b.orient, b.yaw, b.kind); return [b.x + e[0] / 2, b.y + e[1] / 2, b.z + e[2] / 2]; };
 
-function dropZ(orient, yaw, x, y, ignore) {
-  const e = ext(orient, yaw);
+function dropZ(orient, yaw, x, y, ignore, kind) {
+  const e = ext(orient, yaw, kind);
   let top = 0;
   for (const b of S.blocks) {
     if (b.id === ignore) continue;
@@ -61,8 +61,8 @@ function dropZ(orient, yaw, x, y, ignore) {
   return top + e[2] / 2;
 }
 
-function snapXY(orient, yaw, x, y, ignore) {
-  const e = ext(orient, yaw);
+function snapXY(orient, yaw, x, y, ignore, kind) {
+  const e = ext(orient, yaw, kind);
   const out = [x, y];
   for (const ax of [0, 1]) {
     const o = 1 - ax;
@@ -70,7 +70,7 @@ function snapXY(orient, yaw, x, y, ignore) {
     let best = 4.5;
     for (const b of S.blocks) {
       if (b.id === ignore) continue;
-      const eb = ext(b.orient, b.yaw), c = [b.x, b.y];
+      const eb = ext(b.orient, b.yaw, b.kind), c = [b.x, b.y];
       if (Math.abs(c[o] - out[o]) > (eb[o] + e[o]) / 2 + 12) continue;             // only nearby blocks attract
       const cands = [c[ax], c[ax] - eb[ax] / 2 + e[ax] / 2, c[ax] + eb[ax] / 2 - e[ax] / 2,
                      c[ax] + eb[ax] / 2 + e[ax] / 2, c[ax] - eb[ax] / 2 - e[ax] / 2];
@@ -169,17 +169,18 @@ function buildPlate() {
 const blockGroup = new THREE.Group();
 scene.add(blockGroup);
 const MAT = {
-  block: () => new THREE.MeshStandardMaterial({ color: BLOCK_COLOR, roughness: 0.55, metalness: 0.0 }),
+  block: (kind) => new THREE.MeshStandardMaterial({ color: COLORS[kind], roughness: 0.55, metalness: 0.0 }),
   edge: new THREE.LineBasicMaterial({ color: 0x4b5563 }),
   edgeSel: new THREE.LineBasicMaterial({ color: 0x4f9cf9 }),
 };
 function makeMesh(b) {
-  const e = ext(b.orient, b.yaw);
+  const e = ext(b.orient, b.yaw, b.kind);
   const gm = new THREE.BoxGeometry(e[0], e[1], e[2]);
-  const m = new THREE.Mesh(gm, MAT.block());
+  const m = new THREE.Mesh(gm, MAT.block(b.kind));
   m.castShadow = true; m.receiveShadow = true;
   m.position.set(b.x, b.y, b.z);
   m.userData.id = b.id;
+  m.userData.kind = b.kind;
   const ed = new THREE.LineSegments(new THREE.EdgesGeometry(gm), MAT.edge);
   ed.raycast = () => {};
   m.add(ed);
@@ -192,7 +193,7 @@ let ghostSpec = null;
 function showGhost(spec, ok = true) {
   ghostSpec = spec;
   if (!spec) { ghost.visible = false; return; }
-  const e = ext(spec.orient, spec.yaw);
+  const e = ext(spec.orient, spec.yaw, spec.kind);
   ghost.scale.set(e[0], e[1], e[2]);
   ghost.position.set(spec.x, spec.y, spec.z);
   ghost.material.color.set(ok ? 0x4f9cf9 : 0xf2545b);
@@ -213,7 +214,7 @@ function paintBlocks(hover = null) {
   for (const m of blockGroup.children) {
     const id = m.userData.id;
     const sel = id === S.sel, isBad = bad.has(id), hov = id === hover;
-    m.material.color.set(isBad ? 0xf7b0b3 : BLOCK_COLOR);
+    m.material.color.set(isBad ? 0xf7b0b3 : COLORS[m.userData.kind]);
     m.material.emissive.set(hov ? 0x2d6fd0 : sel ? 0x173a6b : 0x000000);
     m.children[0].material = sel || hov ? MAT.edgeSel : MAT.edge;
     m.material.opacity = (S.drag && S.drag.moved && S.drag.id === id) ? 0.25 : 1;
@@ -268,23 +269,41 @@ function pick(ev, excludeId = null) {
   objs.push(plate);
   return raycaster.intersectObjects(objs, false)[0] || null;
 }
-function specFromHit(hit, orient, yaw, ignore) {
-  const e = ext(orient, yaw);
+function specFromHit(hit, orient, yaw, ignore, kind = S.kind) {
+  const e = ext(orient, yaw, kind);
   let x = hit.point.x, y = hit.point.y;
   const n = hit.face ? hit.face.normal : { x: 0, y: 0, z: 1 };
   if (hit.object !== plate && Math.abs(n.z) < 0.5) { x += n.x * (e[0] / 2 + 0.01); y += n.y * (e[1] / 2 + 0.01); }
-  [x, y] = snapXY(orient, yaw, x, y, ignore);
-  return { orient, yaw, x, y, z: dropZ(orient, yaw, x, y, ignore) };
+  [x, y] = snapXY(orient, yaw, x, y, ignore, kind);
+  return { orient, yaw, kind, x, y, z: dropZ(orient, yaw, x, y, ignore, kind) };
 }
 function pushHistory() {
   S.history.push(JSON.stringify(S.blocks));
   if (S.history.length > 80) S.history.shift();
 }
+function remaining(kind) {
+  return (CFG.inventory[kind] || 0) - S.blocks.filter(b => b.kind === kind).length;
+}
+let designRevision = 0;
 function setBlocks(blocks, record = true) {
+  const next = blocks.map((b, i) => {
+    const kind = b.kind ?? CFG.default_kind;
+    if (!Object.hasOwn(CFG.inventory, kind)) throw new Error(`Block ${i}: select the stock mode for ${kind} material.`);
+    const yaw = ((Math.round(Number(b.yaw ?? 0)) % 180) + 180) % 180;
+    if (!['upright', 'side', 'flat'].includes(b.orient) || ![0, 90].includes(yaw) ||
+        ![b.x, b.y, b.z].every(v => v != null && Number.isFinite(Number(v)))) {
+      throw new Error(`Block ${i}: invalid orientation or centre coordinates.`);
+    }
+    return { id: i, kind, orient: b.orient, yaw, x: +b.x, y: +b.y, z: +b.z };
+  });
   if (record) pushHistory();
-  S.blocks = blocks.map((b, i) => ({ id: i, orient: b.orient, yaw: +b.yaw, x: +b.x, y: +b.y, z: +b.z }));
+  ++designRevision;
+  S.blocks = next;
+  S.check = null;
+  ++valSeq;
   if (S.sel !== null && S.sel >= S.blocks.length) S.sel = null;
   rebuildMeshes();
+  renderVerdict();
   scheduleValidate();
 }
 function setTool(orient) {
@@ -298,7 +317,7 @@ function setTool(orient) {
 function hint() {
   const h = $('#viewHint');
   if (S.tab !== 'design') { h.textContent = ''; return; }
-  h.textContent = S.tool ? `Placing “${S.tool}” blocks — click to drop, R rotates, Esc to finish`
+  h.textContent = S.tool ? `Placing ${S.kind} ${S.tool} blocks — click to drop, R rotates, Esc to finish`
     : 'Left-drag: orbit · right-drag: pan · wheel: zoom · drag a block to move it';
 }
 
@@ -328,11 +347,11 @@ canvas.addEventListener('pointermove', (ev) => {
     if (S.drag.moved) {
       const b = S.blocks.find((q) => q.id === S.drag.id);
       const hit = pick(ev, b.id);
-      showGhost(hit ? specFromHit(hit, b.orient, b.yaw, b.id) : null);
+      showGhost(hit ? specFromHit(hit, b.orient, b.yaw, b.id, b.kind) : null);
     }
   } else if (S.tool) {
     const hit = pick(ev);
-    const full = CFG && S.blocks.length >= CFG.max_blocks;
+    const full = CFG && remaining(S.kind) <= 0;
     showGhost(hit ? specFromHit(hit, S.tool, S.yaw, null) : null, !full);
   }
 });
@@ -352,7 +371,7 @@ canvas.addEventListener('pointerup', (ev) => {
     showGhost(null);
     paintBlocks();
   } else if (S.tool && click && ghostSpec) {
-    if (S.blocks.length >= CFG.max_blocks) { toast(`Only ${CFG.max_blocks} blocks are available.`, true); return; }
+    if (remaining(S.kind) <= 0) { toast(`All ${CFG.inventory[S.kind]} ${S.kind} blocks are already in the design.`, true); return; }
     setBlocks([...S.blocks, { ...ghostSpec }]);
     const hit = pick(ev);
     showGhost(hit ? specFromHit(hit, S.tool, S.yaw, null) : null);
@@ -365,14 +384,14 @@ canvas.addEventListener('pointerup', (ev) => {
 canvas.addEventListener('pointerleave', () => { if (S.tool) showGhost(null); });
 
 function rotate() {
-  if (S.tool) { S.yaw = S.yaw === 90 ? 0 : 90; if (ghostSpec) showGhost({ ...ghostSpec, yaw: S.yaw, z: dropZ(S.tool, S.yaw, ghostSpec.x, ghostSpec.y, null) }); return; }
+  if (S.tool) { S.yaw = S.yaw === 90 ? 0 : 90; if (ghostSpec) showGhost({ ...ghostSpec, yaw: S.yaw, z: dropZ(S.tool, S.yaw, ghostSpec.x, ghostSpec.y, null, S.kind) }); return; }
   if (S.sel === null) { S.yaw = S.yaw === 90 ? 0 : 90; return; }
   if (hasOnTop(S.sel)) { toast('This block carries other blocks — move those first.', true); return; }
   const b = S.blocks.find((q) => q.id === S.sel);
   const yaw = b.yaw === 90 ? 0 : 90;
-  const [x, y] = snapXY(b.orient, yaw, b.x, b.y, b.id);
+  const [x, y] = snapXY(b.orient, yaw, b.x, b.y, b.id, b.kind);
   const sel = S.sel;
-  setBlocks(S.blocks.map((q) => (q.id === b.id ? { ...q, yaw, x, y, z: dropZ(b.orient, yaw, x, y, b.id) } : q)));
+  setBlocks(S.blocks.map((q) => (q.id === b.id ? { ...q, yaw, x, y, z: dropZ(b.orient, yaw, x, y, b.id, b.kind) } : q)));
   S.sel = sel; paintBlocks();
 }
 function removeSel() {
@@ -414,54 +433,78 @@ async function validate() {
     const res = await api('/api/validate', { structure: structure() });
     if (seq !== valSeq) return;
     S.check = res;
-  } catch (e) { S.check = { ok: false, errors: [{ block: null, msg: String(e.message) }], warnings: [] }; }
+  } catch (e) {
+    if (seq !== valSeq) return;
+    S.check = { ok: false, errors: [{ block: null, msg: String(e.message) }], warnings: [] };
+  }
   renderVerdict();
 }
 const MODE = { upright: 'top-down pick', side: 'side pick + flip', flat: 'knock down + pinch' };
+function appendMessages(parent, messages) {
+  if (!messages.length) return;
+  const ul = document.createElement('ul');
+  for (const message of messages) {
+    const li = document.createElement('li');
+    li.textContent = message.msg;
+    ul.appendChild(li);
+  }
+  parent.appendChild(ul);
+}
 function renderVerdict() {
   const v = $('#verdict'), pl = $('#planList');
   pl.innerHTML = '';
   const c = S.check;
-  if (!c) { v.className = 'verdict'; v.innerHTML = '<span class="muted">Add blocks, pick a preset or generate a structure.</span>'; paintBlocks(); return; }
+  if (!c) { v.className = 'verdict'; v.textContent = S.blocks.length ? 'Checking structure…' : 'Add blocks, pick a preset or generate a structure.'; paintBlocks(); return; }
   if (c.ok) {
     v.className = 'verdict ok';
-    const warn = (c.warnings || []).map((w) => `<li>${w.msg}</li>`).join('');
-    v.innerHTML = `<div class="t">✓ Buildable</div>${c.rules.count} blocks · ${c.rules.height_mm.toFixed(0)} mm tall · stable at every stage (physics check).` + (warn ? `<ul>${warn}</ul>` : '');
+    const warnings = c.warnings || [];
+    v.innerHTML = `<div class="t">✓ Buildable</div>${c.rules.count} blocks · ${c.rules.height_mm.toFixed(0)} mm tall · stable at every stage (physics check).`;
+    appendMessages(v, warnings);
     for (const st of c.plan) {
       const li = document.createElement('li');
-      li.innerHTML = `<span class="o">#${st.block} ${st.orient}</span><span class="m">${MODE[st.orient]}</span>`;
+      li.innerHTML = `<span class="o">#${st.block} ${CFG.block_set === 'mixed' ? st.kind + ' ' : ''}${st.orient}</span><span class="m">${MODE[st.orient]}</span>`;
       li.addEventListener('mouseenter', () => paintBlocks(st.block));
       li.addEventListener('mouseleave', () => paintBlocks());
       pl.appendChild(li);
     }
   } else {
     v.className = 'verdict bad';
-    v.innerHTML = `<div class="t">✗ Not buildable yet</div><ul>${c.errors.slice(0, 6).map((e) => `<li>${e.msg}</li>`).join('')}</ul>`;
+    v.innerHTML = '<div class="t">✗ Not buildable yet</div>';
+    appendMessages(v, c.errors.slice(0, 6));
   }
   paintBlocks();
 }
 
 // ------------------------------------------------------------------ presets / generate / files
 async function loadPreset(id) {
-  try { const s = await api(`/api/preset/${id}`); S.name = s.name; S.sel = null; setTool(null); setBlocks(s.blocks); } catch (e) { toast(e.message, true); }
+  const revision = ++designRevision;
+  try {
+    const s = await api(`/api/preset/${id}`);
+    if (revision !== designRevision) return;
+    setBlocks(s.blocks); S.name = s.name; setTool(null);
+  } catch (e) { toast(e.message, true); }
 }
 $('#randBtn').addEventListener('click', async () => {
   const b = $('#randBtn'); b.disabled = true;
+  const revision = ++designRevision;
   try {
     const n = $('#randN').value ? +$('#randN').value : null;
     const r = await api('/api/random', { n, seed: Math.floor(Math.random() * 1e9) });
-    S.name = 'Random'; S.sel = null; setTool(null); setBlocks(r.structure.blocks);
+    if (revision === designRevision) { setBlocks(r.structure.blocks); S.name = 'Random'; setTool(null); }
   } catch (e) { toast(e.message, true); }
   b.disabled = false;
 });
 $('#agentBtn').addEventListener('click', async () => {
   const b = $('#agentBtn'); b.disabled = true; b.textContent = '✨ thinking…';
+  const revision = ++designRevision;
   $('#agentNote').textContent = '';
   try {
     const r = await api('/api/agent', { prompt: $('#agentPrompt').value, api_key: $('#agentKey').value });
     (r.log || []).forEach((l) => logLine('[agent] ' + l));
-    if (!r.ok) { toast(r.error, true, 7000); $('#agentNote').textContent = r.error; } else {
-      S.name = r.structure.name; S.sel = null; setTool(null); setBlocks(r.structure.blocks);
+    if (revision !== designRevision) {
+      $('#agentNote').textContent = 'Design changed while the agent was working.';
+    } else if (!r.ok) { toast(r.error, true, 7000); $('#agentNote').textContent = r.error; } else {
+      setBlocks(r.structure.blocks); S.name = r.structure.name; setTool(null);
       $('#agentNote').textContent = `“${r.structure.name}” — ${r.info.note || ''} (${r.info.model}, ${r.info.rounds} round${r.info.rounds > 1 ? 's' : ''})`;
       $('#agentKey').classList.add('hidden');
     }
@@ -478,7 +521,7 @@ $('#loadBtn').addEventListener('click', () => $('#fileIn').click());
 $('#fileIn').addEventListener('change', async (ev) => {
   const f = ev.target.files[0];
   if (!f) return;
-  try { const s = JSON.parse(await f.text()); S.name = s.name || ''; setBlocks(s.blocks); } catch (e) { toast('Could not read that file.', true); }
+  try { const s = JSON.parse(await f.text()); setBlocks(s.blocks); S.name = s.name || ''; } catch (e) { toast(e.message, true); }
   ev.target.value = '';
 });
 
@@ -515,7 +558,7 @@ async function startSim(twin = false) {
     S.simVideo = null;
     $('#simResult').innerHTML = ''; $('#simSteps').innerHTML = ''; $('#toRobotBtn').classList.add('hidden');
     await api('/api/sim/start', { structure: structure(), speed: +$('#simSpeed').value / 100, seed: +$('#simSeed').value,
-      blocks: +$('#simBlocks').value, source: twin || $('#simTwin').checked ? 'scan' : 'random', guard: $('#simGuard').checked, verify: twin && $('#realVerify').checked });
+      blocks: +$('#simBlocks').value, source: twin || $('#simTwin').checked ? 'scan' : 'random', guard: $('#simGuard').checked, verify: twin ? $('#realVerify').checked : $('#simVerify').checked });
     S.jobKind = 'sim'; S.jobState = 'running';
     $('#simStream').src = `/api/stream/sim?t=${Date.now()}`;
     updateView();
@@ -529,8 +572,16 @@ function renderSteps(el, steps, cur) {
   (steps || []).forEach((st) => {
     const li = document.createElement('li');
     li.className = st.state || '';
-    const t = st.info ? `${st.info.robot_s}s` : '';
-    li.innerHTML = `<span class="o">#${st.block} ${st.orient}</span><span class="m">${MODE[st.orient]}</span><span class="muted">${t}</span>`;
+    const label = document.createElement('span');
+    label.className = 'o';
+    label.textContent = `#${st.block} ${CFG.block_set === 'mixed' ? st.kind + ' ' : ''}${st.orient}`;
+    const action = document.createElement('span');
+    action.className = 'm';
+    action.textContent = st.info?.reason || MODE[st.orient];
+    const state = document.createElement('span');
+    state.className = 'muted';
+    state.textContent = st.info?.robot_s != null ? `${st.info.robot_s}s` : (['skipped', 'failed'].includes(st.state) ? st.state : '');
+    li.append(label, action, state);
     el.appendChild(li);
   });
 }
@@ -553,7 +604,10 @@ function finishSim(j) {
     $('#toRobotBtn').classList.remove('hidden');
   } else {
     st.className = 'verdict bad';
-    st.innerHTML = `<div class="t">✗ ${j.state === 'stopped' ? 'Stopped' : 'Simulation failed'}</div>${j.error || (r && r.report && r.report.error) || ''}`;
+    const title = document.createElement('div');
+    title.className = 't';
+    title.textContent = `✗ ${j.state === 'stopped' ? 'Stopped' : 'Simulation failed'}`;
+    st.replaceChildren(title, document.createTextNode(j.error || r?.report?.error || ''));
   }
   if (r && r.placement && r.placement.length) {
     $('#simResult').innerHTML = '<table class="res"><tr><th>block</th><th>position error</th><th>angle error</th></tr>' +
@@ -673,8 +727,10 @@ function renderStatus(st) {
   else if (done.handeye) $('#touchInfo').textContent = st.touch_ready ? 'surface measured — now ② Auto touch (or jog + Set)' : 'to do (needed after every camera calibration)';
   const ws = st.workspace;
   if (ws) {
+    const defaults = CFG.default_supply_size;
+    $('#supplyDefault').classList.toggle('hidden', ws.supply.size.every((v, i) => v === defaults[i]));
     const f = (c) => `(${c[0].toFixed(3)}, ${c[1].toFixed(3)})`;
-    $('#workInfo').innerHTML = `build ${f(ws.build.center)} · supply ${f(ws.supply.center)} · table z ${(ws.table_z * 1000).toFixed(1)} mm` +
+    $('#workInfo').innerHTML = `build ${f(ws.build.center)} · supply ${f(ws.supply.center)} (${ws.supply.size.map(v => Math.round(1000 * v)).join(' × ')} mm) · table z ${(ws.table_z * 1000).toFixed(1)} mm` +
       ((st.warnings || []).length ? `<br><span style="color:var(--warn)">${st.warnings.join('<br>')}</span>` : '');
   }
   if (st.scan) {
@@ -728,6 +784,9 @@ $('#bundleBtn').addEventListener('click', async () => {
   } catch (e) { $('#bundleInfo').textContent = ''; toast(e.message, true, 8000); }
   b.disabled = false;
 });
+$('#supplyDefault').addEventListener('click', () => act('/api/real/workspace', {
+  action: 'set', supply: { size: CFG.default_supply_size }
+}, 'Supply area resized.'));
 $('#areaDefault').addEventListener('click', () => act('/api/real/workspace', { action: 'default' }, 'Areas reset around the camera view.'));
 $('#camStream').addEventListener('click', async (ev) => {
   const img = ev.currentTarget;
@@ -741,7 +800,7 @@ $('#camStream').addEventListener('click', async (ev) => {
   const res = await act('/api/real/workspace', { action: 'click', target, u, v }, `${target} area moved.`);
   if (res && res.warnings && res.warnings.length) toast(res.warnings.join(' · '), true, 7000);
 });
-$('#scanBtn').addEventListener('click', async () => { if (await act('/api/real/scan', {})) pollJob(); });
+$('#scanBtn').addEventListener('click', async () => { if (await act('/api/real/scan', S.check?.ok ? { structure: structure() } : {})) pollJob(); });
 $('#twinBtn').addEventListener('click', () => {
   if (!S.status || !S.status.scan) { toast('Scan the table first.', true); return; }
   $('#simTwin').checked = true; $('#simGuard').checked = $('#realGuard').checked; setTab('sim'); startSim(true);
@@ -749,14 +808,20 @@ $('#twinBtn').addEventListener('click', () => {
 $('#realSpeed').addEventListener('input', () => { $('#realSpeedLbl').textContent = `${$('#realSpeed').value}%`; });
 $('#execBtn').addEventListener('click', async () => {
   if (!S.check || !S.check.ok) { toast('The structure is not buildable.', true); return; }
-  if (!window.confirm('The real robot will start moving.\n\n• supply blocks upright, build plate empty\n• nobody inside the workspace\n• one hand on the E-stop\n\nStart?')) return;
+  if (!window.confirm('The real robot will start moving.\n\n• table matches the scan, including any blocks already placed\n• nobody inside the workspace\n• one hand on the E-stop\n\nStart?')) return;
   $('#realResult').innerHTML = '';
   if (await act('/api/real/execute', { structure: structure(), speed: +$('#realSpeed').value / 100, verify: $('#realVerify').checked, guard: $('#realGuard').checked })) pollJob();
 });
 function updateReal(j) { renderSteps($('#realSteps'), (j.progress || {}).steps, (j.progress || {}).current); }
 function finishReal(j) {
   const ok = j.result && j.result.ok;
-  $('#realResult').innerHTML = `<div class="verdict ${ok ? 'ok' : 'bad'}"><div class="t">${ok ? '✓ Structure built' : '✗ ' + (j.state === 'stopped' ? 'Stopped' : 'Failed')}</div>${ok ? `robot time ${j.result.report.robot_time.toFixed(0)} s` : (j.error || '')}</div>`;
+  const result = document.createElement('div');
+  result.className = `verdict ${ok ? 'ok' : 'bad'}`;
+  const title = document.createElement('div');
+  title.className = 't';
+  title.textContent = ok ? '✓ Structure built' : `✗ ${j.state === 'stopped' ? 'Stopped' : 'Build incomplete'}`;
+  result.append(title, document.createTextNode(ok ? `robot time ${j.result.report.robot_time.toFixed(0)} s` : (j.error || '')));
+  $('#realResult').replaceChildren(result);
 }
 setInterval(() => { if (S.tab === 'robot' && S.connected && S.jobState !== 'running') refreshStatus(); }, 2500);
 
@@ -766,12 +831,28 @@ setInterval(() => { if (S.tab === 'robot' && S.connected && S.jobState !== 'runn
     CFG = await api('/api/config');
   } catch (e) { toast('Cannot reach the server.', true, 10000); return; }
   DIM = CFG.block_mm; PLATE = CFG.build_size_mm;
-  if (CFG.block_color) BLOCK_COLOR = new THREE.Color().setRGB(...CFG.block_color.map((v) => Math.min(1, v * 1.25))).getHex();
+  S.kind = CFG.default_kind;
+  for (const [kind, spec] of Object.entries(CFG.block_sets)) {
+    COLORS[kind] = new THREE.Color().setRGB(...spec.color.map(v => Math.min(1, v * 1.25))).getHex();
+  }
+  if (CFG.block_set === 'mixed') {
+    $('#materialRow').classList.remove('hidden');
+    for (const kind of Object.keys(CFG.inventory)) {
+      $('#material').add(new Option(`${kind} · ${CFG.block_sets[kind].mm[2]} mm`, kind));
+    }
+    $('#material').value = S.kind;
+    $('#material').addEventListener('change', e => {
+      S.kind = e.target.value;
+      showGhost(null);
+      hint();
+    });
+  }
   const sw = $('#blockSet');
-  for (const [name, b] of Object.entries(CFG.block_sets || {})) {
+  for (const name of CFG.block_modes) {
+    const b = CFG.block_sets[name];
     const btn = document.createElement('button');
-    btn.textContent = `${name} ${b.mm.join('×')} (${b.max})`;
-    btn.title = `Use the ${name} blocks: ${b.mm.join(' × ')} mm, at most ${b.max}`;
+    btn.textContent = name;
+    btn.title = b ? `Use ${b.mm.join(' × ')} mm blocks, up to ${b.max}` : 'Use both thicknesses in one structure';
     if (name === CFG.block_set) btn.classList.add('on');
     btn.disabled = !!CFG.block_set_locked;
     btn.addEventListener('click', async () => {
@@ -792,7 +873,12 @@ setInterval(() => { if (S.tab === 'robot' && S.connected && S.jobState !== 'runn
   }
   if (CFG.llm) $('#agentKey').classList.add('hidden');
   $('#simSpeed').value = Math.round(CFG.motion.speed * 100); $('#simSpeedLbl').textContent = `${$('#simSpeed').value}%`;
+  $('#simBlocks').max = CFG.max_blocks;
   $('#simBlocks').value = CFG.max_blocks;
+  $('#simGuard').checked = CFG.motion.guarded_place;
+  $('#realGuard').checked = CFG.motion.guarded_place;
+  $('#randN').replaceChildren(new Option('auto size', ''));
+  for (let n = 1; n <= CFG.max_blocks; n++) $('#randN').add(new Option(n, n));
   logLine(`ready · OpenGL backend: ${CFG.gl || 'n/a'} · ROS 2: ${CFG.ros ? 'found' : 'not found (simulation only)'} · robot: ${CFG.robot_name}`);
   hint(); renderVerdict();
   await loadPreset('bridge');

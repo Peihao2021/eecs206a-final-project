@@ -52,24 +52,53 @@ PRESETS.update({
     "steps": {"title": "Steps", "only": "thick", "blocks": [("flat", 0, -25, 0), ("flat", 0, 25, 0), ("flat", 0, 25, 0)]},
 })
 
+# Kinds follow the preset's drop order. Spanning beams have level supports.
+MIXED_PRESETS = {
+    "bridge": ("thick", "thick", "thin"),
+    "gate": ("thick", "thick", "thin", "thick"),
+    "tower": ("thick", "thin", "thick", "thin", "thick"),
+    "double_bridge": ("thin", "thin", "thin", "thin", "thick", "thick"),
+    "stairs": ("thin", "thick", "thin", "thin", "thick", "thin"),
+    "pyramid": ("thick", "thick", "thick", "thin", "thin", "thick"),
+    "temple": ("thin", "thin", "thin", "thin", "thick", "thick", "thin", "thin", "thin", "thick"),
+    "pillars": ("thin", "thin", "thick", "thin", "thin", "thick", "thin"),
+    "pyramid5": ("thick", "thick", "thick", "thin", "thin"),
+    "double_bridge3": ("thick", "thick", "thick", "thin", "thin"),
+    "arch": ("thick", "thick", "thin", "thick"),
+    "steps": ("thick", "thick", "thin"),
+}
+
+# Thin posts under heavy lintels need more bearing area. These x centres bring the posts
+# under their lintels and leave a wider bearing for the upper span in the Stonehenge design.
+MIXED_POST_LAYOUTS = {
+    "double_bridge": (-40, -10, 10, 40, -25, 25),
+    "temple": (-40, -10, 10, 40, -25, 25, -15, 15, 0, 0),
+    "pillars": (-47.5, -17.5, -32.5, 17.5, 47.5, 32.5, 0),
+}
+
 
 def presets(cfg: Config) -> dict[str, dict]:
     """The presets that can be built with the block set in use."""
     sel, n = cfg.d.get("block_set"), cfg["block"]["max_count"]
+    if sel == "mixed":
+        inventory = cfg.inventory
+        return {k: PRESETS[k] for k, kinds in MIXED_PRESETS.items()
+                if all(kinds.count(kind) <= qty for kind, qty in inventory.items())}
     return {k: v for k, v in PRESETS.items() if len(v["blocks"]) <= n and v.get("only", sel) == sel}
 
 
 def preset(name: str, cfg: Config) -> St.Structure:
     p = PRESETS[name]
-    s = St.make(p["blocks"], cfg.dims * 1000, p["title"])
-    return s
+    kinds = MIXED_PRESETS[name] if cfg.d["block_set"] == "mixed" else None
+    blocks = p["blocks"]
+    if kinds and name in MIXED_POST_LAYOUTS:
+        blocks = [(o, yaw, x, y) for (o, yaw, _, y), x in zip(blocks, MIXED_POST_LAYOUTS[name], strict=True)]
+    return St.make(blocks, cfg, p["title"], kinds=kinds)
 
 
 def check(s: St.Structure, cfg: Config, gw: GripperWorld | None = None, physics: bool = True) -> dict:
     """Full verdict used by the UI: rules -> assembly order -> physics."""
-    dims_mm = cfg.dims * 1000
-    plate = np.array(cfg["workspace"]["build"]["size"]) * 1000
-    rep = s.validate(dims_mm, cfg["block"]["max_count"], plate)
+    rep = s.validate(cfg)
     out = {"ok": False, "rules": rep, "errors": list(rep["errors"]), "warnings": list(rep["warnings"]),
            "plan": None, "physics": None}
     if not rep["ok"]:
@@ -112,10 +141,10 @@ def random_structure(cfg: Config, n: int | None = None, seed: int | None = None,
                      gw: GripperWorld | None = None, tries: int = 40) -> St.Structure:
     """Grow a random, rule-abiding, gripper-buildable structure block by block."""
     rng = np.random.default_rng(seed)
-    dims_mm = cfg.dims * 1000
-    plate = np.array(cfg["workspace"]["build"]["size"]) * 1000
-    gw = gw or GripperWorld(cfg, 12)
     nmax = cfg["block"]["max_count"]
+    gw = gw or GripperWorld(cfg, max(12, nmax))
+    inventory = cfg.inventory
+    mixed = len(inventory) > 1
     best = None
     for attempt in range(tries):
         target = int(n) if n else int(rng.integers(min(5, max(3, nmax - 2)), nmax + 1))
@@ -124,17 +153,23 @@ def random_structure(cfg: Config, n: int | None = None, seed: int | None = None,
         s = St.Structure(name="Random")
         fails = 0
         while len(s.blocks) < target and fails < 60:
+            kind = cfg.default_kind
+            if mixed:
+                used = {k: sum(b.kind == k for b in s.blocks) for k in inventory}
+                available = [k for k in inventory if used[k] < inventory[k]]
+                unseen = [k for k in available if not used[k]]
+                kind = str(rng.choice(unseen or available))
             orient = rng.choice(["upright", "flat", "side"], p=[0.42, 0.42, 0.16])
             yaw = int(rng.choice([0, 90]))
-            e = g.block_extents(orient, yaw, dims_mm)
+            e = g.block_extents(orient, yaw, cfg.dims_for(kind) * 1000)
             if s.blocks and rng.random() < 0.75:
                 # anchor on an existing block (its centre, its ends, or the midpoint to a neighbour)
                 a = s.blocks[int(rng.integers(len(s.blocks)))]
                 cands = [(a.x, a.y)]
-                ea = a.ext(dims_mm)
+                ea = a.ext(cfg)
                 cands += [(a.x + sx * (ea[0] - e[0]) / 2, a.y + sy * (ea[1] - e[1]) / 2) for sx in (-1, 1) for sy in (-1, 1)]
                 for b in s.blocks:
-                    if b is not a and abs(b.hi(dims_mm)[2] - a.hi(dims_mm)[2]) < 0.5 and \
+                    if b is not a and abs(b.hi(cfg)[2] - a.hi(cfg)[2]) < 0.5 and \
                        np.hypot(b.x - a.x, b.y - a.y) < 62:
                         cands.append(((a.x + b.x) / 2, (a.y + b.y) / 2))
                 x, y = cands[int(rng.integers(len(cands)))]
@@ -142,18 +177,19 @@ def random_structure(cfg: Config, n: int | None = None, seed: int | None = None,
                 x = float(rng.integers(-8, 9)) * 10.0
                 y = float(rng.integers(-3, 4)) * 10.0
             new = []
-            for mx in ((1, -1) if symmetric and abs(x) > 6 else (1,)):
-                trial = St.make([(orient, yaw, mx * x, y)], dims_mm)       # snap to the lattice
+            mirror = symmetric and abs(x) > 6 and not (mixed and target == 2 and not s.blocks)
+            for mx in ((1, -1) if mirror else (1,)):
+                trial = St.make([(orient, yaw, mx * x, y)], cfg, kinds=[kind])
                 b = trial.blocks[0]
-                b.z = s.drop_height(orient, yaw, b.x, b.y, dims_mm)
+                b.z = s.drop_height(orient, yaw, b.x, b.y, cfg, kind=kind)
                 new.append(b)
             cand = s.copy()
             ok = True
             for b in new:
                 cand.blocks.append(b)
                 cand.renumber()
-                if len(cand.blocks) > target or not cand.validate(dims_mm, nmax, plate)["ok"] \
-                        or not _good_footing(cand, len(cand.blocks) - 1, dims_mm) \
+                if len(cand.blocks) > target or not cand.validate(cfg)["ok"] \
+                        or not _good_footing(cand, len(cand.blocks) - 1, cfg) \
                         or not A.feasible_last(cand, cfg, gw):
                     ok = False
                     break
@@ -161,7 +197,7 @@ def random_structure(cfg: Config, n: int | None = None, seed: int | None = None,
                 s = cand
             else:
                 fails += 1
-        if len(s.blocks) < 3:
+        if len(s.blocks) < min(target, 3) or (mixed and target >= 2 and len({b.kind for b in s.blocks}) < 2):
             continue
         verdict = check(s, cfg, gw)
         if verdict["ok"]:
@@ -181,17 +217,24 @@ def llm_available() -> bool:
 
 
 def _system_prompt(cfg: Config) -> str:
-    L, W, T = (cfg.dims * 1000).round(1)
+    W = cfg.dims[1] * 1000
     px, py = (np.array(cfg["workspace"]["build"]["size"]) * 1000).round()
     gr = cfg["gripper"]
     side_gap = (gr["open_width"] / 2 + gr["finger_thickness"]) * 1000 + 2
-    return f"""You design small free-standing structures made of identical domino blocks that a robot arm will build.
+    material = "\n".join(f"  {kind}: at most {qty} blocks, L x W x T = "
+                         + " x ".join(f"{v:g}" for v in cfg.dims_for(kind) * 1000) + " mm"
+                         for kind, qty in cfg.inventory.items())
+    selection = ("Use both available kinds unless the user asks for only one."
+                 if len(cfg.block_kinds) > 1 else f"Use {cfg.default_kind} blocks.")
+    return f"""You design small free-standing structures made of domino blocks that a robot arm will build.
 
-BLOCK: a box {L:g} x {W:g} x {T:g} mm.  At most {cfg['block']['max_count']} blocks.
+BLOCK INVENTORY (L = length, W = width, T = thickness, all in mm):
+{material}
+{selection} Set kind on each block. For bridges, the supports must finish at the same elevation.
 ORIENTATIONS (axis-aligned sizes at yaw=0 as x,y,z; yaw=90 swaps x and y):
-  "upright": {W:g} x {T:g} x {L:g}  (standing on its smallest face, {L:g} mm tall)
-  "side":    {L:g} x {T:g} x {W:g}  (lying on its long thin edge, {W:g} mm tall)
-  "flat":    {L:g} x {W:g} x {T:g}  (lying on its largest face, {T:g} mm tall)
+  "upright": W x T x L  (standing on its smallest face)
+  "side":    L x T x W  (lying on its long thin edge)
+  "flat":    L x W x T  (lying on its largest face)
 COORDINATES: x,y in mm are the block CENTRE on a build plate of {px:g} x {py:g} mm centred at (0,0).
 Blocks are dropped straight down in the order you list them and come to rest on the table or on
 whatever is below, so you never give z.  Use multiples of 2.5 mm so that faces line up.
@@ -203,10 +246,10 @@ RULES
     block by opening fully.  Consequences:
     - a "flat" block is held across its {W:g} mm width: keep both long sides free (no neighbour at the
       same height within {side_gap - W / 2:.0f} mm of the long edges); blocks may touch end-to-end.
-    - an "upright" block is held either across its {T:g} mm thickness or across its {W:g} mm width, near
+    - an "upright" block is held either across its thickness or across its {W:g} mm width, near
       its top; at least one of those two directions must be free of other tall blocks within {side_gap:.0f} mm
       of the block centre.  Two uprights may touch face to face.
-    - a "side" block is held across its {T:g} mm thickness: no neighbour within {side_gap:.0f} mm of its big faces.
+    - a "side" block is held across its thickness: no neighbour within {side_gap:.0f} mm of its big faces.
     - a block cannot be inserted under something that is already there, nor squeezed between two
       blocks that touch it on opposite sides.
  3. The robot places blocks with about {cfg['design']['tolerance_mm']:g} mm error, so every block needs a wide footing: each
@@ -215,7 +258,7 @@ RULES
  4. Prefer interesting 2-3 level structures: pillars with lintels, arches, towers, stairs, gates.
 
 Answer with JSON only:
-{{"name": "<short name>", "blocks": [{{"orient": "upright|side|flat", "yaw": 0|90, "x": <mm>, "y": <mm>}}, ...],
+{{"name": "<short name>", "blocks": [{{"kind": "{'|'.join(cfg.block_kinds)}", "orient": "upright|side|flat", "yaw": 0|90, "x": <mm>, "y": <mm>}}, ...],
   "note": "<one sentence>"}}"""
 
 
@@ -239,10 +282,9 @@ def llm_structure(cfg: Config, prompt: str, api_key: str | None = None, model: s
     if not api_key:
         raise RuntimeError("no OpenAI API key (set OPENAI_API_KEY or paste a key in the UI)")
     model = model or os.environ.get("DOMINO_LLM_MODEL", "gpt-5.4")
-    gw = gw or GripperWorld(cfg, 12)
-    dims_mm = cfg.dims * 1000
+    gw = gw or GripperWorld(cfg, max(12, cfg["block"]["max_count"]))
     msgs = [{"role": "system", "content": _system_prompt(cfg)},
-            {"role": "user", "content": prompt.strip() or "Surprise me with a nice structure that uses 6-10 blocks."}]
+            {"role": "user", "content": prompt.strip() or "Surprise me with a nice structure using the available blocks."}]
     last_err = "no answer"
     for r in range(rounds):
         txt = _chat(msgs, model, api_key)
@@ -252,7 +294,10 @@ def llm_structure(cfg: Config, prompt: str, api_key: str | None = None, model: s
                     for b in data["blocks"]]
             if any(o not in g.ORIENTS for o, *_ in spec) or any(y not in (0, 90) for _, y, *_ in spec):
                 raise ValueError("orient must be upright/side/flat and yaw 0 or 90")
-            s = St.make(spec, dims_mm, str(data.get("name", "Agent design"))[:40])
+            kinds = [b["kind"] if len(cfg.block_kinds) > 1 else b.get("kind", cfg.default_kind) for b in data["blocks"]]
+            if any(k not in cfg.block_kinds for k in kinds):
+                raise ValueError(f"kind must be one of {', '.join(cfg.block_kinds)}")
+            s = St.make(spec, cfg, str(data.get("name", "Agent design"))[:40], kinds=kinds)
         except Exception as e:                          # malformed answer
             last_err = f"could not parse the answer: {e}"
             msgs += [{"role": "assistant", "content": txt}, {"role": "user", "content": f"Invalid JSON/fields ({e}). Send corrected JSON only."}]

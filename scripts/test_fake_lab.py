@@ -29,9 +29,9 @@ import numpy as np  # noqa: E402
 from domino import assembly as A, generator as Gn, geometry as g, simsetup  # noqa: E402
 from domino.config import CALIB_DIR, Config  # noqa: E402
 
-PORT = 8021
+PORT = int(os.environ.get("E2E_PORT", "8021"))
 BASE = f"http://127.0.0.1:{PORT}"
-STATE = Path("/tmp/fake_lab_state.json")
+STATE = Path(os.environ.get("FAKE_LAB_STATE", "/tmp/fake_lab_state.json"))
 
 
 def call(path, body=None, timeout=60):
@@ -70,11 +70,13 @@ def truth():
 
 def main():
     preset = sys.argv[1] if len(sys.argv) > 1 else "gate"
-    (CALIB_DIR / "fakelab.json").unlink(missing_ok=True)
-    env = dict(os.environ, DOMINO_ROBOT="fakelab", DOMINO_BRIDGE_PORT="5761")
+    from uuid import uuid4
+    robot = f"fakelab_{uuid4().hex[:10]}"
+    env = dict(os.environ, DOMINO_ROBOT=robot, DOMINO_BRIDGE_PORT=os.environ.get("DOMINO_BRIDGE_PORT", "5761"))
     env.pop("PYTHONPATH", None)
-    srv = subprocess.Popen([str(ROOT / ".venv/bin/python"), "-m", "domino.server", "--no-browser", "--port", str(PORT)],
-                           cwd=ROOT, env=env, stdout=open("/tmp/fake_lab_server.log", "w"), stderr=subprocess.STDOUT)
+    with STATE.with_name(f"{STATE.stem}_server_{PORT}.log").open("w") as log:
+        srv = subprocess.Popen([str(ROOT / ".venv/bin/python"), "-m", "domino.server", "--no-browser", "--port", str(PORT)],
+                               cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
     try:
         for _ in range(60):
             try:
@@ -108,7 +110,7 @@ def main():
         print("[4] camera calibration (tag side entered: 150 mm)")
         call("/api/real/calib/handeye", {"tag_size_mm": 150})
         j = wait_job("camera calibration")
-        cfg = Config.load(calib="fakelab")
+        cfg = Config.load(calib=robot)
         X, Xt = cfg.T_flange_cam, np.array(tr["T_flange_cam"])
         e_t = np.linalg.norm(X[:3, 3] - Xt[:3, 3]) * 1000
         e_r = np.degrees(g.rot_angle(X[:3, :3], Xt[:3, :3]))
@@ -139,6 +141,9 @@ def main():
         j = wait_job("scan")
         print(f"    {j['result']['count']} blocks found ({j['result']['upright']} upright)")
         assert j["result"]["count"] == len(tr["blocks"])
+        from collections import Counter
+        seen = call("/api/real/status")["scan"]["detections"]
+        assert Counter(d["kind"] for d in seen) == Counter(tr["block_kinds"]), "wrong material count in the scan"
         s = call(f"/api/preset/{preset}")
         print(f"[8] digital-twin simulation of '{preset}' ({len(s['blocks'])} blocks)")
         guard = os.environ.get("E2E_GUARD") == "1"
@@ -156,10 +161,16 @@ def main():
         from domino.structure import Structure
         true_cfg = Config.load(calib=None, overrides={"workspace": {"table_z": tr["table_z"]}})
         plane = Plane(np.array(tr["plane"]["n"]), tr["plane"]["d"]) if tr.get("plane") else None
-        targets = A.target_poses(Structure.from_json(s), true_cfg, simsetup.true_build_frame(true_cfg, plane))
-        errs = simsetup.placement_errors(targets, [np.array(T) for T in truth()["blocks"]])
+        structure = Structure.from_json(s)
+        targets = A.target_poses(structure, true_cfg, simsetup.true_build_frame(true_cfg, plane))
+        got = truth()
+        errs = simsetup.placement_errors(targets, [np.array(T) for T in got["blocks"]],
+                                         [b.kind or true_cfg.default_kind for b in structure.blocks], got["block_kinds"])
         for e in errs:
-            print(f"    block {e['block']}: {e['pos_mm']:.2f} mm, {e['ang_deg']:.2f} deg {'OK' if e['ok'] else 'BAD'}")
+            if e["pos_mm"] is None:
+                print(f"    block {e['block']}: matching material missing")
+            else:
+                print(f"    block {e['block']}: {e['pos_mm']:.2f} mm, {e['ang_deg']:.2f} deg {'OK' if e['ok'] else 'BAD'}")
         ok = all(e["ok"] for e in errs)
         print("[10] pack lab data")
         r = call("/api/real/bundle", {}, timeout=120)
@@ -175,7 +186,7 @@ def main():
         return 0 if ok else 1
     finally:
         srv.terminate()
-        (CALIB_DIR / "fakelab.json").unlink(missing_ok=True)
+        (CALIB_DIR / f"{robot}.json").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

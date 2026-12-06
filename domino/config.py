@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import time
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 
 import numpy as np
@@ -36,6 +37,27 @@ def _deep_update(base: dict, over: dict) -> dict:
     return base
 
 
+def _save_json(path: Path, data: dict):
+    with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+        temp_path = Path(handle.name)
+        try:
+            json.dump(data, handle, indent=2)
+            handle.flush()
+            os.replace(temp_path, path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+
+def _select_block_set(data: dict):
+    mode = data["block_set"]
+    sets = data["block_sets"]
+    if mode not in (*sets, "mixed"):
+        raise ValueError(f"unknown block_set '{mode}' (available: {', '.join((*sets, 'mixed'))})")
+    data["block"] = dict(sets["thick" if mode == "mixed" else mode])
+    if mode == "mixed":
+        data["block"]["max_count"] = sum(spec["max_count"] for spec in sets.values())
+
+
 def robot_name() -> str:
     """Lab workstations export EE106_UR_ROBOT_NAME; calibration files are keyed by it."""
     name = os.environ.get("DOMINO_ROBOT") or os.environ.get("EE106_UR_ROBOT_NAME") or "default"
@@ -65,11 +87,10 @@ class Config:
             data["_calibration"] = cls.calibration_status(name)
         if overrides:
             _deep_update(data, copy.deepcopy(overrides))
-        # the block set in use (thin / thick) fills in `block`
+        # Keep the dimensions of each physical kind, including common material overrides.
         sets = data.get("block_sets") or {}
-        if data.get("block_set") not in sets:
-            raise ValueError(f"unknown block_set '{data.get('block_set')}' (available: {', '.join(sets)})")
-        data["block"] = {**sets[data["block_set"]], **(data.get("block") or {})}
+        data["block_sets"] = {k: {**spec, **(data.get("block") or {})} for k, spec in sets.items()}
+        _select_block_set(data)
         return cls(data, name)
 
     @staticmethod
@@ -96,17 +117,19 @@ class Config:
                 "exists": Config.calibration_file(name).exists()}
 
     @staticmethod
-    def write_calibration(name: str, config_patch: dict, step: str | None = None, info: dict | None = None):
+    def write_calibration(name: str, config_patch: dict, step: str | tuple[str, ...] | None = None, info: dict | None = None):
         """Merge ``config_patch`` into calibration/<name>.json (creates it if needed)."""
         CALIB_DIR.mkdir(exist_ok=True)
         c = Config.read_calibration(name)
         c["version"] = CALIB_VERSION
         _deep_update(c.setdefault("config", {}), config_patch)
         if step:
-            c.setdefault("done", {})[step] = time.strftime("%Y-%m-%d %H:%M:%S")
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            for key in (step,) if isinstance(step, str) else step:
+                c.setdefault("done", {})[key] = stamp
         if info:
             _deep_update(c.setdefault("info", {}), info)
-        Config.calibration_file(name).write_text(json.dumps(c, indent=2))
+        _save_json(Config.calibration_file(name), c)
         return c
 
     @staticmethod
@@ -119,12 +142,16 @@ class Config:
         if any(st in c.get("done", {}) for st in steps):
             for st in steps:
                 c.get("done", {}).pop(st, None)
-            f.write_text(json.dumps(c, indent=2))
+            _save_json(f, c)
 
     def copy(self, overrides: dict | None = None) -> "Config":
         d = copy.deepcopy(self.d)
         if overrides:
             _deep_update(d, overrides)
+            for spec in d["block_sets"].values():
+                _deep_update(spec, overrides.get("block", {}))
+            if {"block_set", "block_sets", "block"}.intersection(overrides):
+                _select_block_set(d)
         return Config(d, self.calib_name)
 
     def __getitem__(self, k):
@@ -132,9 +159,48 @@ class Config:
 
     # ------------------------------------------------------------------ derived quantities
     @property
+    def default_kind(self) -> str:
+        return "thick" if self.d["block_set"] == "mixed" else self.d["block_set"]
+
+    @property
+    def block_kinds(self) -> tuple[str, ...]:
+        return tuple(self.d["block_sets"]) if self.d["block_set"] == "mixed" else (self.default_kind,)
+
+    @property
+    def inventory(self) -> dict[str, int]:
+        return {kind: self.block_spec(kind)["max_count"] for kind in self.block_kinds}
+
+    def block_spec(self, kind: str | None = None) -> dict:
+        kind = self.default_kind if kind is None else kind
+        if kind == self.d["block_set"] and kind != "mixed":
+            return self.d["block"]
+        if kind not in self.d["block_sets"]:
+            raise ValueError(f"unknown block kind '{kind}'")
+        return self.d["block_sets"][kind]
+
+    def dims_for(self, kind: str | None = None) -> np.ndarray:
+        spec = self.block_spec(kind)
+        return np.array([spec["L"], spec["W"], spec["T"]], float)
+
+    def for_kind(self, kind: str | None = None) -> "Config":
+        """A per-block view for geometry and grasp routines, sharing robot and workspace settings."""
+        kind = self.default_kind if kind is None else kind
+        if kind == self.d["block_set"] and kind != "mixed":
+            return self
+        return Config({**self.d, "block_set": kind, "block": self.block_spec(kind)}, self.calib_name)
+
+    @property
     def dims(self) -> np.ndarray:
-        b = self.d["block"]
-        return np.array([b["L"], b["W"], b["T"]], float)
+        return self.dims_for()
+
+    @property
+    def supply_observe_height(self) -> float:
+        """Cover the entire supply rectangle at the top of an upright block (wide image axis first)."""
+        short, long = sorted(self.d["workspace"]["supply"]["size"])
+        cam = self.d["camera"]
+        depth = max((long + 0.020) * cam["fx"] / cam["width"], (short + 0.020) * cam["fy"] / cam["height"])
+        tallest = max(self.block_spec(k)["L"] for k in self.block_kinds)
+        return max(self.d["workspace"]["observe_height"], depth + tallest)
 
     @property
     def table_z(self) -> float:
@@ -201,14 +267,18 @@ class Config:
         return {
             "block_mm": [round(v * 1000, 3) for v in self.dims],
             "block_set": d.get("block_set"),
-            "block_sets": {k: {"mm": [round(v[x] * 1000, 1) for x in ("L", "W", "T")], "max": v["max_count"]}
+            "block_modes": [*d["block_sets"], "mixed"],
+            "default_kind": self.default_kind,
+            "inventory": self.inventory,
+            "block_sets": {k: {"mm": [round(v[x] * 1000, 1) for x in ("L", "W", "T")], "max": v["max_count"],
+                               "color": v["color"]}
                            for k, v in (d.get("block_sets") or {}).items()},
             "block_color": d["block"].get("color"),
             "max_blocks": d["block"]["max_count"],
             "build_size_mm": [round(v * 1000) for v in d["workspace"]["build"]["size"]],
             "gripper": d["gripper"],
             "workspace": d["workspace"],
-            "motion": {"speed": d["motion"]["speed"]},
+            "motion": {"speed": d["motion"]["speed"], "guarded_place": d["motion"]["guarded_place"]},
             "real": {"max_speed": d["real"]["max_speed"]},
             "calibration": d.get("_calibration", {}),
             "robot": self.calib_name,

@@ -31,7 +31,8 @@ class _Dist:
         self.robot_g = np.array([i for i in range(m.ngeom) if kind[i] in _ROBOT], int)
         self.robot_k = kind[self.robot_g]
         self.block_g = sc.block_gid.copy()
-        self.rb = m.geom_rbound.copy()
+        self.rb = m.geom_rbound
+        self.block_kinds = [self.cfg.default_kind] * sc.n_blocks
         self.robot_table_ok = np.array([_compatible(m, i, self.table_gid) for i in self.robot_g])
 
         self.set_table(np.array([0.0, 0.0, 1.0]), -self.cfg.table_z)
@@ -58,6 +59,19 @@ class _Dist:
 
     def _dist(self, g1: int, g2: int, dmax: float) -> float:
         return float(self.mj.mj_geomDistance(self.m, self.d, int(g1), int(g2), dmax, None))
+
+    def _resize_block(self, i: int, kind: str):
+        """Slots represent detections; only these kinematic worlds change size after compilation."""
+        if kind != self.block_kinds[i]:
+            self._resize_box(i, self.cfg.dims_for(kind))
+            self.block_kinds[i] = kind
+
+    def _resize_box(self, i: int, dims):
+        gi = self.block_g[i]
+        half = np.asarray(dims) / 2
+        self.m.geom_size[gi] = half
+        self.m.geom_rbound[gi] = np.linalg.norm(half)
+        self.m.geom_aabb[gi, 3:] = half
 
 
 class PlanningWorld(_Dist):
@@ -112,11 +126,13 @@ class PlanningWorld(_Dist):
         return bool(np.all(q >= self.lo - 1e-6) and np.all(q <= self.hi + 1e-6))
 
     # ------------------------------------------------------------------ belief
-    def set_block(self, i: int, T: np.ndarray | None):
+    def set_block(self, i: int, T: np.ndarray | None, kind: str | None = None):
         if T is None:
             self.block_T.pop(i, None)
             self.sc.park_block(self.d, i)
         else:
+            if kind is not None:
+                self._resize_block(i, kind)
             self.block_T[i] = np.array(T, float)
             self.sc.set_block(self.d, i, T)
 
@@ -124,6 +140,15 @@ class PlanningWorld(_Dist):
         for i in list(self.block_T):
             self.set_block(i, None)
         self.held = None
+
+    def set_observed_obstacle(self, i: int, T: np.ndarray, dims):
+        """A depth-measured occupied volume with no recognised material and no graspable identity."""
+        self._resize_box(i, dims)
+        self.block_kinds[i] = None
+        self.set_block(i, T)
+
+    def block_dims(self, i: int) -> np.ndarray:
+        return self.m.geom_size[self.block_g[i]] * 2
 
     def attach(self, i: int, T_tcp_block: np.ndarray):
         self.held = (i, np.array(T_tcp_block, float))
@@ -255,9 +280,13 @@ class GripperWorld(_Dist):
         self.n_active = 0
         self._init_dist()
 
-    def set_blocks(self, poses: list[np.ndarray]):
+    def set_blocks(self, poses: list[np.ndarray], kinds: list[str] | None = None):
+        if len(poses) > self.n_blocks or (kinds is not None and len(kinds) != len(poses)):
+            raise ValueError("each active pose needs a gripper-world slot and one block kind")
         for i in range(self.n_blocks):
             if i < len(poses):
+                kind = kinds[i] if kinds is not None else None
+                self._resize_block(i, kind or self.cfg.default_kind)
                 self.sc.set_block(self.d, i, poses[i])
             else:
                 self.sc.park_block(self.d, i)

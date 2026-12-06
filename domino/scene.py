@@ -164,12 +164,13 @@ def make_tag_png(tag_id: int = 7, dictionary: str = "DICT_5X5_250", px: int = 60
 
 # ----------------------------------------------------------------------------- full scene
 def build(cfg: Config, n_blocks: int = 10, mode: str = "sim", T_flange_cam: np.ndarray | None = None,
-          tag: dict | None = None) -> "Scene":
+          tag: dict | None = None, block_kinds: list[str] | None = None) -> "Scene":
     """mode: 'sim' (physics + visuals) | 'plan' (collision checking only) | 'gripper' (free gripper)."""
     mj = _mj()
     G = mj.mjtGeom
     physics = mode == "sim"
-    dims = cfg.dims
+    if block_kinds is not None and len(block_kinds) != n_blocks:
+        raise ValueError("one kind is required for every block")
     tz = cfg.table_z
 
     if mode == "gripper":
@@ -260,12 +261,14 @@ def build(cfg: Config, n_blocks: int = 10, mode: str = "sim", T_flange_cam: np.n
                            material="tag_mat", contype=0, conaffinity=0, group=1)
 
     # --- blocks
-    mu = cfg["block"]["friction"]
     for i in range(n_blocks):
+        kind = block_kinds[i] if block_kinds is not None else cfg.default_kind
+        material = cfg.block_spec(kind)
+        dims = cfg.dims_for(kind)
         b = w.add_body(name=f"block_{i}", pos=[3.0 + 0.12 * i, 3.0, 0.5])
         b.add_freejoint(name=f"block_{i}_j")
-        b.add_geom(name=f"block_{i}_geom", type=G.mjGEOM_BOX, size=dims / 2, mass=cfg["block"]["mass"],
-                   rgba=[*cfg["block"].get("color", [0.96, 0.96, 0.94]), 1], friction=[mu, 0.004, 0.0001], condim=4,
+        b.add_geom(name=f"block_{i}_geom", type=G.mjGEOM_BOX, size=dims / 2, mass=material["mass"],
+                   rgba=[*material["color"], 1], friction=[material["friction"], 0.004, 0.0001], condim=4,
                    solref=[0.003, 1], solimp=[0.95, 0.995, 0.0005, 0.5, 2], contype=1, conaffinity=1,
                    group=2 if physics else 0)
 
@@ -327,10 +330,12 @@ def _add_visuals(mj, spec, cfg: Config):
     w.add_geom(name="build_mat", type=G.mjGEOM_BOX, size=[b["size"][0] / 2, b["size"][1] / 2, 0.0003],
                pos=[b["center"][0], b["center"][1], tz - 0.0002], quat=g.quat_from_R(g.rot_z(np.radians(b["yaw_deg"]))),
                material="zone_build", contype=0, conaffinity=0, group=1)
+    yaw = g.rot_z(np.radians(s.get("yaw_deg", 0.0)))
     for dx, dy, hx, hy in ((0, 1, s["size"][0] / 2, 0.002), (0, -1, s["size"][0] / 2, 0.002),
                            (1, 0, 0.002, s["size"][1] / 2), (-1, 0, 0.002, s["size"][1] / 2)):
+        xy = np.array(s["center"]) + yaw[:2, :2] @ (np.array([dx, dy]) * s["size"] / 2)
         w.add_geom(type=G.mjGEOM_BOX, size=[hx, hy, 0.0003],
-                   pos=[s["center"][0] + dx * s["size"][0] / 2, s["center"][1] + dy * s["size"][1] / 2, tz - 0.0002],
+                   pos=[*xy, tz - 0.0002], quat=g.quat_from_R(yaw),
                    material="zone_supply", contype=0, conaffinity=0, group=1)
     # lights
     key = np.array([mid[0] + 0.5, mid[1] - 0.9, tz + 1.7])

@@ -78,6 +78,10 @@ class RobotBackend:
     def wait(self, seconds: float) -> None:
         raise NotImplementedError
 
+    def settle_for_camera(self, seconds: float) -> None:
+        """Prefer measured stillness where joint feedback supports it; otherwise use the fixed delay."""
+        self.wait(seconds)
+
     def check_stop(self):
         if self.stop_event.is_set():
             raise Stopped()

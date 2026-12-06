@@ -1,7 +1,7 @@
 """Target structure representation + the design rules.
 
 Design frame ("build frame"): origin at the centre of the build plate on the table, z up, units = mm.
-A block is (orient, yaw in {0, 90}, centre x, y, z).  Rules enforced here:
+A block has a material kind, an orientation, yaw in {0, 90}, and a centre (x, y, z).  Rules:
 
   R1  at most ``max_count`` blocks
   R2  axis aligned, all faces on a 2.5 mm lattice, inside the build plate
@@ -19,6 +19,7 @@ from dataclasses import dataclass, asdict, field
 import numpy as np
 
 from . import geometry as g
+from .config import Config
 
 GRID = 2.5           # mm lattice (all block dimensions are multiples of it)
 EPS = 1e-3           # mm
@@ -34,9 +35,11 @@ class Block:
     y: float
     z: float
     id: int = -1
+    kind: str | None = None
 
     def ext(self, dims_mm) -> np.ndarray:
-        return g.block_extents(self.orient, self.yaw, dims_mm)
+        dims = dims_mm.dims_for(self.kind) * 1000 if isinstance(dims_mm, Config) else dims_mm
+        return g.block_extents(self.orient, self.yaw, dims)
 
     def lo(self, dims_mm) -> np.ndarray:
         return np.array([self.x, self.y, self.z]) - self.ext(dims_mm) / 2
@@ -96,7 +99,8 @@ class Structure:
         blocks = []
         for i, b in enumerate(data.get("blocks", [])):
             blocks.append(Block(orient=str(b["orient"]), yaw=int(round(float(b.get("yaw", 0)))) % 180,
-                                x=float(b["x"]), y=float(b["y"]), z=float(b["z"]), id=int(b.get("id", i))))
+                                x=float(b["x"]), y=float(b["y"]), z=float(b["z"]), id=int(b.get("id", i)),
+                                kind=b.get("kind")))
         s = cls(blocks, name=str(data.get("name", "")))
         s.renumber()
         return s
@@ -129,9 +133,11 @@ class Structure:
                 out.append((j, np.array([x0, y0, x1, y1])))
         return out
 
-    def drop_height(self, orient: str, yaw: int, x: float, y: float, dims_mm, ignore: int | None = None) -> float:
+    def drop_height(self, orient: str, yaw: int, x: float, y: float, dims_mm, ignore: int | None = None,
+                    kind: str | None = None) -> float:
         """Centre z a block would have if dropped straight down at (x, y)."""
-        e = g.block_extents(orient, yaw, dims_mm)
+        dims = dims_mm.dims_for(kind) * 1000 if isinstance(dims_mm, Config) else dims_mm
+        e = g.block_extents(orient, yaw, dims)
         top = 0.0
         for j, o in enumerate(self.blocks):
             if j == ignore:
@@ -143,9 +149,14 @@ class Structure:
         return top + e[2] / 2
 
     # ------------------------------------------------------------------ rules
-    def validate(self, dims_mm, max_count: int = 10, plate_mm=(240.0, 200.0)) -> dict:
+    def validate(self, dims_mm, max_count: int | None = None, plate_mm=None) -> dict:
         errors, warnings = [], []
         n = len(self.blocks)
+        cfg = dims_mm if isinstance(dims_mm, Config) else None
+        if max_count is None:
+            max_count = cfg["block"]["max_count"] if cfg else 10
+        if plate_mm is None:
+            plate_mm = np.array(cfg["workspace"]["build"]["size"]) * 1000 if cfg else (240.0, 200.0)
 
         def err(block, code, msg):
             errors.append({"block": block, "code": code, "msg": msg})
@@ -155,12 +166,31 @@ class Structure:
         if n > max_count:
             err(None, "count", f"{n} blocks used, but only {max_count} are available.")
 
-        los = [b.lo(dims_mm) for b in self.blocks]
-        his = [b.hi(dims_mm) for b in self.blocks]
+        counts = {}
         for i, b in enumerate(self.blocks):
             if b.orient not in g.ORIENTS or b.yaw not in (0, 90):
                 err(i, "orient", f"Block {i}: orientation must be upright/side/flat with yaw 0 or 90.")
-                continue
+            if not np.isfinite([b.x, b.y, b.z]).all():
+                err(i, "coordinate", f"Block {i} needs finite centre coordinates.")
+            kind = b.kind
+            if kind is None and cfg:
+                kind = cfg.default_kind
+            if kind is not None:
+                if kind not in (cfg.block_kinds if cfg else ("thin", "thick")):
+                    err(i, "kind", f"Block {i} has kind '{kind}', unavailable in this block set.")
+                else:
+                    counts[kind] = counts.get(kind, 0) + 1
+        if cfg:
+            for kind, used in counts.items():
+                available = cfg.inventory[kind]
+                if used > available:
+                    err(None, "inventory", f"The design uses {used} {kind} blocks, but only {available} are available.")
+        if any(e["code"] in ("orient", "coordinate", "kind") for e in errors):
+            return {"ok": False, "errors": errors, "warnings": [], "supports": {}, "margins": {},
+                    "count": n, "counts": counts, "height_mm": None}
+        los = [b.lo(dims_mm) for b in self.blocks]
+        his = [b.hi(dims_mm) for b in self.blocks]
+        for i, b in enumerate(self.blocks):
             off = np.abs(los[i] / GRID - np.round(los[i] / GRID)) * GRID
             if np.any(off > EPS):
                 err(i, "grid", f"Block {i} is not aligned to the {GRID:g} mm grid.")
@@ -189,8 +219,9 @@ class Structure:
                 err(i, "floating", f"Block {i} is floating: it must rest on the table or on top of another block.")
 
         # stability, top-down: load = (mass, mass-weighted xy) carried by each block
-        mass = np.ones(n)
+        mass = np.array([cfg.block_spec(b.kind)["mass"] for b in self.blocks]) if cfg else np.ones(n)
         mom = np.array([[b.x, b.y] for b in self.blocks], float) if n else np.zeros((0, 2))
+        mom *= mass[:, None]
         order = sorted(range(n), key=lambda i: -los[i][2])
         margins: dict[int, float] = {}
         for i in order:
@@ -224,20 +255,24 @@ class Structure:
 
         height = max((h[2] for h in his), default=0.0)
         return {"ok": not errors, "errors": errors, "warnings": warnings, "supports": supports,
-                "margins": margins, "count": n, "height_mm": float(height)}
+                "margins": margins, "count": n, "counts": counts, "height_mm": float(height)}
 
 
 # ----------------------------------------------------------------------------- construction helper
-def make(spec: list[tuple], dims_mm, name: str = "") -> Structure:
+def make(spec: list[tuple], dims_mm, name: str = "", kinds: list[str] | None = None) -> Structure:
     """Build a structure from (orient, yaw, x, y) tuples dropped in order (z from gravity), or
     (orient, yaw, x, y, z) tuples with an explicit centre height."""
     s = Structure(name=name)
-    for item in spec:
+    if kinds is not None and len(kinds) != len(spec):
+        raise ValueError("one block kind is required for each placement")
+    for i, item in enumerate(spec):
         orient, yaw, x, y = item[:4]
-        e = g.block_extents(orient, yaw, dims_mm)
+        kind = kinds[i] if kinds is not None else (dims_mm.default_kind if isinstance(dims_mm, Config) else None)
+        dims = dims_mm.dims_for(kind) * 1000 if isinstance(dims_mm, Config) else dims_mm
+        e = g.block_extents(orient, yaw, dims)
         x = round((x - e[0] / 2) / GRID) * GRID + e[0] / 2        # snap faces to the lattice
         y = round((y - e[1] / 2) / GRID) * GRID + e[1] / 2
-        z = item[4] if len(item) > 4 else s.drop_height(orient, yaw, x, y, dims_mm)
-        s.blocks.append(Block(orient, int(yaw), float(x), float(y), float(z)))
+        z = item[4] if len(item) > 4 else s.drop_height(orient, yaw, x, y, dims_mm, kind=kind)
+        s.blocks.append(Block(orient, int(yaw), float(x), float(y), float(z), kind=kind))
     s.renumber()
     return s

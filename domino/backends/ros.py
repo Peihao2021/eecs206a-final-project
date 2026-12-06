@@ -6,6 +6,7 @@ import os
 import subprocess
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -111,10 +112,34 @@ def decode_depth(d: dict, blob: bytes) -> np.ndarray:
         a = np.frombuffer(blob, ">u2" if d.get("bigendian") else "<u2").reshape(h, d["step"] // 2)[:, :w]
         return a.astype(np.float32) * 0.001
     if enc == "32fc1":
-        a = np.frombuffer(blob, np.float32).reshape(h, d["step"] // 4)[:, :w].copy()
+        a = np.frombuffer(blob, ">f4" if d.get("bigendian") else "<f4").reshape(h, d["step"] // 4)[:, :w].astype(np.float32)
         a[~np.isfinite(a)] = 0.0
         return a
     raise RobotError(f"unsupported depth encoding '{d['encoding']}'")
+
+
+@lru_cache(maxsize=8)
+def _rectification(K, D, model, width, height):
+    """Map rectified pixels to source samples, keeping the output intrinsics K."""
+    import cv2
+    K = np.asarray(K).reshape(3, 3)
+    D = np.asarray(D)
+    if model == "equidistant" and len(D) == 4:
+        return cv2.fisheye.initUndistortRectifyMap(K, D, np.eye(3), K, (width, height), cv2.CV_32FC1)
+    if model in ("", "plumb_bob", "rational_polynomial"):
+        return cv2.initUndistortRectifyMap(K, D, None, K, (width, height), cv2.CV_32FC1)
+    raise RobotError(f"unsupported image distortion model '{model}'")
+
+
+def rectify(image, info, is_depth):
+    """Depth and tag corners must use the same rectified pinhole projection."""
+    D = tuple(info.get("D") or ())
+    if not D or max(map(abs, D)) < 1e-6:
+        return image
+    import cv2
+    h, w = image.shape[:2]
+    maps = _rectification(tuple(info["K"]), D, info.get("distortion_model") or "", w, h)
+    return cv2.remap(image, *maps, cv2.INTER_NEAREST if is_depth else cv2.INTER_LINEAR)
 
 
 def register_depth(depth: np.ndarray, K_d: np.ndarray, K_c: np.ndarray, T_color_depth: np.ndarray, shape_c) -> np.ndarray:
@@ -303,9 +328,8 @@ class RosRobot(RobotBackend):
     # ------------------------------------------------------------------ camera
     def _frame(self, after: float, depth: bool, wait: float) -> Frame:
         hdr, blobs = self.req("frame", timeout=wait + 3.0, after=after, depth=depth, wait=wait)
-        color = decode_color(hdr, blobs[0])
+        color = rectify(decode_color(hdr, blobs[0]), hdr, False)
         K = np.array(hdr["K"], float).reshape(3, 3)
-        D = np.array(hdr.get("D") or [], float)
         dimg = np.zeros(color.shape[:2], np.float32)
         if depth and hdr.get("depth"):
             dh = hdr["depth"]
@@ -314,15 +338,16 @@ class RosRobot(RobotBackend):
                 if dh.get("K") is None or dh.get("T_color_depth") is None:
                     raise RobotError("depth is not aligned to colour and the bridge has no depth->colour transform. "
                                      "Restart the camera with align_depth.enable:=true")
-                dimg = register_depth(dimg, np.array(dh["K"], float).reshape(3, 3), K, _quat_T(dh["T_color_depth"]),
+                dimg = register_depth(rectify(dimg, dh, True), np.array(dh["K"], float).reshape(3, 3), K, _quat_T(dh["T_color_depth"]),
                                       color.shape[:2])
             elif dimg.shape != color.shape[:2]:
                 raise RobotError("aligned depth and colour images have different sizes")
+            else:
+                dimg = rectify(dimg, hdr, True)
             c = self.cfg["camera"]
             dimg[(dimg < c["depth_min"]) | (dimg > c["depth_max"])] = 0.0
         q = np.array(hdr["q"], float) if hdr.get("q") else self.get_q()
-        return Frame(color=color, depth=dimg, K=K, q=q, stamp=float(hdr["t"]),
-                     dist=D if D.size and np.abs(D).max() > 1e-6 else None)
+        return Frame(color=color, depth=dimg, K=K, q=q, stamp=float(hdr["t"]))
 
     def capture(self) -> Frame:
         """A frame taken after the robot has come to rest: per-pixel median of several depth frames
@@ -332,15 +357,29 @@ class RosRobot(RobotBackend):
         t0 = time.time()
         f = self._frame(t0, True, 4.0)
         stack = [f.depth]
-        n_avg = int(self.cfg["real"].get("depth_frames", 5))
-        for _ in range(max(n_avg - 1, 0)):
+        q0 = f.q.copy()
+        n_avg = max(int(self.cfg["real"].get("depth_frames", 5)), 1)
+        moving = False
+        for _ in range(n_avg + 2):
+            if len(stack) >= n_avg:
+                break
             try:
                 g2 = self._frame(f.stamp + 1e-3, True, 1.0)
             except RobotError:
                 break
+            if np.abs(g2.q - q0).max() > 0.002:
+                # Reset the stack once the arm settles; a median across two wrist
+                # poses smears thin edges and biases the subsequent grasp centre.
+                stack = [g2.depth]
+                f, q0 = g2, g2.q.copy()
+                moving = True
+                continue
             stack.append(g2.depth)
             f.stamp = g2.stamp
             f.color = g2.color
+            f.q = g2.q
+        if moving and len(stack) < max(2, (n_avg + 1) // 2):
+            raise RobotError("the arm did not settle during RGB-D capture")
         if len(stack) > 1:
             S = np.stack(stack)
             valid = (S > 0).sum(0)
@@ -367,6 +406,36 @@ class RosRobot(RobotBackend):
         while time.time() < t_end:
             self.check_stop()
             time.sleep(min(0.05, max(t_end - time.time(), 0.0)))
+
+    def settle_for_camera(self, seconds: float) -> None:
+        """Return early only on distinct feedback samples showing the wrist at rest."""
+        deadline = time.monotonic() + seconds
+        first_q, first_stamp, last_stamp = None, None, None
+        stable_count = 0
+        while time.monotonic() < deadline:
+            self.check_stop()
+            try:
+                hdr, _ = self.req("joints", timeout=max(0.005, min(0.08, deadline - time.monotonic())))
+            except RobotError:
+                break
+            stamp = hdr.get("received_at")
+            if stamp is None or not 0 <= hdr["age"] <= 0.08:
+                break
+            if stamp != last_stamp:
+                q, qd = np.asarray(hdr["q"]), np.asarray(hdr["qd"])
+                if not np.isfinite(q).all() or not np.isfinite(qd).all() or (last_stamp is not None and stamp < last_stamp):
+                    break
+                if np.abs(qd).max() >= 0.005:
+                    first_q, first_stamp, stable_count = None, None, 0
+                elif first_q is None or np.abs(q - first_q).max() > 0.0008:
+                    first_q, first_stamp, stable_count = q, stamp, 1
+                else:
+                    stable_count += 1
+                    if stable_count >= 3 and stamp - first_stamp >= 0.08:
+                        return
+                last_stamp = stamp
+            self.wait(min(0.02, max(0.0, deadline - time.monotonic())))
+        self.wait(max(0.0, deadline - time.monotonic()))
 
     def annotate(self, text: str, sub: str | None = None) -> None:
         self.label = text

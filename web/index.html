@@ -39,6 +39,7 @@
     <!-- ================================ DESIGN ================================ -->
     <div class="tab" id="tab-design">
       <div class="row"><span class="muted small">Blocks on the table</span><div id="blockSet" class="switch"></div></div>
+      <label id="materialRow" class="hidden">Material for the next block <select id="material"></select></label>
       <h3>Add a block <span class="muted" id="countLbl"></span></h3>
       <div class="tools">
         <button class="tool" data-orient="upright" title="U"><svg viewBox="0 0 40 40"><path d="M14 8h9l4 3v22l-4-3h-9z M23 8v22 M14 30h9" /></svg>Upright<kbd>U</kbd></button>
@@ -89,6 +90,7 @@
         <label class="inl">Layout seed <input type="number" id="simSeed" value="7"></label>
       </div>
       <label class="check hidden" id="twinRow"><input type="checkbox" id="simTwin"> use the blocks scanned on the real table (digital twin)</label>
+      <label class="check"><input type="checkbox" id="simVerify" checked> check and correct each placement</label>
       <label class="check"><input type="checkbox" id="simGuard"> set blocks down by feel (wrist force sensor)</label>
       <div class="row">
         <button id="simRun" class="primary big">▶ Run simulation</button>
@@ -181,12 +183,13 @@
           <label><input type="radio" name="area" value="supply"> supply area</label>
           <button id="areaDefault">Reset</button>
         </div>
+        <button id="supplyDefault" class="hidden">Use default supply size</button>
         <div id="workInfo" class="muted small"></div>
       </div>
 
       <div class="sec" id="sec-run">
         <h3>7 · Build</h3>
-        <p class="muted small">Stand the blocks upright in the supply area, ≥ 6 cm apart. Clear the build plate and keep the strip of table between the two areas empty (blocks get knocked over there). Take the tag away.</p>
+        <p class="muted small">Stand the blocks upright in the supply area, ≥ 6 cm apart. Leave any correctly placed blocks on the build plate to resume a stopped run. Keep the strip of table between the two areas empty (blocks get knocked over there). Take the tag away.</p>
         <div class="row"><button id="scanBtn">① Scan the table</button><span id="scanInfo" class="muted small"></span></div>
         <div class="row"><button id="twinBtn">② Simulate with the scanned blocks</button></div>
         <label>Robot speed <span id="realSpeedLbl">30%</span><input type="range" id="realSpeed" min="10" max="60" step="5" value="30"></label>
