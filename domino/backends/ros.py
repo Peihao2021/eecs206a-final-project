@@ -161,6 +161,7 @@ class RosRobot(RobotBackend):
         self.debug_until = 0.0
         self.vmax = np.array(cfg["robot"]["vmax"]) * cfg["real"]["max_speed"] * 1.15
         self._exec_lock = threading.Lock()
+        self.rec = None                    # recorder.Recorder: saves every captured frame of the session
 
     # ------------------------------------------------------------------ plumbing
     def req(self, op: str, timeout: float = 5.0, **params) -> tuple[dict, list]:
@@ -185,6 +186,20 @@ class RosRobot(RobotBackend):
         return np.array(hdr["q"], float)
 
     def execute(self, traj) -> None:
+        self._execute(traj, None)
+
+    def has_force(self) -> bool:
+        try:
+            age = self.status().get("wrench_age")
+        except (RobotError, Stopped):
+            return False
+        return age is not None and age < 0.5
+
+    def execute_guarded(self, traj, force: float = 8.0) -> np.ndarray | None:
+        hdr = self._execute(traj, float(force))
+        return np.array(hdr["q_contact"], float) if hdr.get("contact") else None
+
+    def _execute(self, traj, guard: float | None) -> dict:
         self.check_stop()
         q_now = self.get_q()
         err = float(np.abs(q_now - traj.q[0]).max())
@@ -216,10 +231,11 @@ class RosRobot(RobotBackend):
                     return
 
         threading.Thread(target=watch, daemon=True).start()
+        extra = {} if guard is None else {"guard_force": guard}
         try:
             with self._exec_lock:
-                self.req("execute", timeout=traj.duration * 6 + 25.0, t=ts, q=qs, qd=qds,
-                         timeout_s=traj.duration * 6 + 20.0)
+                hdr, _ = self.req("execute", timeout=traj.duration * 6 + 25.0, t=ts, q=qs, qd=qds,
+                                  timeout_s=traj.duration * 6 + 20.0, **extra)
         except RobotError:
             if self.stop_event.is_set():
                 raise Stopped() from None
@@ -228,9 +244,13 @@ class RosRobot(RobotBackend):
             done.set()
         self.check_stop()
         time.sleep(0.05)
+        if hdr.get("contact"):
+            time.sleep(0.25)                               # let the arm come to rest where it touched
+            return hdr
         err = float(np.abs(self.get_q() - traj.q[-1]).max())
         if err > 0.02:
             raise RobotError(f"the arm stopped {np.degrees(err):.1f} deg short of the goal (protective stop?)")
+        return hdr
 
     # ------------------------------------------------------------------ gripper
     def toggle_gripper(self) -> None:
@@ -267,18 +287,22 @@ class RosRobot(RobotBackend):
                      dist=D if D.size and np.abs(D).max() > 1e-6 else None)
 
     def capture(self) -> Frame:
-        """A frame taken after the robot has come to rest (median of a few depth frames to cut noise)."""
+        """A frame taken after the robot has come to rest: per-pixel median of several depth frames
+        (stereo depth flickers, above all at the edges of small objects), then the depth-scale
+        correction from the calibration.  Every frame is saved by the session recorder."""
         self.check_stop()
         t0 = time.time()
         f = self._frame(t0, True, 4.0)
         stack = [f.depth]
-        for _ in range(2):
+        n_avg = int(self.cfg["real"].get("depth_frames", 5))
+        for _ in range(max(n_avg - 1, 0)):
             try:
                 g2 = self._frame(f.stamp + 1e-3, True, 1.0)
             except RobotError:
                 break
             stack.append(g2.depth)
             f.stamp = g2.stamp
+            f.color = g2.color
         if len(stack) > 1:
             S = np.stack(stack)
             valid = (S > 0).sum(0)
@@ -287,7 +311,13 @@ class RosRobot(RobotBackend):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)
                 med = np.nanmedian(S, axis=0)
-            f.depth = np.where(valid >= 2, np.nan_to_num(med), 0.0).astype(np.float32)
+            f.depth = np.where(valid >= (len(stack) + 1) // 2, np.nan_to_num(med), 0.0).astype(np.float32)
+        raw = f.depth
+        self.depth_fit = self.cfg.depth_fit
+        f.depth = self.fix_depth(raw)
+        if self.rec is not None:
+            self.rec.frame(f, self.label + (" " + self.sub if self.sub else ""), depth_raw=raw,
+                           extra={"depth_fit": None if self.raw_depth else self.depth_fit, "frames_averaged": len(stack)})
         return f
 
     def preview(self) -> Frame:
@@ -308,6 +338,8 @@ class RosRobot(RobotBackend):
     def show_debug(self, image: np.ndarray, seconds: float = 2.0) -> None:
         self.debug_image = image
         self.debug_until = time.time() + max(seconds, 3.0)
+        if self.rec is not None:
+            self.rec.image(image, "overlay " + self.label)
 
     def fk_check(self, ur) -> float | None:
         """|FK(model) - TF(base_link -> wrist_3_link)| in metres, or None if TF is unavailable."""

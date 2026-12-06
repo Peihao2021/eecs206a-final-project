@@ -108,39 +108,48 @@
         <div id="connChips" class="chips"></div>
       </div>
 
+      <div class="sec" id="sec-observe">
+        <h3><span class="tick" id="tk-observe"></span>2 · Observe pose</h3>
+        <p class="muted small">Run <code>ros2 run ur7e_utils tuck</code> (or use freedrive) so that the gripper points straight down, 35–45 cm above the middle of the table, then save. It becomes the home pose that every motion starts from.</p>
+        <div class="row"><button id="obsSave">Save current pose</button><button id="obsGo">Go to observe pose</button></div>
+      </div>
+
       <div class="sec" id="sec-gripper">
-        <h3><span class="tick" id="tk-gripper"></span>2 · Gripper</h3>
+        <h3><span class="tick" id="tk-gripper"></span>3 · Gripper</h3>
         <div class="row">
           <button id="gripToggle">Toggle gripper</button>
           <span class="muted small">software thinks it is</span>
           <button id="gripState" class="pill">open</button>
         </div>
         <p class="muted small">If that is wrong, click the pill to correct it (the lab gripper is only a toggle).</p>
-        <details><summary>Finger geometry (measure once with a ruler)</summary>
+        <div class="ask" id="dirAsk"><b>Finger direction</b> — nothing moves. With the arm at the observe pose, look at the gripper: how do its two fingers sit relative to the robot base?
+          <div class="row">
+            <button id="dirTang" title="The gap between the fingers points at the base: one finger left, one right.">Side by side<br><small>both equally far from the base</small></button>
+            <button id="dirRad" title="One finger is nearer to the base than the other.">One behind the other<br><small>one finger nearer to the base</small></button>
+          </div>
+          <div id="dirInfo" class="muted small"></div>
+        </div>
+        <details><summary>Finger geometry / motion test (normally not needed)</summary>
+          <p class="muted small">Defaults are the Hand-E with its standard aluminium fingers (146 mm flange → fingertip, 50 mm stroke).</p>
           <div class="grid2">
             <label>open gap [mm]<input type="number" id="g_open" step="0.5"></label>
-            <label>finger thickness [mm]<input type="number" id="g_thick" step="0.5"></label>
+            <label>finger thickness [mm]<input type="number" id="g_thick" step="0.1"></label>
             <label>finger width [mm]<input type="number" id="g_width" step="0.5"></label>
             <label>finger length [mm]<input type="number" id="g_len" step="0.5"></label>
+            <label>closing axis [deg]<input type="number" id="g_axis" step="90"></label>
           </div>
           <button id="gripSave">Save geometry</button>
+          <div class="row"><button id="alignBtn">Motion test of the finger direction</button></div>
+          <div id="alignAsk" class="ask hidden">The wrist has turned. Are the two fingers now one behind the other on the line from the gripper to the robot base?
+            <div class="row"><button id="alignYes">Yes</button><button id="alignNo">No, they are side by side</button></div></div>
         </details>
-        <div class="row"><button id="alignBtn">Check finger direction</button></div>
-        <div id="alignAsk" class="ask hidden">Do the two fingers now line up with the line from the gripper to the robot base (one finger nearer the base, one farther)?
-          <div class="row"><button id="alignYes">Yes</button><button id="alignNo">No, they are across it</button></div></div>
-      </div>
-
-      <div class="sec" id="sec-observe">
-        <h3><span class="tick" id="tk-observe"></span>3 · Observe pose</h3>
-        <p class="muted small">Run <code>ros2 run ur7e_utils tuck</code> (or freedrive) so the gripper points straight down ~35 cm above the middle of the table, then save. It becomes the home pose.</p>
-        <div class="row"><button id="obsSave">Save current pose</button><button id="obsGo">Go to observe pose</button></div>
       </div>
 
       <div class="sec" id="sec-handeye">
         <h3><span class="tick" id="tk-handeye"></span>4 · Camera calibration</h3>
-        <p class="muted small">Lay any ArUco / AprilTag flat on the table under the camera (it is outlined in green when detected). The arm then moves through ~20 views by itself (≈1 min).</p>
+        <p class="muted small">Lay the ArUco / AprilTag flat on the table under the camera, 35–45 cm below it (it is outlined in green when detected) and enter the side length of its black square. The arm then moves through ~30 views by itself (2–3 min). It also checks the tag size against the arm's own motion, the scale of the depth image and the table height.</p>
         <div class="row">
-          <label class="inl">tag side [mm] <input type="number" id="tagSize" placeholder="auto"></label>
+          <label class="inl">tag side [mm] <input type="number" id="tagSize" placeholder="e.g. 150"></label>
           <button id="calibBtn" class="primary">Calibrate camera</button>
         </div>
         <div id="calibInfo" class="muted small"></div>
@@ -148,13 +157,17 @@
 
       <div class="sec" id="sec-touch">
         <h3><span class="tick" id="tk-touch"></span>5 · Fingertip touch-off</h3>
-        <p class="muted small">Measures the true gripper length. Approach, then step down until a sheet of paper is just pinched between the fingertips and the table.</p>
-        <div class="row"><button id="tApproach">Approach (~45 mm above)</button></div>
-        <div class="row jog">
-          <button data-dz="-5">↓ 5</button><button data-dz="-1">↓ 1</button><button data-dz="-0.2">↓ 0.2</button>
-          <button data-dz="0.2">↑ 0.2</button><button data-dz="1">↑ 1</button><button data-dz="5">↑ 5</button>
-        </div>
-        <div class="row"><button id="tSet" class="primary">Fingertips touch the table now → Set</button></div>
+        <p class="muted small">Ties the gripper length to what the depth camera calls “the table”, so blocks are released on the surface instead of being dropped. Repeat it after every camera calibration. The tag may stay where it is.</p>
+        <div class="row"><button id="tApproach">① Approach</button><button id="tAuto" class="primary">② Auto touch</button></div>
+        <p class="muted small" id="forceNote">② lowers the closed fingertips at 5 mm/s until the wrist force sensor feels the table.</p>
+        <details><summary>Manual (no force sensor)</summary>
+          <p class="muted small">After ①, step down until a sheet of paper is just pinched between the fingertips and the table, then press Set.</p>
+          <div class="row jog">
+            <button data-dz="-5">↓ 5</button><button data-dz="-1">↓ 1</button><button data-dz="-0.2">↓ 0.2</button>
+            <button data-dz="0.2">↑ 0.2</button><button data-dz="1">↑ 1</button><button data-dz="5">↑ 5</button>
+          </div>
+          <div class="row"><button id="tSet">Fingertips touch the table now → Set</button></div>
+        </details>
         <div id="touchInfo" class="muted small"></div>
       </div>
 
@@ -171,7 +184,7 @@
 
       <div class="sec" id="sec-run">
         <h3>7 · Build</h3>
-        <p class="muted small">Stand the blocks upright in the supply area, ≥ 6 cm apart. Clear the build plate.</p>
+        <p class="muted small">Stand the blocks upright in the supply area, ≥ 6 cm apart. Clear the build plate and keep the strip of table between the two areas empty (blocks get knocked over there). Take the tag away.</p>
         <div class="row"><button id="scanBtn">① Scan the table</button><span id="scanInfo" class="muted small"></span></div>
         <div class="row"><button id="twinBtn">② Simulate with the scanned blocks</button></div>
         <label>Robot speed <span id="realSpeedLbl">30%</span><input type="range" id="realSpeed" min="10" max="60" step="5" value="30"></label>
@@ -179,6 +192,13 @@
         <button id="execBtn" class="go big">③ EXECUTE ON THE ROBOT</button>
         <ol id="realSteps" class="plan"></ol>
         <div id="realResult"></div>
+      </div>
+
+      <div class="sec" id="sec-data">
+        <h3>Lab data</h3>
+        <p class="muted small">Every camera frame (colour + depth), overlay, log line and calibration result of this session is recorded. Pack it into one zip to analyse it after the lab.</p>
+        <div class="row"><button id="bundleBtn">📦 Pack lab data (zip)</button></div>
+        <div id="bundleInfo" class="muted small"></div>
       </div>
     </div>
   </aside>

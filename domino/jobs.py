@@ -21,11 +21,17 @@ class Job:
         self._log: list[tuple[int, float, str]] = []
         self._lock = threading.Lock()
         self.thread: threading.Thread | None = None
+        self.sink = None                  # optional callable(str): also write every log line somewhere
 
     def log(self, text: str):
         with self._lock:
             self._log.append((len(self._log), time.time() - self.started, str(text)))
         print(f"[{self.kind}] {text}", flush=True)
+        if self.sink is not None:
+            try:
+                self.sink(f"[{self.kind}] {text}")
+            except Exception:  # noqa: BLE001
+                pass
 
     def set(self, **kw):
         with self._lock:
@@ -49,12 +55,14 @@ class Jobs:
     def busy(self) -> bool:
         return self.current is not None and self.current.state == "running"
 
-    def start(self, kind: str, fn, title: str = "") -> Job:
+    def start(self, kind: str, fn, title: str = "", sink=None) -> Job:
         with self._lock:
             if self.busy():
                 raise RuntimeError(f"'{self.current.title}' is still running - stop it first")
             job = Job(kind, title)
+            job.sink = sink
             self.current = job
+        job.log(f"== {job.title} ==") if sink is not None else None
 
         def run():
             try:
@@ -66,6 +74,11 @@ class Jobs:
                 job.state = "stopped" if job.stop_event.is_set() else "failed"
                 job.log(f"ERROR: {job.error}")
                 traceback.print_exc()
+                if job.sink is not None:
+                    try:
+                        job.sink(traceback.format_exc())
+                    except Exception:  # noqa: BLE001
+                        pass
             finally:
                 job.ended = time.time()
 

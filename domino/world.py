@@ -34,6 +34,28 @@ class _Dist:
         self.rb = m.geom_rbound.copy()
         self.robot_table_ok = np.array([_compatible(m, i, self.table_gid) for i in self.robot_g])
 
+        self.set_table(np.array([0.0, 0.0, 1.0]), -self.cfg.table_z)
+
+    def set_table(self, n, d: float):
+        """Put the table slab's top face on the plane  n . p + d = 0  (the measured table, which is
+        in general slightly tilted w.r.t. base_link)."""
+        n = np.asarray(n, float)
+        self.tn = n / np.linalg.norm(n)
+        self.td = float(d) / float(np.linalg.norm(n))
+        x = np.array([1.0, 0, 0]) - self.tn * self.tn[0]
+        x /= np.linalg.norm(x)
+        R = np.column_stack([x, np.cross(self.tn, x), self.tn])
+        half = float(self.m.geom_size[self.table_gid][2])
+        p0 = np.array([0.0, 0.0, -self.td / self.tn[2]])
+        self.m.geom_pos[self.table_gid] = p0 - self.tn * half
+        self.m.geom_quat[self.table_gid] = g.quat_from_R(R)
+        # MuJoCo skips geom_quat for geoms it compiled as "same orientation as the body"
+        self.m.geom_sameframe[self.table_gid] = 0
+
+    def table_height(self, X: np.ndarray) -> np.ndarray:
+        """Signed height of points above the table plane."""
+        return X @ self.tn + self.td
+
     def _dist(self, g1: int, g2: int, dmax: float) -> float:
         return float(self.mj.mj_geomDistance(self.m, self.d, int(g1), int(g2), dmax, None))
 
@@ -157,10 +179,9 @@ class PlanningWorld(_Dist):
         dmax = max(clearance, finger_clearance, held_clearance, 0.002) + 2e-4
         Xr = X[self.robot_g]
         rr = rb[self.robot_g]
-        tz = self.cfg.table_z
         # --- robot vs table
         soft_table = "table" in soft
-        low = np.nonzero(self.robot_table_ok & (Xr[:, 2] - rr < tz + dmax))[0]
+        low = np.nonzero(self.robot_table_ok & (self.table_height(Xr) - rr < dmax))[0]
         for a in low:
             k = self.robot_k[a]
             lim = finger_clearance if k == S.K_FINGER else clearance
@@ -185,7 +206,7 @@ class PlanningWorld(_Dist):
         if held_i >= 0:
             gh = self.block_g[held_i]
             xh, rh = X[gh], rb[gh]
-            if held_table and xh[2] - rh < tz + dmax:
+            if held_table and self.table_height(xh) - rh < dmax:
                 if self._dist(gh, self.table_gid, dmax) < held_clearance:
                     return "held block hits the table"
             for i in self.block_T:
@@ -251,10 +272,9 @@ class GripperWorld(_Dist):
         self.mj.mj_kinematics(self.m, d)
         X, rb = d.geom_xpos, self.rb
         dmax = max(clearance, finger_clearance) + 2e-4
-        tz = self.cfg.table_z
         for a, gr in enumerate(self.robot_g):
             k = self.robot_k[a]
-            if X[gr][2] - rb[gr] < tz + dmax:
+            if self.table_height(X[gr]) - rb[gr] < dmax:
                 if self._dist(gr, self.table_gid, dmax) < (table_clearance if k == S.K_FINGER else clearance):
                     return "table"
             for bi in range(self.n_active):

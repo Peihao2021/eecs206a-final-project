@@ -34,7 +34,7 @@ from domino.planner import Trajectory  # noqa: E402
 
 import rclpy  # noqa: E402
 from control_msgs.action import FollowJointTrajectory  # noqa: E402
-from geometry_msgs.msg import TransformStamped  # noqa: E402
+from geometry_msgs.msg import TransformStamped, WrenchStamped  # noqa: E402
 from rclpy.action import ActionServer, CancelResponse, GoalResponse  # noqa: E402
 from rclpy.callback_groups import ReentrantCallbackGroup  # noqa: E402
 from rclpy.executors import MultiThreadedExecutor  # noqa: E402
@@ -55,24 +55,36 @@ class FakeLab(Node):
         # --- the truth
         cfg = Config.load(calib=None, overrides={
             "workspace": {"table_z": args.table_z},
-            "gripper": {"tcp_z_trim": args.gripper_extra},
+            "gripper": {"tcp_z_trim": args.gripper_extra, "closing_axis_deg": args.closing_axis},
         })
         self.cfg = cfg
         rng = np.random.default_rng(args.seed)
-        T_cam = cfg.T_flange_cam.copy()
-        T_cam[:3, :3] = T_cam[:3, :3] @ g.rotvec_to_R(np.radians(rng.uniform(-3, 3, 3)))
-        T_cam[:3, 3] += rng.uniform(-0.008, 0.008, 3)
+        if args.lab_mount:
+            # what our lab station reported: camera 14 cm off the tool axis on the flange +y side
+            T_cam = g.make_T(g.rot_z(np.pi) @ g.rotvec_to_R(np.radians([1.5, -2.0, 3.0])), [-0.024, 0.1415, 0.042])
+        else:
+            T_cam = cfg.T_flange_cam.copy()
+            T_cam[:3, :3] = T_cam[:3, :3] @ g.rotvec_to_R(np.radians(rng.uniform(-3, 3, 3)))
+            T_cam[:3, 3] += rng.uniform(-0.008, 0.008, 3)
         self.T_cam = T_cam
-        supply = simsetup.random_supply(cfg, args.blocks, args.seed)
-        tag = {"id": 3, "size": 0.09, "xy": [0.50, 0.0], "yaw": 0.3, "dictionary": "DICT_5X5_250"}
-        self.sim = SimRobot(cfg, supply, T_flange_cam=T_cam, tag=tag)
+        plane = simsetup.tilted_table(cfg, args.tilt, 1.1) if args.tilt > 0 else None
+        self.plane = plane
+        supply = simsetup.random_supply(cfg, args.blocks, args.seed, plane=plane)
+        tag = {"id": 0, "size": args.tag_size, "xy": [0.50, 0.0], "yaw": 0.3, "dictionary": "DICT_4X4_250"}
+        self.sim = SimRobot(cfg, supply, T_flange_cam=T_cam, tag=tag, table_plane=plane)
+        if args.depth_scale != 1.0:
+            self.sim.depth_err = (args.depth_scale, 0.0)
         # start like after `tuck`: camera looking down between the two areas
         ex = Executor(cfg.copy({"camera": {"mount": {"matrix": T_cam.tolist()}}}), self.sim, log=lambda m: None)
-        q0, _ = ex.look_q([0.50, 0.0], 0.42)
+        q0, _ = ex.look_q([0.50, 0.0], 0.45)
         self.sim.sc.set_arm(self.sim.d, q0)
         self.sim.d.ctrl[self.sim.sc.act_pos] = q0
         self.sim.wait(0.3)
+        if args.joint_offset > 0:
+            self.sim.set_joint_offset(np.radians(rng.uniform(-1, 1, 6) * args.joint_offset))
         self.ur = ex.ur
+        self.force = 0.0
+        self.q_off = self.sim.q_offset.copy()
         self.lock = threading.Lock()
         self.traj: Trajectory | None = None
         self.traj_t0 = 0.0
@@ -89,12 +101,16 @@ class FakeLab(Node):
         self.pub_depth = self.create_publisher(Image, "/camera/camera/aligned_depth_to_color/image_raw", 5)
         self.pub_info = self.create_publisher(CameraInfo, "/camera/camera/color/camera_info", 5)
         self.pub_prog = self.create_publisher(Bool, "/io_and_status_controller/robot_program_running", 5)
+        self.pub_wrench = self.create_publisher(WrenchStamped, "/force_torque_sensor_broadcaster/wrench", 10) \
+            if not args.no_wrench else None
         self.tf = TransformBroadcaster(self)
         self.create_service(Trigger, "/toggle_gripper", self.on_toggle, callback_group=cb)
         self.server = ActionServer(self, FollowJointTrajectory, "/scaled_joint_trajectory_controller/follow_joint_trajectory",
                                    execute_callback=self.on_execute, goal_callback=lambda g_: GoalResponse.ACCEPT,
                                    cancel_callback=lambda g_: CancelResponse.ACCEPT, callback_group=cb)
         self.create_timer(0.01, self.pub_joints, callback_group=cb)
+        if self.pub_wrench is not None:
+            self.create_timer(0.008, self.pub_force, callback_group=cb)
         self.create_timer(0.5, lambda: self.pub_prog.publish(Bool(data=True)), callback_group=cb)
         self.create_timer(0.1, self.pub_camera, callback_group=cb)
         self.get_logger().info(f"fake lab up: {len(supply)} blocks, table z {args.table_z * 1000:.1f} mm, "
@@ -118,13 +134,13 @@ class FakeLab(Node):
                     if tr is not None:
                         t = sim.d.time - self.traj_t0
                         if self.cancel:
-                            sim.d.ctrl[sim.sc.act_pos] = sim.get_q()
+                            sim.d.ctrl[sim.sc.act_pos] = sim.get_q() + self.q_off
                             sim.d.ctrl[sim.sc.act_vel] = 0
                             self.traj = None
                             self.traj_done.set()
                         else:
                             q, qd = tr.sample(t)
-                            sim.d.ctrl[sim.sc.act_pos] = q
+                            sim.d.ctrl[sim.sc.act_pos] = q + self.q_off
                             sim.d.ctrl[sim.sc.act_vel] = qd
                             if t >= tr.duration + 0.05:
                                 sim.d.ctrl[sim.sc.act_vel] = 0
@@ -132,9 +148,11 @@ class FakeLab(Node):
                                 self.traj_done.set()
                     sim.d.ctrl[sim.sc.act_grip] = sim.sc.stroke if self.grip_closed else 0.0
                 sim.mj.mj_step(sim.m, sim.d)
+            f_now = sim.tool_force()
             with self.lock:
                 self.q = sim.get_q()
                 self.qd = sim.d.qvel[sim.sc.arm_dadr].copy()
+                self.force = f_now
             now = time.time()
             if now - last_frame > 0.09:
                 last_frame = now
@@ -148,8 +166,12 @@ class FakeLab(Node):
     def dump_state(self):
         sim = self.sim
         tip = sim.sc.tcp_pose(sim.d)[2, 3]
+        tcp = sim.sc.tcp_pose(sim.d)
+        zt = self.plane.z_at(tcp[:2, 3]) if self.plane is not None else self.cfg.table_z
         state = {"t": sim.d.time, "blocks": [T.tolist() for T in sim.block_poses()],
-                 "fingertip_gap": float(tip - self.cfg.table_z), "T_flange_cam": self.T_cam.tolist(),
+                 "fingertip_gap": float(tip - zt), "T_flange_cam": self.T_cam.tolist(),
+                 "closing_axis_deg": float(self.cfg["gripper"]["closing_axis_deg"]),
+                 "plane": None if self.plane is None else {"n": self.plane.n.tolist(), "d": float(self.plane.d)},
                  "table_z": self.cfg.table_z, "gripper_length": self.cfg.tcp_length,
                  "tcp": sim.sc.tcp_pose(sim.d).tolist(), "gripper_closed": self.grip_closed}
         tmp = Path("/tmp/fake_lab_state.json.tmp")
@@ -176,6 +198,17 @@ class FakeLab(Node):
         t.transform.rotation.w, t.transform.rotation.x = float(qw), float(qx)
         t.transform.rotation.y, t.transform.rotation.z = float(qy), float(qz)
         self.tf.sendTransform(t)
+
+    def pub_force(self):
+        """What the UR wrist F/T sensor reports: a constant bias (tool weight) + contact force + noise."""
+        with self.lock:
+            f = self.force
+        m = WrenchStamped()
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.header.frame_id = "tool0"
+        n = np.random.normal(0, 0.4, 3)
+        m.wrench.force.x, m.wrench.force.y, m.wrench.force.z = float(1.5 + n[0]), float(-0.8 + n[1]), float(-9.0 - f + n[2])
+        self.pub_wrench.publish(m)
 
     def pub_camera(self):
         with self.lock:
@@ -248,6 +281,14 @@ def main():
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--table-z", type=float, default=-0.007)
     ap.add_argument("--gripper-extra", type=float, default=0.004)
+    ap.add_argument("--closing-axis", type=float, default=90.0, help="true finger closing axis in the flange frame [deg]")
+    ap.add_argument("--tag-size", type=float, default=0.15)
+    ap.add_argument("--depth-scale", type=float, default=0.962, help="the depth camera reads this fraction of the truth")
+    ap.add_argument("--joint-offset", type=float, default=0.06, help="max encoder zero offset per joint [deg]")
+    ap.add_argument("--tilt", type=float, default=0.5, help="table tilt w.r.t. the robot base [deg]")
+    ap.add_argument("--lab-mount", action="store_true", default=True, help="camera mounted like on our lab station")
+    ap.add_argument("--default-mount", dest="lab_mount", action="store_false")
+    ap.add_argument("--no-wrench", action="store_true", help="do not publish the wrist force topic")
     args = ap.parse_args()
     rclpy.init()
     node = FakeLab(args)

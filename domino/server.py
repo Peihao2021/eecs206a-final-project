@@ -32,6 +32,7 @@ from .backends.sim import SimRobot  # noqa: E402
 from .config import RUNS_DIR, WEB_DIR, Config, robot_name  # noqa: E402
 from .executor import Action, Executor, TaskError  # noqa: E402
 from .jobs import Job, Jobs  # noqa: E402
+from .recorder import Recorder, pack_bundle  # noqa: E402
 from .structure import Structure  # noqa: E402
 from .video import LiveFeed, VideoSink, put_label  # noqa: E402
 from .world import GripperWorld  # noqa: E402
@@ -52,7 +53,8 @@ class AppState:
         self.scan: dict | None = None          # last real scan: {'poses': [...], 'detections': [...], 'time': t}
         self.tag_cache: dict | None = None
         self.plane: pc.Plane | None = None
-        self.touch_ex: Executor | None = None
+        self.touch_ref: dict | None = None     # surface measured for the fingertip touch-off (calibration.touch_prepare)
+        self.rec: Recorder | None = None       # records every frame / log line of the real-robot session
         self.llm_key: str | None = None
         self.last_sim_ok: str | None = None    # structure fingerprint of the last successful sim rollout
         self.fk_err_mm: float | None = None    # |our FK - TF(base_link -> wrist_3_link)| measured at connect
@@ -63,6 +65,7 @@ class AppState:
             self.gw = GripperWorld(self.cfg, 12)
             if self.robot is not None:
                 self.robot.cfg = self.cfg
+                self.robot.depth_fit = self.cfg.depth_fit
             self.bridge.cfg = self.cfg
 
     def table_plane(self) -> pc.Plane:
@@ -75,6 +78,34 @@ app = FastAPI(title="Domino assembly")
 
 def _bad(msg: str, code: int = 400):
     raise HTTPException(status_code=code, detail=msg)
+
+
+def _native(o):
+    """numpy -> plain Python (for json files)."""
+    if isinstance(o, dict):
+        return {str(k): _native(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_native(v) for v in o]
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, np.floating):
+        return float(o)
+    if isinstance(o, np.integer):
+        return int(o)
+    if isinstance(o, np.bool_):
+        return bool(o)
+    return o
+
+
+def _rlog(msg: str):
+    """Log line of a real-robot action that is not a job (also goes into the session record)."""
+    print(msg, flush=True)
+    if ST.rec is not None:
+        ST.rec.log(msg)
+
+
+def _sink():
+    return ST.rec.log if ST.rec is not None else None
 
 
 def _structure(data: dict) -> Structure:
@@ -360,11 +391,15 @@ def _status() -> dict:
            "calibration": Config.calibration_status(robot_name()), "workspace": cfg["workspace"],
            "gripper": cfg["gripper"], "scan": None if ST.scan is None else
            {"count": len(ST.scan["poses"]), "age": time.time() - ST.scan["time"], "detections": ST.scan["detections"]},
-           "sim_ok": ST.last_sim_ok is not None, "max_speed": cfg["real"]["max_speed"]}
+           "sim_ok": ST.last_sim_ok is not None, "max_speed": cfg["real"]["max_speed"],
+           "depth_fit": cfg.depth_fit, "touch_ready": ST.touch_ref is not None, "force": False,
+           "session": None if ST.rec is None else ST.rec.root.name}
     r = ST.robot
     if r is not None:
         try:
             out["bridge"] = r.status()
+            age = out["bridge"].get("wrench_age")
+            out["force"] = age is not None and age < 1.0
             out["gripper_closed"] = r.gripper_closed
             out["q"] = [float(v) for v in r.get_q()] if out["bridge"].get("joint_age") is not None else None
         except Exception as e:  # noqa: BLE001
@@ -383,7 +418,13 @@ def api_real_connect():
         ST.bridge.ensure(log=print)
     except RobotError as e:
         _bad(str(e), 503)
+    was_closed = ST.robot.gripper_closed if ST.robot is not None else False
     ST.robot = RosRobot(ST.cfg, ST.bridge.port)
+    ST.robot.gripper_closed = was_closed               # a reconnect does not change what the gripper is doing
+    ST.robot.depth_fit = ST.cfg.depth_fit
+    if ST.rec is None:
+        ST.rec = Recorder()
+    ST.robot.rec = ST.rec
     if ST.preview_thread is None or not ST.preview_thread.is_alive():
         ST.preview_stop.clear()
         ST.preview_thread = threading.Thread(target=_preview_loop, name="preview", daemon=True)
@@ -395,6 +436,9 @@ def api_real_connect():
         out["fk_check_mm"] = ST.fk_err_mm = None if d is None else d * 1000
     except Exception:  # noqa: BLE001
         out["fk_check_mm"] = None
+    _rlog(f"[connect] robot '{robot_name()}', FK vs TF {out['fk_check_mm']} mm, bridge {json.dumps(out.get('bridge'), default=str)}")
+    ST.rec.note("connect", robot=robot_name(), fk_check_mm=out["fk_check_mm"], bridge=out.get("bridge"),
+                calibration=out.get("calibration"), q=out.get("q"))
     return out
 
 
@@ -420,6 +464,35 @@ def api_real_gripper(data: dict = Body(...)):
                 _bad("the open width must be larger than the 25 mm block width plus clearance")
             Config.write_calibration(robot_name(), {"gripper": patch}, step="gripper")
             ST.reload()
+        elif act == "direction":
+            # No motion: the user looks at the gripper (pointing down, e.g. at the observe pose) and says how
+            # the two fingers sit relative to the line gripper -> robot base.
+            _idle()
+            ans = data.get("answer")
+            if ans not in ("radial", "tangential"):
+                _bad("answer must be 'radial' (one finger nearer the base) or 'tangential' (side by side)")
+            from .kinematics import UR
+            q = r.get_q()
+            T = UR.from_config(ST.cfg).fk_flange(q)
+            if T[2, 2] > -0.85:
+                _bad("the gripper has to point (roughly) straight down for this question - "
+                     "run `ros2 run ur7e_utils tuck` or press 'Go to observe pose' first")
+            rad = T[:2, 3] / max(np.linalg.norm(T[:2, 3]), 1e-6)
+            cands = []
+            for a in (0.0, 90.0):
+                c = T[:3, :3] @ np.array([-np.sin(np.radians(a)), np.cos(np.radians(a)), 0.0])
+                al = abs(float(c[:2] @ rad)) / max(float(np.linalg.norm(c[:2])), 1e-6)     # 1 radial ... 0 tangential
+                cands.append((al if ans == "radial" else 1.0 - al, a, al))
+            score, a, al = max(cands)
+            off = float(np.degrees(np.arccos(np.clip(al, 0, 1))))                 # closing axis vs. the radial line
+            if min(off, 90.0 - off) > 30.0:
+                _bad(f"the wrist is turned about {min(off, 90 - off):.0f} deg away from the line gripper -> base, so "
+                     f"neither answer fits. Bring the arm to the tuck / observe pose, or use the motion test below.")
+            Config.write_calibration(robot_name(), {"gripper": {"closing_axis_deg": a}}, step="gripper_axis",
+                                     info={"gripper_axis": {"answer": ans, "closing_axis_deg": a, "q": [float(v) for v in q]}})
+            ST.reload()
+            _rlog(f"[gripper] finger direction '{ans}' -> closing axis {a:.0f} deg in the flange frame "
+                  f"({'flange y' if a == 0 else 'flange x'})")
         elif act == "rotate90":
             a = (ST.cfg["gripper"]["closing_axis_deg"] + 90.0) % 180.0
             Config.write_calibration(robot_name(), {"gripper": {"closing_axis_deg": a}}, step="gripper_axis")
@@ -500,18 +573,25 @@ def api_calib_handeye(data: dict = Body(default={})):
         ex.bk.stop_event = job.stop_event
         ex.set_speed(min(0.35, ST.cfg["real"]["max_speed"]))
         res = C.run_handeye(ex, job.log, tag_size=size, progress=lambda **k: job.set(**k))
-        K = res["K"]
+        K, X, B = res["K"], res["X"], res["B"]
+        dfit = res["depth_fit"]
         f = ex.bk.capture()
-        patch = {"camera": {"mount": {"matrix": res["X"].tolist()}, "fx": float(K[0, 0]), "fy": float(K[1, 1]),
+        patch = {"camera": {"mount": {"matrix": X.tolist()}, "fx": float(K[0, 0]), "fy": float(K[1, 1]),
                             "cx": float(K[0, 2]), "cy": float(K[1, 2]), "width": int(f.color.shape[1]),
-                            "height": int(f.color.shape[0])}}
-        Config.write_calibration(robot_name(), patch, step="handeye",
-                                 info={"handeye": {"rms_px": res["rms_px"], "spread_mm": res["spread_mm"],
-                                                   "views": res["views"], "tag": res["tag"],
-                                                   "depth_ratio": res["depth_ratio"]}})
+                            "height": int(f.color.shape[0]),
+                            "depth_fit": None if dfit is None else [float(dfit[0]), float(dfit[1])]}}
+        Config.write_calibration(robot_name(), patch, step="handeye", info=_native({"handeye": {
+            "rms_px": res["rms_px"], "spread_mm": res["spread_mm"], "views": res["views"], "tag": res["tag"],
+            "depth_ratio": res["depth_ratio"], "depth_fit": patch["camera"]["depth_fit"], "depth_info": res["depth_info"],
+            "lateral": res["lateral"], "camera_xyz_mm": (X[:3, 3] * 1000).tolist()}}))
+        # the gripper length is measured against the depth image: a new camera calibration invalidates it
+        Config.unset_done(robot_name(), ["touch"])
+        ST.touch_ref = None
         ST.reload()
         # table plane from depth with the fresh calibration, and default work areas around the view centre
         ex2 = _executor(job.log)
+        ex2.bk.stop_event = job.stop_event
+        f = ex2.bk.capture()                               # same pose as before, depth now corrected
         plane = C.measure_table(ex2, f)
         ST.plane = plane
         Tbc = ex2.T_base_cam(f.q)
@@ -520,46 +600,85 @@ def api_calib_handeye(data: dict = Body(default={})):
         ws = {"table_z": float(plane.z_at(hit[:2]))}
         if "workspace" not in Config.read_calibration(robot_name()).get("done", {}):
             ws.update(C.default_areas(ST.cfg, Tbc, plane))
+        z_depth, z_tag = float(plane.z_at(B[:2, 3])), float(B[2, 3])
         Config.write_calibration(robot_name(), {"workspace": ws}, step="table",
-                                 info={"table": {"z_mm": ws["table_z"] * 1000,
-                                                 "tilt_deg": float(np.degrees(np.arccos(np.clip(plane.n[2], -1, 1)))),
-                                                 "tag_z_mm": res["table_z"] * 1000}})
+                                 info={"table": {"z_mm": ws["table_z"] * 1000, "tilt_deg": plane.tilt_deg,
+                                                 "downhill_deg": float(np.degrees(np.arctan2(plane.n[1], plane.n[0]))),
+                                                 "tag_z_mm": z_tag * 1000, "depth_at_tag_mm": z_depth * 1000}})
         ST.reload()
-        job.log(f"table plane from depth: z = {ws['table_z'] * 1000:.1f} mm in base_link "
-                f"(tag says {res['table_z'] * 1000:.1f} mm)")
-        job.result = {"ok": True, "rms_px": res["rms_px"], "spread_mm": res["spread_mm"], "views": res["views"],
-                      "tag": res["tag"], "table_z_mm": ws["table_z"] * 1000}
+        job.log(f"table height at the tag, measured two ways: depth image {z_depth * 1000:.1f} mm, tag geometry "
+                f"{z_tag * 1000:.1f} mm (difference {(z_depth - z_tag) * 1000:+.1f} mm); the table is tilted "
+                f"{plane.tilt_deg:.2f} deg w.r.t. the robot base (that is normal and is handled)")
+        if abs(z_depth - z_tag) > 0.004:
+            job.log("WARNING: depth and tag still disagree by more than 4 mm - is the tag lying flat? "
+                    "Repeat the calibration with the tag ~40 cm below the camera.")
+        if res["rms_px"] > 1.5 or res["spread_mm"] > 2.5:
+            job.log(f"WARNING: this calibration is loose (reprojection {res['rms_px']:.2f} px, spread {res['spread_mm']:.1f} mm; "
+                    f"good is < 1 px / < 1.5 mm). Check: tag flat and not moving, camera mount screws tight, tag 35-45 cm "
+                    f"below the camera at the start, 'kinematics check vs TF' at Connect < 1 mm.")
+        job.log("next: 5 - fingertip touch-off (has to be repeated after every camera calibration)")
+        job.result = _native({"ok": True, "rms_px": res["rms_px"], "spread_mm": res["spread_mm"], "views": res["views"],
+                              "tag": res["tag"], "table_z_mm": ws["table_z"] * 1000, "depth_fit": patch["camera"]["depth_fit"],
+                              "depth_ratio": res["depth_ratio"], "lateral": res["lateral"]})
 
     try:
-        job = ST.jobs.start("calib", run, "hand-eye calibration")
+        job = ST.jobs.start("calib", run, "camera calibration", sink=_sink())
     except RuntimeError as e:
         _bad(str(e), 409)
     return {"job": job.id}
 
 
+def _save_touch(ex: Executor, res: dict, how: str) -> dict:
+    trim = float(res["trim"])
+    if not (-0.04 < trim < 0.06):
+        _bad(f"measured gripper length {res['length'] * 1000:.0f} mm looks wrong (expected about "
+             f"{res['nominal'] * 1000:.0f} mm) - nothing was saved. Are the fingertips really touching the table?")
+    Config.write_calibration(robot_name(), {"gripper": {"tcp_z_trim": trim}}, step="touch",
+                             info={"touch": {"gripper_length_mm": res["length"] * 1000, "trim_mm": trim * 1000, "how": how,
+                                             "surface_z_mm": ST.touch_ref["z_surf"] * 1000 if ST.touch_ref else None,
+                                             "xy": ST.touch_ref["xy"] if ST.touch_ref else None}})
+    ST.touch_ref = None
+    ST.reload()
+    return {"ok": True, "gripper_length_mm": res["length"] * 1000, "trim_mm": trim * 1000}
+
+
 @app.post("/api/real/calib/touch")
 def api_calib_touch(data: dict = Body(...)):
-    """Fingertip touch-off: approach -> jog down in small steps -> set."""
+    """Fingertip touch-off.  approach (camera measures the surface, fingertips go ~50 mm above it), then
+    either  auto (lower until the wrist force sensor feels the table)  or  jog ... + set."""
     _robot()
     _idle()
     act = data.get("action")
+    logs: list[str] = []
+
+    def log(m):
+        logs.append(str(m))
+        _rlog("[touch] " + str(m))
+
     try:
-        ex = _executor()
+        ex = _executor(log)
         q = ex.q()
         T = ex.world.fk(q)
         free = dict(clearance=-1.0, finger_clearance=-1.0)       # we are deliberately going to touch the table
         if act == "approach":
-            plane = C.measure_table(ex)
-            ST.plane = plane
-            z = plane.z_at(T[:2, 3]) + 0.045
-            x_t = T[:3, 0] * [1, 1, 0]                      # make the tool exactly vertical, keep its heading
-            x_t /= np.linalg.norm(x_t)
-            z_t = np.array([0, 0, -1.0])
-            Tg = g.make_T(np.column_stack([x_t, np.cross(z_t, x_t), z_t]), [T[0, 3], T[1, 3], z])
-            path = P.plan_cartesian(ex.world, q, Tg, **ex._kw(clearance=0.004, finger_clearance=0.004))
-            ex.run_actions([Action("traj", ex._traj(path, fine=True))])
-            return {"ok": True, "msg": "fingertips are ~45 mm above the table (if the gripper length guess is right). "
-                                       "Now jog down until they just touch."}
+            if "handeye" not in Config.calibration_status(robot_name())["done"]:
+                _bad("calibrate the camera first (step 4): the touch-off is measured against the depth image")
+            ex.bk.set_gripper(True)             # closed fingers touch at one spot, right on the tool axis
+            ST.touch_ref = C.touch_prepare(ex, data.get("xy") or T[:2, 3], log)
+            return {"ok": True, "log": logs, "force": ex.bk.has_force(),
+                    "msg": "The fingertips are about 50 mm above the table. Now press 'Auto touch' "
+                           "(or jog down until they just touch and press Set)."}
+        if act == "auto":
+            if ST.touch_ref is None:
+                if "handeye" not in Config.calibration_status(robot_name())["done"]:
+                    _bad("calibrate the camera first (step 4): the touch-off is measured against the depth image")
+                ex.bk.set_gripper(True)
+                ST.touch_ref = C.touch_prepare(ex, data.get("xy") or T[:2, 3], log)
+            res = C.auto_touch(ex, ST.touch_ref["xy"], log, force=float(data.get("force_n", 8.0)), ref=ST.touch_ref)
+            out = _save_touch(ex, res, "auto")
+            ex.bk.set_gripper(False)
+            out["log"] = logs
+            return out
         if act == "jog":
             dz = float(np.clip(float(data.get("dz_mm", 0.0)), -10.0, 20.0)) / 1000.0
             Tg = T.copy()
@@ -568,27 +687,23 @@ def api_calib_touch(data: dict = Body(...)):
             ex.run_actions([Action("traj", ex._traj(path, fine=True))])
             return {"ok": True, "tcp_z_mm": float(Tg[2, 3] * 1000)}
         if act == "set":
-            plane = ST.plane
-            if plane is None:
-                _bad("press 'Approach' first (it measures the table with the camera)")
-            flange_z = ex.ur.fk_flange(q)[2, 3]
-            length = float(flange_z - plane.z_at(T[:2, 3]))
-            gr = ST.cfg["gripper"]
-            trim = length - (gr["body_length"] + gr["finger_length"])
-            if not (-0.04 < trim < 0.06):
-                _bad(f"measured gripper length {length * 1000:.0f} mm looks wrong - is the gripper really touching?")
-            Config.write_calibration(robot_name(), {"gripper": {"tcp_z_trim": trim}}, step="touch",
-                                     info={"touch": {"gripper_length_mm": length * 1000, "trim_mm": trim * 1000}})
-            ST.reload()
-            ex = _executor()
+            if ST.touch_ref is None:
+                _bad("press 'Approach' first (the camera measures the table at the touch-off point)")
+            res = C.touch_result(ex, ST.touch_ref)
+            log(f"touch-off (manual): gripper length {res['length'] * 1000:.1f} mm, trim {res['trim'] * 1000:+.1f} mm")
+            out = _save_touch(ex, res, "manual")
+            ex = _executor(log)
             q = ex.q()
             Tg = ex.world.fk(q)
             Tg[2, 3] += 0.06
             path = P.plan_cartesian(ex.world, q, Tg, **ex._kw(**free))
             ex.run_actions([Action("traj", ex._traj(path, fine=True))])
-            return {"ok": True, "gripper_length_mm": length * 1000, "trim_mm": trim * 1000}
+            ex.bk.set_gripper(False)
+            out["log"] = logs
+            return out
         _bad("unknown touch action")
     except (RobotError, P.PlanError, TaskError, C.CalibError) as e:
+        _rlog(f"[touch] ERROR: {e}")
         _bad(str(e), 500)
     except Stopped:
         _bad("stopped", 409)
@@ -597,6 +712,7 @@ def api_calib_touch(data: dict = Body(...)):
 @app.post("/api/real/workspace")
 def api_real_workspace(data: dict = Body(...)):
     r = _robot()
+    _idle()
     act = data.get("action")
     cfg = ST.cfg
     ws = {k: dict(cfg["workspace"][k]) for k in ("build", "supply")}
@@ -644,11 +760,13 @@ def api_real_scan():
         dets = ex.scan(need=0, check_build=True)
         ST.plane = ex.table
         ST.scan = {"poses": [d.T.tolist() for d in dets], "detections": [d.to_json() for d in dets], "time": time.time()}
+        if ST.rec is not None:
+            ST.rec.note("scan", detections=ST.scan["detections"], table={"n": ex.table.n.tolist(), "d": float(ex.table.d)})
         ex.go_home()
         job.result = {"ok": True, "count": len(dets), "upright": sum(d.orient == "upright" for d in dets)}
 
     try:
-        job = ST.jobs.start("scan", run, "scan the table")
+        job = ST.jobs.start("scan", run, "scan the table", sink=_sink())
     except RuntimeError as e:
         _bad(str(e), 409)
     return {"job": job.id}
@@ -663,9 +781,10 @@ def api_real_execute(data: dict = Body(...)):
     if not verdict["ok"]:
         _bad(verdict["errors"][0]["msg"])
     done = Config.calibration_status(robot_name())["done"]
-    missing = [k for k in ("handeye", "touch") if k not in done]
+    names = {"gripper_axis": "3 - finger direction", "handeye": "4 - camera calibration", "touch": "5 - fingertip touch-off"}
+    missing = [v for k, v in names.items() if k not in done]
     if missing and not data.get("force"):
-        _bad("calibration incomplete: " + ", ".join(missing) + " (finish the calibration steps first)")
+        _bad("not ready yet - still to do: " + "; ".join(missing))
     if ST.last_sim_ok != _fingerprint(s) and not data.get("force"):
         _bad("run the simulation for this exact structure first (it must succeed before the real robot moves)")
     speed = float(np.clip(float(data.get("speed", 0.3)), 0.05, ST.cfg["real"]["max_speed"]))
@@ -674,6 +793,8 @@ def api_real_execute(data: dict = Body(...)):
         run_dir = RUNS_DIR / job.id
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "structure.json").write_text(json.dumps(s.to_json(), indent=1))
+        if ST.rec is not None:
+            ST.rec.note("execute", job=job.id, structure=s.to_json(), speed=speed)
         ex = _executor(job.log, _progress_hook(job))
         ex.bk.stop_event = job.stop_event
         ex.set_speed(speed)
@@ -687,10 +808,21 @@ def api_real_execute(data: dict = Body(...)):
             job.error = rep.error
 
     try:
-        job = ST.jobs.start("real", run, "real robot execution")
+        job = ST.jobs.start("real", run, "real robot execution", sink=_sink())
     except RuntimeError as e:
         _bad(str(e), 409)
     return {"job": job.id}
+
+
+@app.post("/api/real/bundle")
+def api_real_bundle():
+    """Zip the calibration files, logs and every recorded camera frame of the lab sessions."""
+    try:
+        status = _status()
+    except Exception as e:  # noqa: BLE001
+        status = {"error": str(e)}
+    path = pack_bundle({"robot": robot_name(), "status": _native(status)})
+    return {"ok": True, "url": f"/runs/{path.name}", "path": str(path), "size_mb": path.stat().st_size / 1e6}
 
 
 # ============================================================================= static
@@ -700,7 +832,11 @@ app.mount("/runs", StaticFiles(directory=str(RUNS_DIR)), name="runs")
 
 @app.get("/")
 def index():
-    return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-store"})
+    # version the script / stylesheet URLs: a browser that cached the previous release must not mix them
+    v = int(max((WEB_DIR / f).stat().st_mtime for f in ("index.html", "app.js", "style.css")))
+    html = (WEB_DIR / "index.html").read_text()
+    html = html.replace('src="app.js"', f'src="app.js?v={v}"').replace('href="style.css"', f'href="style.css?v={v}"')
+    return Response(html, media_type="text/html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/favicon.ico")

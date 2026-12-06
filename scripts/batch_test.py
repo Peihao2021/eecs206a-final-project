@@ -4,8 +4,9 @@
     python scripts/batch_test.py --stress        # + residual calibration errors and noisier depth
 
 --stress makes the robot's *belief* differ from the simulated truth the way a real setup does after
-calibration: camera mount off by ~1.5 mm / 0.3 deg, gripper 1 mm longer/shorter than believed,
-3x depth noise.
+calibration: camera mount off by ~0.9 mm / 0.17 deg (about twice the aim error that
+scripts/test_calibration.py measures after the spin-checked calibration), gripper 1 mm longer/shorter
+than believed, 3x depth noise, and a table that is tilted 0.2-0.9 deg with respect to the robot base.
 """
 import argparse
 import sys
@@ -16,8 +17,25 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
+def _parse(sets):
+    """['motion.place_drop=0.002', ...] -> nested override dict"""
+    out = {}
+    for item in sets or []:
+        key, val = item.split("=", 1)
+        try:
+            val = float(val)
+        except ValueError:
+            pass
+        d = out
+        parts = key.split(".")
+        for k in parts[:-1]:
+            d = d.setdefault(k, {})
+        d[parts[-1]] = val
+    return out
+
+
 def one(job):
-    kind, name, seed, stress = job
+    kind, name, seed, stress, over = job
     import numpy as np
 
     from domino import assembly as A, generator as Gn, geometry as g, simsetup
@@ -26,25 +44,40 @@ def one(job):
     from domino.executor import Executor
     t0 = time.time()
     try:
-        cfg = Config.load(calib=None)
+        cfg = Config.load(calib=None, overrides=over)
         s = Gn.preset(name, cfg) if kind == "preset" else Gn.random_structure(cfg, None, seed)
         truth = cfg
         T_cam = None
+        plane = None
         if stress:
+            parts = ("cam", "trim", "noise", "friction", "tilt") if stress is True else tuple(stress)
             rng = np.random.default_rng(1000 + seed)
-            T_cam = cfg.T_flange_cam.copy()
-            T_cam[:3, :3] = T_cam[:3, :3] @ g.rotvec_to_R(np.radians(rng.normal(0, 0.2, 3)))
-            T_cam[:3, 3] += rng.normal(0, 0.0009, 3)
-            truth = cfg.copy({"gripper": {"tcp_z_trim": float(rng.uniform(-0.001, 0.001))},
-                              "perception": {"depth_noise": cfg["perception"]["depth_noise"] * 3, "edge_dropout": 2},
-                              "block": {"friction": float(rng.uniform(0.3, 0.55))}})
-        supply = simsetup.random_supply(truth, 10, seed * 7 + 1)
-        sim = SimRobot(truth, supply, T_flange_cam=T_cam)
+            # always draw every random number so that each factor is identical across ablations
+            r_rot, r_tr = rng.normal(0, 0.1, 3), rng.normal(0, 0.0005, 3)
+            r_trim, r_mu = float(rng.uniform(-0.001, 0.001)), float(rng.uniform(0.3, 0.55))
+            r_tilt, r_dir = float(rng.uniform(0.2, 0.9)), float(rng.uniform(0, 2 * np.pi))
+            if "cam" in parts:
+                T_cam = cfg.T_flange_cam.copy()
+                T_cam[:3, :3] = T_cam[:3, :3] @ g.rotvec_to_R(np.radians(r_rot))
+                T_cam[:3, 3] += r_tr
+            ov = {}
+            if "trim" in parts:
+                ov["gripper"] = {"tcp_z_trim": r_trim}
+            if "noise" in parts:
+                ov["perception"] = {"depth_noise": cfg["perception"]["depth_noise"] * 3, "edge_dropout": 2}
+            if "friction" in parts:
+                ov["block"] = {"friction": r_mu}
+            truth = cfg.copy(ov)
+            if "tilt" in parts:
+                plane = simsetup.tilted_table(truth, r_tilt, r_dir)
+        supply = simsetup.random_supply(truth, 10, seed * 7 + 1, plane=plane)
+        sim = SimRobot(truth, supply, T_flange_cam=T_cam, table_plane=plane)
         log = []
         ex = Executor(cfg, sim, log=log.append)
         rep = ex.run(s)
         sim.wait(0.5)
-        errs = simsetup.placement_errors(A.target_poses(s, truth), sim.block_poses()) if rep.ok else []
+        errs = simsetup.placement_errors(A.target_poses(s, truth, simsetup.true_build_frame(truth, plane)),
+                                         sim.block_poses()) if rep.ok else []
         sim.close()
         ok = rep.ok and all(e["ok"] for e in errs)
         worst = max((e["pos_mm"] for e in errs), default=0.0)
@@ -60,19 +93,26 @@ def one(job):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stress", action="store_true")
+    ap.add_argument("--stress", nargs="?", const="all", default=None,
+                    help="'all' (default) or a comma list out of cam,trim,noise,friction,tilt")
     ap.add_argument("--random", type=int, default=16)
     ap.add_argument("--seeds", type=int, default=2, help="supply layouts per preset")
     ap.add_argument("--workers", type=int, default=12)
+    ap.add_argument("--set", action="append", help="config override, e.g. --set motion.place_drop=0.002")
+    ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args()
     from domino import generator as Gn
-    jobs = [("preset", n, sd, a.stress) for n in Gn.PRESETS for sd in range(a.seeds)]
-    jobs += [("random", "random", 100 + k, a.stress) for k in range(a.random)]
+    over = _parse(a.set)
+    stress = None if a.stress is None else True if a.stress == "all" else a.stress.split(",")
+    jobs = [("preset", n, sd, stress, over) for n in Gn.PRESETS for sd in range(a.seeds)]
+    jobs += [("random", "random", 100 + k, stress, over) for k in range(a.random)]
     t0 = time.time()
     with ProcessPoolExecutor(a.workers) as pool:
         res = list(pool.map(one, jobs))
     res.sort(key=lambda r: (r["ok"], r["name"]))
     for r in res:
+        if a.quiet and r["ok"]:
+            continue
         print(f"{'ok  ' if r['ok'] else 'FAIL'} {r['name']:18s} n={r['n']:2d} [{r['orients']:10s}] worst {r['worst']:5.2f} mm  "
               f"robot {r['robot']:4.0f}s  {r['err'][:150]}")
     n_ok = sum(r["ok"] for r in res)

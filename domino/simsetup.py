@@ -8,7 +8,7 @@ from .config import Config
 
 
 def random_supply(cfg: Config, n: int, seed: int = 0, orients: list[str] | None = None,
-                  min_gap: float = 0.058) -> list[np.ndarray]:
+                  min_gap: float = 0.058, plane=None) -> list[np.ndarray]:
     """n upright blocks scattered in the supply area with random yaw (like a person would drop them)."""
     rng = np.random.default_rng(seed)
     sup = cfg["workspace"]["supply"]
@@ -27,8 +27,29 @@ def random_supply(cfg: Config, n: int, seed: int = 0, orients: list[str] | None 
     out = []
     for k, p in enumerate(pts):
         orient = orients[k] if orients else "upright"
-        out.append(g.block_pose(orient, rng.uniform(-np.pi, np.pi), c + R @ p, cfg.table_z, cfg.dims))
+        yaw = rng.uniform(-np.pi, np.pi)
+        if plane is None:
+            out.append(g.block_pose(orient, yaw, c + R @ p, cfg.table_z, cfg.dims))
+        else:
+            out.append(g.block_pose_on(plane.frame(c + R @ p, yaw), orient, cfg.dims))
     return out
+
+
+def tilted_table(cfg: Config, tilt_deg: float, direction: float):
+    """A table plane tilted by ``tilt_deg`` (down-slope heading ``direction``) through the middle of the workspace."""
+    from .perception import Plane
+    ws = cfg["workspace"]
+    mid = (np.array(ws["build"]["center"]) + np.array(ws["supply"]["center"])) / 2
+    axis = np.array([-np.sin(direction), np.cos(direction), 0.0])
+    n = g.rotvec_to_R(axis * np.radians(tilt_deg)) @ np.array([0, 0, 1.0])
+    return Plane(n, -float(n @ np.array([mid[0], mid[1], cfg.table_z])))
+
+
+def true_build_frame(cfg: Config, plane=None) -> np.ndarray:
+    if plane is None:
+        return cfg.T_base_build
+    b = cfg["workspace"]["build"]
+    return plane.frame(b["center"], np.radians(b["yaw_deg"]))
 
 
 def placement_errors(targets: list[np.ndarray], actual: list[np.ndarray]) -> list[dict]:

@@ -69,8 +69,9 @@ def _mj():
 
 # ----------------------------------------------------------------------------- gripper
 def add_hande(mj, spec, parent, cfg: Config, pos, quat, physics: bool, prefix: str = ""):
-    """Robotiq Hand-E from primitives.  Local frame: z = approach (out of the flange),
-    y = finger closing axis, origin on the flange.  Fingers are two coupled slide joints."""
+    """Hand-E from primitives (dimensions: config `gripper`, taken from the manufacturer's drawing).
+    Local frame: z = approach (out of the flange), y = finger closing axis, origin on the flange.
+    Fingers are two coupled slide joints; each is a straight tip section plus a base that leans outwards."""
     gr = cfg["gripper"]
     rb, lb = gr["body_radius"], gr["body_length"] + gr.get("tcp_z_trim", 0.0)
     lf, tf, wf = gr["finger_length"], gr["finger_thickness"], gr["finger_width"]
@@ -92,6 +93,12 @@ def add_hande(mj, spec, parent, cfg: Config, pos, quat, physics: bool, prefix: s
     for hx, hy in ((rb, rb * 0.414), (rb * 0.414, rb), (c45, c45)):
         hand.add_geom(type=G.mjGEOM_BOX, size=[hx, hy, lb / 2], pos=[0, 0, lb / 2], mass=0.3, **col)
     hand.add_site(name=prefix + "tcp", pos=[0, 0, lb + lf], size=[0.002, 0.002, 0.002], group=4)
+    flat = float(np.clip(gr.get("finger_flat", lf), 0.004, lf))
+    flare = float(gr.get("finger_flare", 0.0))
+    hr, wr = float(gr.get("rack_height", 0.0)), float(gr.get("rack_width", wf))
+    if hr > 0:                              # the slides the fingers are bolted to, on top of the body
+        hand.add_geom(type=G.mjGEOM_BOX, size=[wr / 2, rb, hr / 2], pos=[0, 0, lb + hr / 2], mass=0.02, **col)
+        hand.add_geom(type=G.mjGEOM_BOX, size=[wr / 2, rb, hr / 2], pos=[0, 0, lb + hr / 2], rgba=[0.55, 0.57, 0.60, 1], **vis)
 
     for name, sgn in (("finger_l", +1.0), ("finger_r", -1.0)):
         y0 = sgn * (gr["open_width"] / 2 + tf / 2)
@@ -99,11 +106,17 @@ def add_hande(mj, spec, parent, cfg: Config, pos, quat, physics: bool, prefix: s
         f.gravcomp = 1.0
         f.add_joint(name=prefix + name, type=mj.mjtJoint.mjJNT_SLIDE, axis=[0, -sgn, 0], range=[0, stroke + 1e-4],
                     damping=8.0, armature=0.02, frictionloss=0.2)
-        f.add_geom(name=prefix + name + "_pad", type=G.mjGEOM_BOX, size=[wf / 2, tf / 2, lf / 2], mass=0.04,
-                   rgba=[0.05, 0.05, 0.06, 1], friction=[0.9, 0.01, 0.0002], condim=4, priority=1,
-                   solref=[0.003, 1], solimp=[0.95, 0.995, 0.0005, 0.5, 2], contype=3, conaffinity=3, group=2)
-        f.add_geom(type=G.mjGEOM_BOX, size=[wf / 2 * 0.8, tf / 2 * 0.7, 0.006], pos=[0, sgn * tf * 0.1, -lf / 2 - 0.004],
-                   rgba=[0.75, 0.77, 0.80, 1], **vis)
+        con = dict(friction=[0.9, 0.01, 0.0002], condim=4, priority=1, solref=[0.003, 1],
+                   solimp=[0.95, 0.995, 0.0005, 0.5, 2], contype=3, conaffinity=3, group=2)
+        # straight tip section: the gripping face
+        f.add_geom(name=prefix + name + "_pad", type=G.mjGEOM_BOX, size=[wf / 2, tf / 2, flat / 2],
+                   pos=[0, 0, lf / 2 - flat / 2], mass=0.03, rgba=[0.72, 0.74, 0.77, 1], **con)
+        if lf - flat > 1e-4:
+            # base section: inner face set back (it never touches the block), outer face further out
+            tb = tf + max(flare - 0.002, 0.0)
+            f.add_geom(name=prefix + name + "_base", type=G.mjGEOM_BOX, size=[wf / 2, tb / 2, (lf - flat) / 2],
+                       pos=[0, sgn * (0.002 + (tb - tf) / 2), -lf / 2 + (lf - flat) / 2], mass=0.02,
+                       rgba=[0.66, 0.68, 0.71, 1], **con)
     if physics:
         t = spec.add_tendon(name=prefix + "grip")
         t.wrap_joint(prefix + "finger_l", 0.5)
@@ -241,8 +254,9 @@ def build(cfg: Config, n_blocks: int = 10, mode: str = "sim", T_flange_cam: np.n
                 m = spec.add_material(name="tag_mat", texrepeat=[1, 1], texuniform=False, specular=0.0, shininess=0.0)
                 m.textures[mj.mjtTextureRole.mjTEXROLE_RGB] = "tag_tex"
                 half = tag["size"] / 0.75 / 2       # the png has a white border of 1/8 on each side
-                w.add_geom(name="tag", type=G.mjGEOM_BOX, size=[half, half, 0.0004],
-                           pos=[tag["xy"][0], tag["xy"][1], tz + 0.0004], quat=g.quat_from_R(g.rot_z(tag.get("yaw", 0.0))),
+                # a sheet of paper (0.15 mm); purely visual, so "touching the tag" means touching the table
+                w.add_geom(name="tag", type=G.mjGEOM_BOX, size=[half, half, 0.000075],
+                           pos=[tag["xy"][0], tag["xy"][1], tz + 0.000075], quat=g.quat_from_R(g.rot_z(tag.get("yaw", 0.0))),
                            material="tag_mat", contype=0, conaffinity=0, group=1)
 
     # --- blocks

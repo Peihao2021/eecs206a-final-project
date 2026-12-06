@@ -23,15 +23,16 @@ PRESETS: dict[str, dict] = {
                                                     ("side", 0, 0, 0)]},
     "tower": {"title": "Cross tower", "blocks": [("flat", 0, 0, 0), ("flat", 90, 0, 0), ("flat", 0, 0, 0),
                                                  ("flat", 90, 0, 0), ("upright", 0, 0, 0)]},
-    "double_bridge": {"title": "Double bridge", "blocks": [("upright", 90, -45, 0), ("upright", 90, 0, 0),
-                                                           ("upright", 90, 45, 0), ("flat", 0, -25, 0), ("flat", 0, 25, 0)]},
+    "double_bridge": {"title": "Double bridge", "blocks": [("upright", 90, -45, 0), ("upright", 90, -5, 0),
+                                                           ("upright", 90, 5, 0), ("upright", 90, 45, 0),
+                                                           ("flat", 0, -25, 0), ("flat", 0, 25, 0)]},
     "stairs": {"title": "Stairs", "blocks": [("flat", 0, -50, 0), ("flat", 0, 0, 0), ("flat", 0, 0, 0),
                                              ("flat", 0, 50, 0), ("flat", 0, 50, 0), ("flat", 0, 50, 0)]},
     "pyramid": {"title": "Pyramid", "blocks": [("flat", 0, -50, 0), ("flat", 0, 0, 0), ("flat", 0, 50, 0),
                                                ("flat", 0, -25, 0), ("flat", 0, 25, 0), ("flat", 0, 0, 0)]},
     "temple": {"title": "Temple", "blocks": [("upright", 90, -45, 0), ("upright", 90, -5, 0), ("upright", 90, 5, 0),
                                              ("upright", 90, 45, 0), ("flat", 0, -25, 0), ("flat", 0, 25, 0),
-                                             ("upright", 90, -25, 0), ("upright", 90, 25, 0), ("flat", 0, 0, 0),
+                                             ("upright", 90, -20, 0), ("upright", 90, 20, 0), ("flat", 0, 0, 0),
                                              ("side", 0, 0, 0)]},
     "pillars": {"title": "Stonehenge", "blocks": [("upright", 90, -60, 0), ("upright", 90, -20, 0), ("flat", 0, -40, 0),
                                                   ("upright", 90, 20, 0), ("upright", 90, 60, 0), ("flat", 0, 40, 0),
@@ -61,15 +62,30 @@ def check(s: St.Structure, cfg: Config, gw: GripperWorld | None = None, physics:
         return out
     out["plan"] = [st.to_json() for st in steps]
     if physics:
-        ph = A.physics_check(cfg, [st.T_target for st in steps])
+        ph = A.robust_check(s, [st.block for st in steps], cfg)
         out["physics"] = ph
         if not ph["ok"]:
-            k = steps[ph["failed_at"]].block if ph["failed_at"] is not None else None
-            out["errors"] = [{"block": k, "code": "physics",
-                              "msg": f"The physics check says the structure collapses when block {k} is added."}]
+            k = ph["failed_block"]
+            msg = (f"Too delicate for a real robot: with every block misplaced by {ph['tol_mm']:g} mm the structure "
+                   f"collapses when block {k} is added. Give block {k} (or what it stands on) a wider footing."
+                   if ph["delicate"] else
+                   f"The physics check says the structure collapses when block {k} is added.")
+            out["errors"] = [{"block": k, "code": "physics", "msg": msg}]
             return out
     out["ok"] = True
     return out
+
+
+def _good_footing(s: St.Structure, i: int, dims_mm) -> bool:
+    """Cheap pre-filter for the generator: every bearing at least 9 mm deep and no upright standing
+    on another upright (the full robust physics check has the last word)."""
+    b = s.blocks[i]
+    for j, r in s.supporters(i, dims_mm):
+        if min(r[2] - r[0], r[3] - r[1]) < 9.0:
+            return False
+        if b.orient == "upright" and s.blocks[j].orient == "upright":
+            return False
+    return True
 
 
 # ----------------------------------------------------------------------------- random generator
@@ -118,6 +134,7 @@ def random_structure(cfg: Config, n: int | None = None, seed: int | None = None,
                 cand.blocks.append(b)
                 cand.renumber()
                 if len(cand.blocks) > target or not cand.validate(dims_mm, nmax, plate)["ok"] \
+                        or not _good_footing(cand, len(cand.blocks) - 1, dims_mm) \
                         or not A.feasible_last(cand, cfg, gw):
                     ok = False
                     break
@@ -173,7 +190,10 @@ RULES
     - a "side" block is held across its {T:g} mm thickness: no neighbour within {side_gap:.0f} mm of its big faces.
     - a block cannot be inserted under something that is already there, nor squeezed between two
       blocks that touch it on opposite sides.
- 3. Prefer interesting 2-3 level structures: pillars with lintels, arches, towers, stairs, gates.
+ 3. The robot places blocks with about {cfg['design']['tolerance_mm']:g} mm error, so every block needs a wide footing: each
+    supporting contact should be at least 10 mm deep, and never stand an upright block directly on
+    another upright block (put a flat block in between).
+ 4. Prefer interesting 2-3 level structures: pillars with lintels, arches, towers, stairs, gates.
 
 Answer with JSON only:
 {{"name": "<short name>", "blocks": [{{"orient": "upright|side|flat", "yaw": 0|90, "x": <mm>, "y": <mm>}}, ...],

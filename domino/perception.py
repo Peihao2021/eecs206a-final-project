@@ -48,6 +48,26 @@ class Plane:
     def z_at(self, xy) -> float:
         return float(-(self.d + self.n[0] * xy[0] + self.n[1] * xy[1]) / self.n[2])
 
+    def frame(self, xy, yaw: float = 0.0) -> np.ndarray:
+        """Frame sitting on the plane above ``xy``: z = normal, x = heading ``yaw`` projected onto it."""
+        h = np.array([np.cos(yaw), np.sin(yaw), 0.0])
+        x = h - self.n * (h @ self.n)
+        x /= np.linalg.norm(x)
+        return g.make_T(np.column_stack([x, np.cross(self.n, x), self.n]), [xy[0], xy[1], self.z_at(xy)])
+
+    @property
+    def tilt_deg(self) -> float:
+        return float(np.degrees(np.arccos(np.clip(self.n[2], -1, 1))))
+
+    @staticmethod
+    def level(z: float) -> "Plane":
+        return Plane(np.array([0.0, 0.0, 1.0]), -float(z))
+
+    @staticmethod
+    def from_frame(T: np.ndarray) -> "Plane":
+        n = T[:3, 2] / np.linalg.norm(T[:3, 2])
+        return Plane(n, -float(n @ T[:3, 3]))
+
 
 def deproject(depth: np.ndarray, K: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Depth image -> (N, 3) points in the camera optical frame + their pixel indices (N, 2)[v, u]."""
@@ -101,6 +121,43 @@ def _pca_rect(pts: np.ndarray) -> tuple[np.ndarray, float, float, float]:
     return c, float(np.arctan2(ax[1], ax[0])), float(hi_a - lo_a), float(hi_b - lo_b)
 
 
+def _fit_rect(pts: np.ndarray, c0: np.ndarray, yaw0: float, L: float, S: float, iters: int = 12):
+    """Robust fit of the outline of a rectangle of KNOWN size (L x S, grown by an unknown rim ``f``
+    on every side) to boundary points.  Much steadier than measuring the extents of a noisy blob:
+    stereo depth bleeds a few pixels over every edge and a 10 mm wide face is only ~12 pixels.
+    Returns (centre, yaw, f, rms)."""
+    c, yaw, f = np.array(c0, float), float(yaw0), 0.0
+    rms = 1e9
+    for _ in range(iters):
+        ax = np.array([np.cos(yaw), np.sin(yaw)])
+        ay = np.array([-ax[1], ax[0]])
+        X = pts - c
+        xl, yl = X @ ax, X @ ay
+        dx, dy = np.abs(xl) - (L / 2 + f), np.abs(yl) - (S / 2 + f)
+        short = dx > dy                                   # point belongs to an end (short) edge
+        sx, sy = np.sign(xl), np.sign(yl)
+        r = np.where(short, dx, dy)
+        # d r / d (cx, cy, yaw, f)
+        J = np.empty((len(pts), 4))
+        J[:, :2] = np.where(short[:, None], -sx[:, None] * ax, -sy[:, None] * ay)
+        J[:, 2] = np.where(short, sx * yl, -sy * xl)
+        J[:, 3] = -1.0
+        w = np.where(np.abs(r) < 0.0015, 1.0, 0.0015 / np.maximum(np.abs(r), 1e-9))     # Huber
+        w = np.where(np.abs(dx - dy) < 0.0008, w * 0.2, w)                               # corners are ambiguous
+        A = J * w[:, None]
+        H = A.T @ J + np.diag([1e-9, 1e-9, 1e-9, 1e-9])
+        try:
+            step = np.linalg.solve(H, -A.T @ r)
+        except np.linalg.LinAlgError:
+            break
+        step[2] = float(np.clip(step[2], -0.3, 0.3))
+        c, yaw, f = c + step[:2], yaw + step[2], float(np.clip(f + step[3], -0.004, 0.006))
+        rms = float(np.sqrt(np.sum(w * r * r) / max(np.sum(w), 1e-9)))
+        if np.abs(step[:2]).max() < 2e-5 and abs(step[2]) < 2e-4:
+            break
+    return c, float(g.wrap_pi(yaw)), f, rms
+
+
 def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | None = None,
                   orients=("upright", "side", "flat"), table: Plane | None = None,
                   ) -> tuple[list[Detection], np.ndarray, Plane | None, dict]:
@@ -120,8 +177,11 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
         lo, hi = np.percentile(P[:, :2], 1, axis=0), np.percentile(P[:, :2], 99, axis=0)
         roi = np.array([[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]])
     roi = np.asarray(roi, float)
-    x0, y0 = roi.min(0) - 0.01
-    x1, y1 = roi.max(0) + 0.01
+    # the height map covers a margin around the region: a block on the border is then seen whole
+    # (a blob cut by the border would pass for a smaller block with a wrong pose)
+    pad = 0.035
+    x0, y0 = roi.min(0) - pad
+    x1, y1 = roi.max(0) + pad
     inbox = (P[:, 0] > x0) & (P[:, 0] < x1) & (P[:, 1] > y0) & (P[:, 1] < y1)
 
     if table is None:
@@ -130,7 +190,7 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
         info["warnings"].append("could not find the table plane")
         return [], debug, None, info
     info["table_z"] = table.z_at(roi.mean(0))
-    info["table_tilt_deg"] = float(np.degrees(np.arccos(np.clip(table.n[2], -1, 1))))
+    info["table_tilt_deg"] = table.tilt_deg
 
     h = table.height(P)
     sel = inbox & (h > -0.01) & (h < dims[0] + 0.03)
@@ -146,53 +206,106 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
     hmap = np.where(seen, hmap, filled)
     # depth speckle is the enemy of the 10 mm "flat" layer: a 5 mm median keeps edges, kills speckle
     hmap = cv2.medianBlur(hmap, 5)
-    # only cells inside the ROI polygon
-    roi_px = np.round((roi - [x0, y0]) / cell).astype(np.int32)
-    roi_mask = np.zeros((H, W), np.uint8)
-    cv2.fillPoly(roi_mask, [roi_px], 1)
+    roi_cv = roi.astype(np.float32).reshape(-1, 1, 2)
+    img_h, img_w = frame.depth.shape[:2]
 
     dets: list[Detection] = []
+    rejected: list[dict] = []
+    rims: list[float] = []
     taken = np.zeros((H, W), np.uint8)
     yy, xx = np.mgrid[0:H, 0:W]
+    k1 = max(int(round(0.001 / cell)), 1)
+    k2 = max(int(round(0.002 / cell)), 1)
     for orient in ("upright", "side", "flat"):
         if orient not in orients:
             continue
         Hh = g.block_height(orient, dims)
         long_e, short_e = g.block_footprint(orient, dims)
         tol = min(pc["h_tol"], Hh * 0.48)
-        mask = ((np.abs(hmap - Hh) < tol) & (roi_mask > 0) & (taken == 0)).astype(np.uint8)
-        k = max(int(round(0.001 / cell)), 1)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2 * k + 1, 2 * k + 1), np.uint8))    # speckle first
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((2 * k + 1, 2 * k + 1), np.uint8))   # then pin holes
+        mask = ((np.abs(hmap - Hh) < tol) & (taken == 0)).astype(np.uint8)
+        # bridge the holes a glossy / narrow top face gets in stereo depth, then drop the speckle
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((2 * k2 + 1, 2 * k2 + 1), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2 * k1 + 1, 2 * k1 + 1), np.uint8))
         n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         A_exp = long_e * short_e / cell**2
         for ci in range(1, n):
             area = stats[ci, cv2.CC_STAT_AREA]
             if area < pc["min_fill"] * A_exp:
                 continue
-            comp = lab == ci
+            x_, y_, w_, h_ = (stats[ci, k] for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
+            comp = np.zeros((H, W), bool)
+            sub = lab[y_:y_ + h_, x_:x_ + w_] == ci
+            comp[y_:y_ + h_, x_:x_ + w_] = sub
             pts = np.column_stack([xx[comp], yy[comp]]).astype(np.float64) * cell + [x0 + cell / 2, y0 + cell / 2]
             c, yaw, le, se = _pca_rect(pts)
-            ok_size = (abs(le - long_e) < max(0.30 * long_e, 0.006)) and (abs(se - short_e) < max(0.40 * short_e, 0.005))
-            solid = area * cell**2 / max(le * se, 1e-9)          # a block top is a filled rectangle
-            if solid < 0.70:
+            side = cv2.pointPolygonTest(roi_cv, (float(c[0]), float(c[1])), True)     # > 0 inside [m]
+            if side < 0:
+                if side > -0.03 and area > 0.6 * A_exp:
+                    info["warnings"].append(f"a block at ({c[0]:.3f}, {c[1]:.3f}) is just outside the area - it is ignored")
+                taken |= cv2.dilate(comp.astype(np.uint8), np.ones((9, 9), np.uint8))
                 continue
-            if area > pc["max_fill"] * A_exp or not ok_size:
-                if area > 0.8 * A_exp:
-                    info["warnings"].append(
-                        f"blob at ({c[0]:.3f}, {c[1]:.3f}) looks like {orient} blocks touching each other "
-                        f"({le * 1000:.0f} x {se * 1000:.0f} mm) - spread the blocks apart")
+
+            def reject(why: str, warn: str | None = None):
+                rejected.append({"orient": orient, "x": float(c[0]), "y": float(c[1]), "yaw": float(yaw),
+                                 "size_mm": [round(le * 1000, 1), round(se * 1000, 1)], "why": why})
+                if warn:
+                    info["warnings"].append(warn)
+
+            # stereo depth "fattens" foreground edges by a few pixels: accept a generous rim, but not two blocks
+            grow_l, grow_s = pc.get("max_rim", 0.004) * 2 + 0.002, pc.get("max_rim", 0.004) * 2 + 0.001
+            if le > long_e + grow_l or se > short_e + grow_s:
+                reject("merged" if area > 1.3 * A_exp else "too big",
+                       f"blob at ({c[0]:.3f}, {c[1]:.3f}) looks like {orient} blocks touching each other "
+                       f"({le * 1000:.0f} x {se * 1000:.0f} mm) - spread the blocks apart" if area > 1.3 * A_exp else None)
+                continue
+            # cut off by the edge of the camera image (or of the height map)?  Then the pose would be wrong.
+            ch, sh = np.cos(yaw), np.sin(yaw)
+            cor = np.array([[c[0] + a_ * ch * long_e / 2 - b_ * sh * short_e / 2, c[1] + a_ * sh * long_e / 2 + b_ * ch * short_e / 2,
+                             table.z_at(c) + Hh] for a_, b_ in ((1, 1), (-1, 1), (-1, -1), (1, -1))])
+            px = project(cor, T_base_cam, frame.K)
+            if (px[:, 0].min() < 3 or px[:, 1].min() < 3 or px[:, 0].max() > img_w - 4 or px[:, 1].max() > img_h - 4
+                    or x_ <= 0 or y_ <= 0 or x_ + w_ >= W or y_ + h_ >= H):
+                reject("cut off", f"a block at ({c[0]:.3f}, {c[1]:.3f}) is only partly visible - it is ignored")
+                continue
+            if le < 0.55 * long_e or se < 0.45 * short_e:
+                reject("too small")
+                continue
+            if area * cell**2 / max(le * se, 1e-9) < 0.55:               # a block top is a filled rectangle
+                reject("not solid")
+                continue
+            # pose: fit the outline of the known rectangle to the blob boundary
+            cnts, _ = cv2.findContours(sub.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            bnd = np.concatenate([cn.reshape(-1, 2) for cn in cnts]).astype(np.float64)
+            bnd = (bnd + [x_, y_]) * cell + [x0 + cell / 2, y0 + cell / 2]
+            c2, yaw2, rim, rms = _fit_rect(bnd, c, yaw, long_e, short_e)
+            rim += cell / 2                                               # the contour runs through cell centres
+            if np.linalg.norm(c2 - c) < 0.004 and rms < 0.0025:
+                c, yaw = c2, yaw2
+                rims.append(rim)
+            elif rms > 0.004:
+                reject("odd shape")
                 continue
             hh = float(np.median(hmap[comp]))
             score = float(np.clip(1.0 - abs(le - long_e) / long_e - abs(se - short_e) / short_e - abs(hh - Hh) / Hh, 0, 1))
-            T = g.block_pose(orient, yaw, c, table.z_at(c), dims)
+            T = g.block_pose_on(table.frame(c, yaw), orient, dims)      # stands perpendicular to the table
             dets.append(Detection(orient, c, yaw, hh, (le, se), score, T))
             # lower layers must not re-detect the skirt of this block
-            grow = max(int(round(0.004 / cell)), 1)
+            grow = max(int(round(0.005 / cell)), 1)
             taken |= cv2.dilate(comp.astype(np.uint8), np.ones((2 * grow + 1, 2 * grow + 1), np.uint8))
 
+    info["rejected"] = [r for r in rejected]
+    info["rim_mm"] = float(np.median(rims) * 1000) if rims else None
+    info["valid_depth"] = float((frame.depth > 0).mean())
     info["hmap_shape"] = [int(H), int(W)]
     debug = draw_detections(debug, dets, T_base_cam, frame.K, cfg, table)
+    for r in rejected:                                   # show what was seen but not accepted, and why
+        z = table.z_at((r["x"], r["y"])) + g.block_height(r["orient"], dims)
+        px = project(np.array([[r["x"], r["y"], z]]), T_base_cam, frame.K)[0]
+        if 0 <= px[0] < debug.shape[1] and 0 <= px[1] < debug.shape[0]:
+            p_ = (int(px[0]), int(px[1]))
+            cv2.drawMarker(debug, p_, (255, 220, 0), cv2.MARKER_TILTED_CROSS, 12, 2, cv2.LINE_AA)
+            cv2.putText(debug, r["why"], (p_[0] + 8, p_[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(debug, r["why"], (p_[0] + 8, p_[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 220, 0), 1, cv2.LINE_AA)
     return dets, debug, table, info
 
 

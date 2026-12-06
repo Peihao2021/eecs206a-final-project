@@ -1,8 +1,12 @@
 """End-to-end test of the REAL-robot code path against scripts/fake_lab.py, driven through the web API
 exactly like a user clicking through the "Real robot" tab:
 
-    connect -> gripper state -> observe pose -> hand-eye -> touch-off -> work areas -> scan
-            -> digital-twin simulation -> execute -> compare with the fake lab's ground truth
+    connect -> observe pose -> finger direction -> camera calibration -> touch-off (force) -> work areas
+            -> scan -> digital-twin simulation -> execute -> pack lab data -> compare with the ground truth
+
+The fake lab is deliberately imperfect, like the real station: camera 14 cm off the tool axis, depth image
+4 % short, joint encoder offsets, table tilted 0.5 deg, gripper longer than nominal, fingers turned 90 deg
+with respect to the software default.
 
 Prerequisites (two terminals with a ROS 2 Python that also has mujoco/opencv):
     python scripts/fake_lab.py --rate 4
@@ -84,67 +88,87 @@ def main():
         st = call("/api/real/connect", {})
         b = st["bridge"]
         assert b["controller"] and b["gripper"] and b["joint_age"] is not None, b
-        print(f"    joints/controller/gripper ok, camera {b['color_size']}, FK vs TF {st.get('fk_check_mm')} mm")
+        print(f"    joints/controller/gripper ok, camera {b['color_size']}, FK vs TF {st.get('fk_check_mm')} mm, "
+              f"wrist force signal: {st['force']}")
         call("/api/real/gripper", {"action": "set", "closed": False})
         print("[2] save observe pose")
         call("/api/real/observe", {"action": "save"})
-        print("[3] hand-eye calibration")
-        call("/api/real/calib/handeye", {})
-        j = wait_job("hand-eye")
+        print("[3] finger direction (answering what a person would see)")
+        from domino.kinematics import UR
+        true_cfg = Config.load(calib=None)
+        Tf = UR.from_config(true_cfg).fk_flange(np.array(st["q"]))
+        a_true = np.radians(tr["closing_axis_deg"])
+        c = Tf[:3, :3] @ np.array([-np.sin(a_true), np.cos(a_true), 0.0])
+        rad = Tf[:2, 3] / np.linalg.norm(Tf[:2, 3])
+        answer = "radial" if abs(c[:2] @ rad) > 0.7 else "tangential"
+        st = call("/api/real/gripper", {"action": "direction", "answer": answer})
+        got = st["gripper"]["closing_axis_deg"]
+        print(f"    answered '{answer}' -> closing axis {got:.0f} deg (truth {tr['closing_axis_deg']:.0f} deg)")
+        assert abs(((got - tr["closing_axis_deg"] + 90) % 180) - 90) < 1, "finger direction is wrong"
+        print("[4] camera calibration (tag side entered: 150 mm)")
+        call("/api/real/calib/handeye", {"tag_size_mm": 150})
+        j = wait_job("camera calibration")
         cfg = Config.load(calib="fakelab")
         X, Xt = cfg.T_flange_cam, np.array(tr["T_flange_cam"])
         e_t = np.linalg.norm(X[:3, 3] - Xt[:3, 3]) * 1000
         e_r = np.degrees(g.rot_angle(X[:3, :3], Xt[:3, :3]))
-        print(f"    camera mount error vs truth: {e_t:.2f} mm, {e_r:.3f} deg; table z {cfg.table_z * 1000:.2f} mm "
-              f"(truth {tr['table_z'] * 1000:.2f})")
-        assert e_t < 3.0 and e_r < 0.5, "hand-eye result is off"
-        print("[4] fingertip touch-off")
-        call("/api/real/calib/touch", {"action": "approach"})
-        time.sleep(0.6)
-        for _ in range(80):
-            gap = truth()["fingertip_gap"] * 1000
-            if gap < 0.25:
-                break
-            step = -5 if gap > 6 else -1 if gap > 1.3 else -0.2
-            call("/api/real/calib/touch", {"action": "jog", "dz_mm": step})
-            time.sleep(0.35)
-        r = call("/api/real/calib/touch", {"action": "set"})
-        print(f"    gripper length {r['gripper_length_mm']:.2f} mm (truth {tr['gripper_length'] * 1000:.2f}), "
-              f"contact gap was {gap:.2f} mm")
+        print(f"    camera mount error vs truth: {e_t:.2f} mm, {e_r:.3f} deg; depth correction {cfg.depth_fit}; "
+              f"table z {cfg.table_z * 1000:.2f} mm (truth {tr['table_z'] * 1000:.2f} at the centre)")
+        assert e_t < 4.0 and e_r < 0.6, "hand-eye result is off"
+        assert cfg.depth_fit is not None and abs(cfg.depth_fit[0] * 0.4 + cfg.depth_fit[1] * 0.16 - 0.4 / 0.962) < 0.002, \
+            "the 4 % depth error was not found"
+        print("[5] fingertip touch-off (automatic, wrist force)")
+        r = call("/api/real/calib/touch", {"action": "approach"}, timeout=120)
+        for l in r["log"]:
+            print(f"      | {l}")
+        r = call("/api/real/calib/touch", {"action": "auto"}, timeout=180)
+        for l in r["log"]:
+            print(f"      | {l}")
+        print(f"    gripper length {r['gripper_length_mm']:.2f} mm (truth {tr['gripper_length'] * 1000:.2f})")
         assert abs(r["gripper_length_mm"] - tr["gripper_length"] * 1000) < 1.5
-        print("[5] work areas")
+        print("[6] work areas")
         r = call("/api/real/workspace", {"action": "click", "target": "build", "u": 0.5, "v": 0.5})
         print(f"    click at the image centre -> build centre {np.round(r['workspace']['build']['center'], 3)}")
-        true_cfg = Config.load(calib=None)
         ws = true_cfg["workspace"]
         r = call("/api/real/workspace", {"action": "set", "build": {"center": ws["build"]["center"], "yaw_deg": ws["build"]["yaw_deg"]},
                                          "supply": {"center": ws["supply"]["center"], "yaw_deg": ws["supply"]["yaw_deg"],
                                                     "size": ws["supply"]["size"]}})
         print(f"    areas set; warnings: {r.get('warnings')}")
-        print("[6] scan the table")
+        print("[7] scan the table")
         call("/api/real/scan", {})
         j = wait_job("scan")
         print(f"    {j['result']['count']} blocks found ({j['result']['upright']} upright)")
         assert j["result"]["count"] == len(tr["blocks"])
         s = call(f"/api/preset/{preset}")
-        print(f"[7] digital-twin simulation of '{preset}' ({len(s['blocks'])} blocks)")
+        print(f"[8] digital-twin simulation of '{preset}' ({len(s['blocks'])} blocks)")
         call("/api/sim/start", {"structure": s, "source": "scan", "speed": 0.5})
         j = wait_job("sim")
         assert j["result"]["ok"], j["result"]
         print(f"    sim ok, video {j['result']['video']}")
-        print("[8] EXECUTE on the (fake) real robot")
+        print("[9] EXECUTE on the (fake) real robot")
         call("/api/real/execute", {"structure": s, "speed": 0.5})
         j = wait_job("real", timeout=1500)
         assert j["result"]["ok"], j["result"]
         time.sleep(1.5)
-        # ground truth evaluation in the fake lab's true frame
+        # ground truth evaluation in the fake lab's true frame (the table is tilted)
+        from domino.perception import Plane
         from domino.structure import Structure
         true_cfg = Config.load(calib=None, overrides={"workspace": {"table_z": tr["table_z"]}})
-        targets = A.target_poses(Structure.from_json(s), true_cfg)
+        plane = Plane(np.array(tr["plane"]["n"]), tr["plane"]["d"]) if tr.get("plane") else None
+        targets = A.target_poses(Structure.from_json(s), true_cfg, simsetup.true_build_frame(true_cfg, plane))
         errs = simsetup.placement_errors(targets, [np.array(T) for T in truth()["blocks"]])
         for e in errs:
             print(f"    block {e['block']}: {e['pos_mm']:.2f} mm, {e['ang_deg']:.2f} deg {'OK' if e['ok'] else 'BAD'}")
         ok = all(e["ok"] for e in errs)
+        print("[10] pack lab data")
+        r = call("/api/real/bundle", {}, timeout=120)
+        import zipfile
+        names = zipfile.ZipFile(r["path"]).namelist()
+        n_frames = sum(n.endswith("_d.png") for n in names)
+        print(f"    {r['path']} ({r['size_mb']:.1f} MB): {n_frames} RGB-D frames, "
+              f"log: {any(n.endswith('log.txt') for n in names)}, calibration: {any(n.startswith('calibration/') for n in names)}")
+        assert n_frames > 20 and any(n.endswith("log.txt") for n in names)
+        Path(r["path"]).unlink(missing_ok=True)
         print(f"\n{'PASS' if ok else 'FAIL'}: real-robot pipeline on the fake lab, robot time "
               f"{j['result']['report']['robot_time']:.0f} s, wall {time.time() - t_all:.0f} s")
         return 0 if ok else 1

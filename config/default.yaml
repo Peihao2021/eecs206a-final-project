@@ -8,18 +8,27 @@ block:
   L: 0.050            # measured from assets/domino.stl  (50 x 25 x 10 mm)
   W: 0.025
   T: 0.010
-  mass: 0.008         # ~8 g white PLA
+  mass: 0.011         # 11 g (weighed) PLA
   friction: 0.40
   max_count: 10       # how many physical blocks we own
 
-# Robotiq Hand-E on the UR7e flange.  Only an open/close toggle is available in the lab
-# (/toggle_gripper), so every grasp is "fully open (50 mm) -> close until contact".
+design:
+  tolerance_mm: 2.5   # a structure must survive every block being misplaced by this much (physics check)
+
+# Hand-E gripper on the UR7e flange, dimensions from the manufacturer's drawing (Fig. 5-1, aluminium
+# fingers): 146 mm flange -> fingertip, body 100.5 mm, fingers 8.2 mm thick x 24 mm wide, 50 mm stroke.
+# Only an open/close toggle is available in the lab (/toggle_gripper), so every grasp is
+# "fully open (50 mm) -> close until contact".
 gripper:
-  body_radius: 0.0375
-  body_length: 0.114        # flange -> bottom face of the gripper body
-  finger_length: 0.041      # how far the fingers stick out below the body
-  finger_thickness: 0.014   # along the closing direction
-  finger_width: 0.022       # across the closing direction
+  body_radius: 0.0375       # dia. 75 coupling / body envelope
+  body_length: 0.1005       # flange -> top face of the body (the fingers start here)
+  finger_length: 0.0455     # fingers stick out this far beyond the body (146 mm in total)
+  finger_thickness: 0.0082  # along the closing direction, at the tip
+  finger_width: 0.024       # across the closing direction
+  finger_flat: 0.019        # straight, parallel section at the tip; above it the finger leans outwards
+  finger_flare: 0.0045      # ... by this much at its base
+  rack_height: 0.007        # finger slides on top of the body (28.5 mm wide)
+  rack_width: 0.0285
   open_width: 0.050         # gap between the fingers when open
   closed_width: 0.000       # gap when closed on nothing
   closing_axis_deg: 0.0     # heading of the closing axis about the tool z axis, 0 = flange +y
@@ -59,11 +68,11 @@ workspace:
   table_z: 0.0                 # height of the table top
   observe_height: 0.42         # camera height above the table for scans
   build:
-    center: [0.50, 0.18]
+    center: [0.50, 0.19]
     yaw_deg: 90.0              # heading of the design grid x axis (design +y points towards the robot)
     size: [0.24, 0.20]         # designer build plate (x, y)
   supply:
-    center: [0.50, -0.18]
+    center: [0.50, -0.19]
     yaw_deg: 90.0
     size: [0.26, 0.30]
   keepout_radius: 0.22         # the table collision model starts this far from the base axis
@@ -72,7 +81,8 @@ motion:
   speed: 0.5                   # 0..1 scale on vmax / amax
   tcp_speed_fine: 0.06         # m/s for approach / place / push moves
   tcp_speed_carry: 0.25        # m/s cap while a block is in the hand
-  clearance: 0.004             # min distance to obstacles for transfer motions
+  clearance: 0.010             # min distance robot <-> blocks/table for free-space transfers
+  carry_clearance: 0.015       # ... while carrying a block over the structure (absorbs calibration error)
   travel_height: 0.13          # fingertip height above the table for transfers
   pregrasp_up: 0.035           # hover above a block before descending
   lift: 0.07
@@ -82,6 +92,9 @@ motion:
   side_heights: [0.034, 0.030, 0.038]
   flat_tip_clearance: 0.0025   # fingertip height above the surface when pinching a flat block
   place_drop: 0.0010           # release this far above the support
+  touch_gap: 0.0020            # gap left to a neighbour the design says is touching (absorbs placement error)
+  slide_height: 0.0025         # slide towards a touching neighbour this far above the support, then lower
+  knock_mode: auto             # auto | inplace | staging  (where upright blocks get knocked over)
   push_height: 0.040
   push_standoff: 0.012
   push_travel: 0.030
@@ -90,12 +103,17 @@ motion:
 perception:
   cell: 0.001                  # height-map resolution
   h_tol: 0.007
-  min_fill: 0.45
-  max_fill: 2.2
+  min_fill: 0.35               # a blob needs at least this fraction of the expected top-face area
+  max_rim: 0.004               # stereo depth bleeds over edges: accept blobs up to this much larger per side
+  refine_before_pick: true     # close-up look at every block right before it is picked
+  refine_height: 0.33          # camera height above the table for that look (block top stays > 28 cm away)
   depth_noise: 0.0008          # sim only: gaussian sigma at 0.4 m
   edge_dropout: 1              # sim only: invalidate this many pixels around depth edges
 
 sim:
+  depth_model: realsense       # realsense (stereo artefacts) | ideal
+  depth_fatten_px: 2
+  stereo_baseline: 0.05
   timestep: 0.002
   video_fps: 30
   video_size: [1280, 720]
@@ -114,6 +132,7 @@ real:
   base_frame: base_link
   tool_frame: wrist_3_link
   max_speed: 0.6               # hard cap on motion.speed for the real robot
+  depth_frames: 5              # depth frames averaged (median) per capture
   camera_launch: >-
     ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true
     rgb_camera.color_profile:=640x480x30 depth_module.depth_profile:=640x480x30

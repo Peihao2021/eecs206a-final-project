@@ -584,14 +584,15 @@ async function tickJob() {
   if (j.kind === 'real') updateReal(j);
   if (j.kind === 'calib' && j.state === 'running') {
     const p = j.progress || {};
-    $('#calibInfo').textContent = p.total ? `moving… view ${Math.min((p.done || 0) + 1, p.total)} / ${p.total}` : 'starting…';
+    const what = { probe: 'wrist wiggle', views: 'views around the tag', spin: 'spin check' }[p.stage] || '';
+    $('#calibInfo').textContent = p.total ? `moving… ${what} ${Math.min((p.done || 0) + 1, p.total)} / ${p.total}` : 'starting…';
   }
   if (j.state !== 'running') {
     clearInterval(pollTimer); pollTimer = null;
     if (was === 'running' || j.result || j.error) {
       if (j.kind === 'sim') finishSim(j);
       if (j.kind === 'real') finishReal(j);
-      if (j.kind === 'calib') { $('#calibInfo').textContent = j.result ? `done: reprojection ${j.result.rms_px.toFixed(2)} px, spread ${j.result.spread_mm.toFixed(2)} mm, ${j.result.views} views` : `failed: ${j.error}`; if (j.error) toast(j.error, true, 8000); }
+      if (j.kind === 'calib') { $('#calibInfo').textContent = j.result ? 'done' : `failed: ${j.error}`; if (j.error) toast(j.error, true, 8000); else if (j.result) toast('Camera calibrated. Next: fingertip touch-off.', false, 6000); }
       if (j.kind === 'scan') { if (j.error) toast(j.error, true, 8000); }
       refreshStatus();
     }
@@ -632,10 +633,19 @@ function renderStatus(st) {
   $('#connectBtn').textContent = st.connected ? 'Reconnect' : 'Connect';
   const healthy = st.connected && b.ok !== false && b.joint_age !== null && b.joint_age < 1 && b.controller && b.color_age !== null;
   tick('connect', healthy ? 'ok' : st.connected ? 'warn' : '');
-  tick('gripper', done.gripper_axis ? 'ok' : done.gripper ? 'warn' : '');
+  tick('gripper', done.gripper_axis ? 'ok' : st.connected ? 'warn' : '');
   tick('observe', done.observe ? 'ok' : '');
   tick('handeye', done.handeye ? 'ok' : '');
-  tick('touch', done.touch ? 'ok' : '');
+  tick('touch', done.touch ? 'ok' : done.handeye ? 'warn' : '');
+  if (st.gripper) {
+    const a = ((st.gripper.closing_axis_deg % 180) + 180) % 180;
+    $('#dirInfo').textContent = done.gripper_axis
+      ? `saved: the fingers close along the flange ${Math.abs(a - 90) < 45 ? 'x' : 'y'} axis (${a.toFixed(0)}°)` + (info.gripper_axis ? ` — you answered “${info.gripper_axis.answer === 'radial' ? 'one behind the other' : 'side by side'}”` : '')
+      : 'not answered yet';
+  }
+  $('#forceNote').textContent = st.connected && !st.force
+    ? 'No wrist force signal found (/force_torque_sensor_broadcaster/wrench) — use the manual steps below.'
+    : '② lowers the closed fingertips at 5 mm/s until the wrist force sensor feels the table.';
   tick('work', done.workspace ? 'ok' : done.table ? 'warn' : '');
   const pill = $('#gripState');
   pill.textContent = st.gripper_closed ? 'closed' : 'open';
@@ -645,12 +655,21 @@ function renderStatus(st) {
     $('#g_thick').value = (st.gripper.finger_thickness * 1000).toFixed(1);
     $('#g_width').value = (st.gripper.finger_width * 1000).toFixed(1);
     $('#g_len').value = (st.gripper.finger_length * 1000).toFixed(1);
+    $('#g_axis').value = st.gripper.closing_axis_deg.toFixed(0);
     S.geomFilled = true;
   }
-  if (info.handeye && !/moving|starting/.test($('#calibInfo').textContent)) {
-    $('#calibInfo').textContent = `calibrated: reprojection ${info.handeye.rms_px.toFixed(2)} px, spread ${info.handeye.spread_mm.toFixed(2)} mm (${info.handeye.views} views, tag ${info.handeye.tag.size ? (info.handeye.tag.size * 1000).toFixed(0) + ' mm' : ''})`;
+  if (info.handeye && done.handeye && !/moving|starting/.test($('#calibInfo').textContent)) {
+    const h = info.handeye, t = h.tag || {};
+    const good = h.rms_px < 1.5 && h.spread_mm < 2.5;
+    let txt = `<span style="color:var(--${good ? 'ok' : 'warn'})">${good ? '✓' : '⚠ loose:'} reprojection ${h.rms_px.toFixed(2)} px, spread ${h.spread_mm.toFixed(2)} mm</span> (${h.views} views)`;
+    if (t.size) txt += `<br>tag ${(t.size * 1000).toFixed(1)} mm` + (t.size_motion ? ` · arm motion says ${(t.size_motion * 1000).toFixed(1)} mm` : '') + (t.scale_used ? ' <b>(entered size was wrong — corrected)</b>' : '');
+    if (h.depth_ratio) txt += `<br>depth image reads ${((h.depth_ratio - 1) * 100).toFixed(1)} % vs. the tag` + (h.depth_fit ? ' — <b>corrected</b>' : ' — fine');
+    if (h.lateral) txt += `<br>spin check: ${h.lateral.before_mm.toFixed(2)} → ${h.lateral.after_mm.toFixed(2)} mm`;
+    if (info.table && info.table.depth_at_tag_mm !== undefined) txt += `<br>table at the tag: depth ${info.table.depth_at_tag_mm.toFixed(1)} mm / tag ${info.table.tag_z_mm.toFixed(1)} mm · tilt ${info.table.tilt_deg.toFixed(2)}°`;
+    $('#calibInfo').innerHTML = txt;
   }
-  if (info.touch) $('#touchInfo').textContent = `gripper length flange → fingertip: ${info.touch.gripper_length_mm.toFixed(1)} mm`;
+  if (info.touch && done.touch) $('#touchInfo').textContent = `gripper length flange → fingertip: ${info.touch.gripper_length_mm.toFixed(1)} mm (${info.touch.how || 'manual'})`;
+  else if (done.handeye) $('#touchInfo').textContent = st.touch_ready ? 'surface measured — now ② Auto touch (or jog + Set)' : 'to do (needed after every camera calibration)';
   const ws = st.workspace;
   if (ws) {
     const f = (c) => `(${c[0].toFixed(3)}, ${c[1].toFixed(3)})`;
@@ -674,19 +693,40 @@ $('#connectBtn').addEventListener('click', async () => {
 $('#gripToggle').addEventListener('click', () => act('/api/real/gripper', { action: 'toggle' }));
 $('#gripState').addEventListener('click', () => act('/api/real/gripper', { action: 'set', closed: !(S.status && S.status.gripper_closed) }));
 $('#gripSave').addEventListener('click', () => act('/api/real/gripper', { action: 'geometry', open_width_mm: +$('#g_open').value,
-  finger_thickness_mm: +$('#g_thick').value, finger_width_mm: +$('#g_width').value, finger_length_mm: +$('#g_len').value }, 'Gripper geometry saved.'));
+  finger_thickness_mm: +$('#g_thick').value, finger_width_mm: +$('#g_width').value, finger_length_mm: +$('#g_len').value,
+  closing_axis_deg: +$('#g_axis').value }, 'Gripper geometry saved.'));
+$('#dirTang').addEventListener('click', () => act('/api/real/gripper', { action: 'direction', answer: 'tangential' }, 'Finger direction saved (side by side).'));
+$('#dirRad').addEventListener('click', () => act('/api/real/gripper', { action: 'direction', answer: 'radial' }, 'Finger direction saved (one behind the other).'));
 $('#alignBtn').addEventListener('click', async () => { if (await act('/api/real/gripper', { action: 'align' })) $('#alignAsk').classList.remove('hidden'); });
 $('#alignYes').addEventListener('click', async () => { await act('/api/real/gripper', { action: 'axis_ok' }, 'Finger direction confirmed.'); $('#alignAsk').classList.add('hidden'); });
-$('#alignNo').addEventListener('click', async () => { await act('/api/real/gripper', { action: 'rotate90' }, 'Closing axis rotated by 90°. Press “Check finger direction” again to verify.'); $('#alignAsk').classList.add('hidden'); });
+$('#alignNo').addEventListener('click', async () => { await act('/api/real/gripper', { action: 'rotate90' }, 'Closing axis rotated by 90°. Run the motion test again to verify.'); $('#alignAsk').classList.add('hidden'); S.geomFilled = false; });
 $('#obsSave').addEventListener('click', () => act('/api/real/observe', { action: 'save' }, 'Observe pose saved.'));
 $('#obsGo').addEventListener('click', () => act('/api/real/observe', { action: 'goto' }));
 $('#calibBtn').addEventListener('click', async () => {
   const body = $('#tagSize').value ? { tag_size_mm: +$('#tagSize').value } : {};
   if (await act('/api/real/calib/handeye', body)) { $('#calibInfo').textContent = 'starting…'; pollJob(); }
 });
-$('#tApproach').addEventListener('click', async () => { const r = await act('/api/real/calib/touch', { action: 'approach' }); if (r) toast(r.msg, false, 6000); });
+async function touch(btn, body) {
+  const b = $(btn); b.disabled = true;
+  const r = await act('/api/real/calib/touch', body);
+  b.disabled = false;
+  if (r && r.log) for (const l of r.log) logLine(l);
+  if (r && r.msg) toast(r.msg, false, 6000);
+  if (r && r.gripper_length_mm) toast(`Gripper length ${r.gripper_length_mm.toFixed(1)} mm saved.`, false, 5000);
+  refreshStatus();
+}
+$('#tApproach').addEventListener('click', () => touch('#tApproach', { action: 'approach' }));
+$('#tAuto').addEventListener('click', () => touch('#tAuto', { action: 'auto' }));
 $$('.jog button').forEach((b) => b.addEventListener('click', () => act('/api/real/calib/touch', { action: 'jog', dz_mm: +b.dataset.dz })));
-$('#tSet').addEventListener('click', async () => { const r = await act('/api/real/calib/touch', { action: 'set' }); if (r) { toast(`Gripper length ${r.gripper_length_mm.toFixed(1)} mm saved.`); refreshStatus(); } });
+$('#tSet').addEventListener('click', () => touch('#tSet', { action: 'set' }));
+$('#bundleBtn').addEventListener('click', async () => {
+  const b = $('#bundleBtn'); b.disabled = true; $('#bundleInfo').textContent = 'packing…';
+  try {
+    const r = await api('/api/real/bundle', {});
+    $('#bundleInfo').innerHTML = `<a href="${r.url}" download>download ${r.url.split('/').pop()}</a> (${r.size_mb.toFixed(1)} MB)<br>saved on this computer as <code>${r.path}</code>`;
+  } catch (e) { $('#bundleInfo').textContent = ''; toast(e.message, true, 8000); }
+  b.disabled = false;
+});
 $('#areaDefault').addEventListener('click', () => act('/api/real/workspace', { action: 'default' }, 'Areas reset around the camera view.'));
 $('#camStream').addEventListener('click', async (ev) => {
   const img = ev.currentTarget;

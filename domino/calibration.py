@@ -1,10 +1,19 @@
 """One-time robot calibration, all driven from the web UI:
 
-  1. hand-eye   T_flange_camera from an ArUco/AprilTag lying on the table.  Fully automatic: the
-                robot wiggles its wrist to get a rough estimate, then visits ~14 view points on a
-                spherical cap around the tag and solves AX = XB (OpenCV) + a reprojection refinement.
+  1. hand-eye   T_flange_camera from an ArUco/AprilTag lying on the table.  Fully automatic:
+                  a. the robot wiggles its wrist to get a rough estimate,
+                  b. visits ~14 view points on a spherical cap around the tag (several distances) and
+                     solves AX = XB (OpenCV) + a reprojection refinement,
+                  c. checks the tag size against the robot's own motion (a wrong size shows up as a
+                     scale conflict between the camera and the arm),
+                  d. "spin check": looks straight down at the tag from the working distances with the
+                     camera turned to four headings.  Any lateral error left in the result makes the
+                     tag centre appear to move on a circle - its centre is the truth - so the error
+                     is measured and removed exactly for the poses the robot later works in,
+                  e. compares the depth image with the tag geometry -> depth scale correction.
   2. table      plane of the table from the depth image (in base_link).
-  3. touch-off  true flange->fingertip length: jog the fingertips down until they touch the table.
+  3. touch-off  true flange->fingertip length: lower the fingertips until they touch the table
+                (automatic with the wrist force sensor, or by jogging).
   4. workspace  where the supply and build areas are (click on the camera image).
 
 The same code runs against the simulator (scripts/test_calibration.py), which is how it was tested.
@@ -119,11 +128,13 @@ def observe_tag(frame: Frame, size: float | None, want: dict | None = None) -> d
         return None
     t = tags[0]
     C3, n = tag_plane_from_depth(t["corners"], frame.depth, frame.K)
-    s = size or tag_size_from_depth(t["corners"], frame.depth, frame.K)
+    sd = tag_size_from_depth(t["corners"], frame.depth, frame.K)
+    s = size or sd
     if s is None:
         return None
     T, err = tag_pose(t["corners"], s, frame.K, frame.dist, n)
-    t.update(size=float(s), T_cam_tag=T, err=err, depth_dist=None if C3 is None else float(np.linalg.norm(C3.mean(0))))
+    t.update(size=float(s), T_cam_tag=T, err=err, normal=n, K=frame.K, size_depth=sd,
+             depth_dist=None if C3 is None else float(np.linalg.norm(C3.mean(0))))
     return t
 
 
@@ -168,12 +179,21 @@ def _unpack(p):
     return g.make_T(g.rotvec_to_R(p[:3]), p[3:6]), g.make_T(g.rotvec_to_R(p[6:9]), p[9:12])
 
 
-def refine_handeye(X, B, T_bf, corners, size, K) -> tuple[np.ndarray, np.ndarray, float]:
-    """Levenberg-Marquardt on the corner reprojection error over all views (X and the tag pose B)."""
-    obj = np.column_stack([_obj(size), np.ones(4)])
+def refine_handeye(X, B, T_bf, corners, size, K, fit_scale: bool = False):
+    """Levenberg-Marquardt on the corner reprojection error over all views (X and the tag pose B).
+
+    With ``fit_scale`` the tag size is a 13th unknown.  The arm moves the camera by known distances,
+    so a tag that is really smaller/larger than assumed cannot be explained by any X: the fit then
+    returns the size that agrees with the robot's own motion.
+    Returns (X, B, rms_px, scale, sigma_scale)."""
+    obj0 = np.column_stack([_obj(size), np.ones(4)])
+    n_par = 13 if fit_scale else 12
 
     def residual(p):
         Xp, Bp = _unpack(p)
+        obj = obj0.copy()
+        if fit_scale:
+            obj[:, :3] *= np.exp(p[12])
         out = []
         for Tf, c in zip(T_bf, corners):
             Pc = (g.inv_T(Tf @ Xp) @ Bp @ obj.T).T
@@ -182,15 +202,19 @@ def refine_handeye(X, B, T_bf, corners, size, K) -> tuple[np.ndarray, np.ndarray
             out.append((uv - c).ravel())
         return np.concatenate(out)
 
-    p = _pack(X, B)
+    def jac(p):
+        J = np.zeros((len(r), n_par))
+        for k in range(n_par):
+            dp = np.zeros(n_par)
+            dp[k] = 1e-6
+            J[:, k] = (residual(p + dp) - residual(p - dp)) / 2e-6
+        return J
+
+    p = np.concatenate([_pack(X, B), [0.0]])[:n_par]
     r = residual(p)
     lam = 1e-3
     for _ in range(60):
-        J = np.zeros((len(r), 12))
-        for k in range(12):
-            dp = np.zeros(12)
-            dp[k] = 1e-6
-            J[:, k] = (residual(p + dp) - residual(p - dp)) / 2e-6
+        J = jac(p)
         H = J.T @ J
         gr = J.T @ r
         improved = False
@@ -208,17 +232,102 @@ def refine_handeye(X, B, T_bf, corners, size, K) -> tuple[np.ndarray, np.ndarray
         if not improved or np.linalg.norm(step) < 1e-9:
             break
     Xr, Br = _unpack(p)
-    return Xr, Br, float(np.sqrt(np.mean(r ** 2)))
+    rms = float(np.sqrt(np.mean(r ** 2)))
+    scale, sigma = 1.0, 0.0
+    if fit_scale:
+        scale = float(np.exp(p[12]))
+        try:
+            J = jac(p)
+            cov = np.linalg.inv(J.T @ J) * float(r @ r) / max(len(r) - n_par, 1)
+            sigma = float(np.sqrt(max(cov[12, 12], 0.0))) * scale
+        except np.linalg.LinAlgError:
+            sigma = 1.0
+    return Xr, Br, rms, scale, sigma
+
+
+def spin_correction(T_bc: list[np.ndarray], p_cam: list[np.ndarray]):
+    """Lateral refinement of the hand-eye result from views of ONE static point (the tag centre).
+
+    T_bc[k]: camera pose in base_link according to the current estimate, p_cam[k]: the point measured
+    in that camera frame.  If the true mount is X_est * E with a small E = (tx, ty, rx, ry) - a lateral
+    shift and a tilt of the optical axis - the point reconstructs to  p = p_est_k + R_k (t + w x p_cam_k)
+    for every view.  Solve the linear least squares for E and p.
+    Returns (E 4x4, p (3,), rms_before [m], rms_after [m]) - rms of the lateral scatter of the point."""
+    rows, rhs = [], []
+    reg = 1e-3                                     # tiny preference for a shift over a tilt (one distance only)
+    for T, pc_ in zip(T_bc, p_cam):
+        R = T[:3, :3]
+        M = np.array([[1, 0, 0, pc_[2]], [0, 1, -pc_[2], 0], [0, 0, pc_[1], -pc_[0]]], float)
+        rows.append(np.hstack([R @ M, -np.eye(3)]))
+        rhs.append(-(R @ pc_ + T[:3, 3]))
+    A = np.vstack(rows + [np.hstack([np.zeros((2, 2)), reg * np.eye(2), np.zeros((2, 3))])])
+    y = np.concatenate(rhs + [np.zeros(2)])
+    sol, *_ = np.linalg.lstsq(A, y, rcond=None)
+    th, p = sol[:4], sol[4:]
+    E = g.make_T(g.rotvec_to_R(np.array([th[2], th[3], 0.0])), [th[0], th[1], 0.0])
+    est0 = np.array([T[:3, :3] @ pc_ + T[:3, 3] for T, pc_ in zip(T_bc, p_cam)])
+    est1 = np.array([(T @ E)[:3, :3] @ pc_ + (T @ E)[:3, 3] for T, pc_ in zip(T_bc, p_cam)])
+    zc = np.mean([T[:3, 2] for T in T_bc], axis=0)                 # mean viewing direction
+    zc /= np.linalg.norm(zc)
+
+    def lateral(est):
+        d = est - est.mean(0)
+        d = d - np.outer(d @ zc, zc)                               # range noise along the view axis does not count
+        return float(np.sqrt(np.mean(np.sum(d ** 2, axis=1))))
+
+    return E, est1.mean(0), lateral(est0), lateral(est1)
+
+
+def fit_depth(z_meas: np.ndarray, z_true: np.ndarray) -> tuple[tuple[float, float] | None, dict]:
+    """Depth correction  z_true = k1 z + k2 z^2  from (measured, true) distance pairs.
+
+    A stereo camera that lost its factory calibration is off by a scale and/or by a disparity
+    offset (error growing with z^2); both are covered.  Returns (None, info) if the depth is fine."""
+    z_meas, z_true = np.asarray(z_meas, float), np.asarray(z_true, float)
+    info = {"n": int(len(z_meas))}
+    if len(z_meas) < 6:
+        return None, info
+    ratio = z_meas / z_true
+    info["ratio_median"] = float(np.median(ratio))
+    info["ratio_spread"] = float(np.std(ratio))
+    keep = np.abs(ratio - np.median(ratio)) < max(3 * np.std(ratio), 0.004)
+    zm, zt = z_meas[keep], z_true[keep]
+    k1 = float((zm @ zt) / (zm @ zm))                              # pure scale
+    res1 = float(np.sqrt(np.mean((k1 * zm - zt) ** 2)))
+    fit = (k1, 0.0)
+    res = res1
+    if np.ptp(zm) > 0.10:                                          # enough range to see a z^2 term
+        A = np.column_stack([zm, zm ** 2])
+        lam = 1e-4 * len(zm)
+        coef = np.linalg.solve(A.T @ A + np.diag([0.0, lam]), A.T @ zt)
+        res2 = float(np.sqrt(np.mean((A @ coef - zt) ** 2)))
+        if res2 < 0.7 * res1 and abs(coef[1]) < 0.5:
+            fit, res = (float(coef[0]), float(coef[1])), res2
+    info.update(k1=fit[0], k2=fit[1], residual_mm=res * 1000,
+                error_at_40cm_mm=float((0.4 - (fit[0] * 0.4 + fit[1] * 0.16)) * 1000))
+    if abs(info["error_at_40cm_mm"]) < 4.0:                        # < 1 %: what a healthy camera does; the
+        return None, info                                          # touch-off absorbs it. Leave the depth alone.
+    return fit, info
 
 
 # ----------------------------------------------------------------------------- the procedure
-def run_handeye(ex, log=print, tag_size: float | None = None, n_views: int = 14, progress=None) -> dict:
+def run_handeye(ex, log=print, tag_size: float | None = None, n_views: int = 14, progress=None,
+                spin: bool = True) -> dict:
     """``ex`` is an Executor bound to the (real or simulated) robot standing at a pose where the
     camera sees the tag.  Returns the calibration result; the caller stores it."""
     bk, ur, cfg = ex.bk, ex.ur, ex.cfg
     progress = progress or (lambda **k: None)
     settle = max(cfg["motion"]["settle"], 0.5)
     q0 = ex.q()
+    raw_before = bk.raw_depth
+    bk.raw_depth = True                              # the depth correction is one of the things we measure
+    try:
+        return _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle, q0)
+    finally:
+        bk.raw_depth = raw_before
+
+
+def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle, q0) -> dict:
     bk.wait(settle)
     first = observe_tag(bk.capture(), tag_size)
     if first is None:
@@ -226,11 +335,14 @@ def run_handeye(ex, log=print, tag_size: float | None = None, n_views: int = 14,
                          "under the camera (20-45 cm away) and try again.")
     want = {"dict": first["dict"], "id": first["id"]}
     size = first["size"]
+    size_depth = first.get("size_depth")
     log(f"tag {first['dict']} id {first['id']}, side {size * 1000:.1f} mm "
-        f"({'given' if tag_size else 'measured from depth'}), {first['T_cam_tag'][2, 3] * 100:.0f} cm from the camera")
+        f"({'given' if tag_size else 'measured from depth'}), {first['T_cam_tag'][2, 3] * 100:.0f} cm from the camera"
+        + (f"; the depth camera sees it as {size_depth * 1000:.1f} mm" if tag_size and size_depth else ""))
     samples: list[dict] = []
+    total = 8 + n_views + (6 if spin else 0)
 
-    def grab(tag: str) -> bool:
+    def grab(tag: str, kind: str = "cap") -> bool:
         bk.wait(settle)
         f = bk.capture()
         ob = observe_tag(f, size, want)
@@ -239,39 +351,48 @@ def run_handeye(ex, log=print, tag_size: float | None = None, n_views: int = 14,
             return False
         ob["T_bf"] = ur.fk_flange(f.q)
         ob["q"] = f.q
+        ob["kind"] = kind
         samples.append(ob)
         bk.show_debug(draw_tag(f.color, ob), 1.0)
         return True
 
     def goto(T_flange: np.ndarray, tag: str) -> bool:
         try:
-            q = ex._ik_free(T_flange @ cfg.T_flange_tcp, ex.q(), clearance=0.02, finger_clearance=0.02)
+            # always the IK solution nearest to the START pose: the wrist cannot wind up the camera cable
+            q = ex._ik_free(T_flange @ cfg.T_flange_tcp, q0, clearance=0.02, finger_clearance=0.02)
+            if abs(q[5] - q0[5]) > np.radians(140):
+                log(f"  {tag}: would turn the wrist {np.degrees(abs(q[5] - q0[5])):.0f} deg from the start pose - skipped")
+                return False
             ex.move_joint(q, tag, clearance=0.02, finger_clearance=0.02)
             return True
         except P.PlanError as e:
             log(f"  {tag}: unreachable ({e}) - skipped")
             return False
 
-    grab("start")
+    grab("start", "probe")
     # --- stage 1: small wrist rotations about the flange -> rough X without knowing the camera mount
     T_f0 = ur.fk_flange(q0)
     probes = [((0, 0, 1), 22), ((0, 0, 1), -22), ((1, 0, 0), 9), ((1, 0, 0), -9), ((0, 1, 0), 9), ((0, 1, 0), -9),
               ((1, 1, 0), 8), ((1, -1, 0), -8)]
     for k, (ax, deg) in enumerate(probes):
         bk.check_stop()
-        progress(stage="probe", done=k, total=len(probes) + n_views)
+        progress(stage="probe", done=k, total=total)
         ax = np.array(ax, float) / np.linalg.norm(ax)
         if goto(T_f0 @ g.make_T(g.rotvec_to_R(ax * np.radians(deg))), f"probe {k + 1}"):
-            grab(f"probe {k + 1}")
+            grab(f"probe {k + 1}", "probe")
     if len(samples) < 5:
         raise CalibError("the tag left the image during the first wrist motions - centre it under the camera")
     X, B, spread = solve_handeye([s["T_bf"] for s in samples], [s["T_cam_tag"] for s in samples])
     log(f"rough hand-eye from {len(samples)} views (spread {spread * 1000:.1f} mm)")
 
-    # --- stage 2: well-spread views on a spherical cap around the tag
-    ex._retable(pc.Plane(np.array([0, 0, 1.0]), -float(B[2, 3])))
+    # --- stage 2: well-spread views on a spherical cap around the tag, at several distances
+    tagp = pc.Plane.from_frame(B)
+    if tagp.n[2] < 0:
+        tagp = pc.Plane(-tagp.n, -tagp.d)
+    ex.table = ex.table_build = None
+    ex.world.set_table(tagp.n, tagp.d)             # keep clear of the (roughly known) table while moving
     cam0 = T_f0 @ X
-    r = float(np.clip(np.linalg.norm(cam0[:3, 3] - B[:3, 3]), 0.30, 0.46))
+    r = float(np.clip(np.linalg.norm(cam0[:3, 3] - B[:3, 3]), 0.32, 0.44))
     up = B[:3, 2] if B[2, 2] > 0 else -B[:3, 2]
     e1 = cam0[:3, 0] - up * (cam0[:3, 0] @ up)
     e1 /= np.linalg.norm(e1)
@@ -279,16 +400,17 @@ def run_handeye(ex, log=print, tag_size: float | None = None, n_views: int = 14,
     n_ok = 0
     for k in range(n_views):
         bk.check_stop()
-        progress(stage="views", done=len(probes) + k, total=len(probes) + n_views)
+        progress(stage="views", done=len(probes) + k, total=total)
         polar = np.radians([14.0, 27.0, 21.0][k % 3])
         az = 2 * np.pi * k / n_views + 0.3
         roll = np.radians([0.0, 25.0, -25.0, 45.0, -45.0][k % 5])
+        rk = r * [1.0, 0.84, 1.14, 0.92][k % 4]                  # distance variety: makes scale observable
         dvec = np.sin(polar) * (np.cos(az) * e1 + np.sin(az) * e2) + np.cos(polar) * up
         z_c = -dvec
         x_c = e1 - z_c * (e1 @ z_c)
         x_c /= np.linalg.norm(x_c)
         Rc = np.column_stack([x_c, np.cross(z_c, x_c), z_c]) @ g.rot_z(roll)
-        T_cam = g.make_T(Rc, B[:3, 3] + r * dvec)
+        T_cam = g.make_T(Rc, B[:3, 3] + rk * dvec)
         if goto(T_cam @ g.inv_T(X), f"view {k + 1}/{n_views}") and grab(f"view {k + 1}/{n_views}"):
             n_ok += 1
             if n_ok == 5:                                    # tighten the estimate half way
@@ -297,27 +419,109 @@ def run_handeye(ex, log=print, tag_size: float | None = None, n_views: int = 14,
         raise CalibError(f"only {len(samples)} usable views - make sure the tag stays visible and the arm has room")
 
     # --- solve, reject outliers, refine
-    X, B, spread = solve_handeye([s["T_bf"] for s in samples], [s["T_cam_tag"] for s in samples])
-    dev = np.array([np.linalg.norm((s["T_bf"] @ X @ s["T_cam_tag"])[:3, 3] - B[:3, 3]) for s in samples])
-    keep = dev < max(3.0 * np.median(dev), 0.004)
-    good = [s for s, k in zip(samples, keep) if k]
-    if len(good) >= 8 and len(good) < len(samples):
-        X, B, spread = solve_handeye([s["T_bf"] for s in good], [s["T_cam_tag"] for s in good])
+    def solve(smp):
+        X_, B_, _ = solve_handeye([s["T_bf"] for s in smp], [s["T_cam_tag"] for s in smp])
+        dev = np.array([np.linalg.norm((s["T_bf"] @ X_ @ s["T_cam_tag"])[:3, 3] - B_[:3, 3]) for s in smp])
+        keep = dev < max(3.0 * np.median(dev), 0.004)
+        good_ = [s for s, k_ in zip(smp, keep) if k_]
+        if len(good_) >= 8 and len(good_) < len(smp):
+            X_, B_, _ = solve_handeye([s["T_bf"] for s in good_], [s["T_cam_tag"] for s in good_])
+        else:
+            good_ = list(smp)
+        return X_, B_, good_
+
+    X, B, good = solve(samples)
     K = bk.capture().K
-    X, B, rms = refine_handeye(X, B, [s["T_bf"] for s in good], [s["corners"] for s in good], size, K)
+    X, B, rms, _, _ = refine_handeye(X, B, [s["T_bf"] for s in good], [s["corners"] for s in good], size, K)
+
+    # --- is the tag really that big?  The arm's own motion is the ruler.
+    size_given = size
+    _, _, rms_s, scale, sig = refine_handeye(X, B, [s["T_bf"] for s in good], [s["corners"] for s in good], size, K, True)
+    size_motion = size * scale
+    scale_used = False
+    log(f"tag size check: {'entered' if tag_size else 'depth says'} {size * 1000:.1f} mm, the robot's own motion says "
+        f"{size_motion * 1000:.1f} +- {sig * size * 1000:.1f} mm")
+    if sig < 0.008 and abs(scale - 1) > max(0.02, 4 * sig) and rms_s < 0.8 * rms:
+        scale_used = True
+        size = size_motion
+        log(f"WARNING: the tag is {size * 1000:.1f} mm, not {size_given * 1000:.1f} mm, judging from how the image changes when "
+            f"the arm moves by a known amount (reprojection {rms:.2f} -> {rms_s:.2f} px). Using {size * 1000:.1f} mm. "
+            f"Measure the black square with a ruler to be sure.")
+        for s_ in samples:
+            s_["T_cam_tag"], s_["err"] = tag_pose(s_["corners"], size, K, None, s_.get("normal"))
+            s_["size"] = size
+        X, B, good = solve(samples)
+        X, B, rms, _, _ = refine_handeye(X, B, [s["T_bf"] for s in good], [s["corners"] for s in good], size, K)
     devs = np.array([np.linalg.norm((s["T_bf"] @ X @ s["T_cam_tag"])[:3, 3] - B[:3, 3]) for s in good])
-    dd = [s["depth_dist"] / np.linalg.norm(s["T_cam_tag"][:3, 3]) for s in good if s.get("depth_dist")]
-    res = {
-        "X": X, "B": B, "rms_px": rms, "spread_mm": float(np.sqrt(np.mean(devs ** 2)) * 1000), "views": len(good),
-        "tag": {"dict": want["dict"], "id": want["id"], "size": size},
-        "table_z": float(B[2, 3]), "depth_ratio": float(np.median(dd)) if dd else None,
-        "K": K, "tilt_deg": float(np.degrees(np.arccos(np.clip(abs(B[2, 2]), 0, 1)))),
-    }
-    log(f"hand-eye done: {len(good)} views, reprojection RMS {rms:.2f} px, tag position spread {res['spread_mm']:.2f} mm, "
+    spread_mm = float(np.sqrt(np.mean(devs ** 2)) * 1000)
+    log(f"hand-eye: {len(good)} views, reprojection RMS {rms:.2f} px, tag position spread {spread_mm:.2f} mm, "
         f"camera at {np.round(X[:3, 3] * 1000, 1)} mm in the flange frame")
-    if res["depth_ratio"] and abs(res["depth_ratio"] - 1) > 0.03:
-        log(f"WARNING: depth disagrees with the tag size by {(res['depth_ratio'] - 1) * 100:+.1f} % - "
-            f"check the tag size you entered")
+
+    # --- stage 3: spin check at the working distances
+    # Straight down at the tag with the camera turned -90 / 0 / +90 deg (the wrist stays within a quarter
+    # turn of the start pose), at two heights that bracket the scan and close-up distances.
+    lateral = None
+    if spin:
+        up = B[:3, 2] if B[2, 2] > 0 else -B[:3, 2]
+        cam0 = T_f0 @ X
+        e1 = cam0[:3, 0] - up * (cam0[:3, 0] @ up)
+        e1 /= np.linalg.norm(e1)
+        e2 = np.cross(up, e1)
+        h1 = float(np.clip(2.0 * size, 0.27, 0.36))
+        n0 = len(samples)
+        k = 0
+        for h, order in ((h1, (-1, 0, 1)), (h1 + 0.13, (1, 0, -1))):
+            for j in order:
+                bk.check_stop()
+                progress(stage="spin", done=len(probes) + n_views + k, total=total)
+                k += 1
+                phi = j * np.pi / 2
+                x_c = np.cos(phi) * e1 + np.sin(phi) * e2
+                Rc = np.column_stack([x_c, np.cross(-up, x_c), -up])
+                T_cam = g.make_T(Rc, B[:3, 3] + h * up)
+                if goto(T_cam @ g.inv_T(X), f"spin {k}/6"):
+                    grab(f"spin {k}/6", "spin")
+        sp = samples[n0:]
+        heads = {int(round(np.degrees(np.arctan2((s_["T_bf"] @ X)[:3, 0] @ e2, (s_["T_bf"] @ X)[:3, 0] @ e1)) / 90.0)) % 4 for s_ in sp}
+        if len(sp) >= 3 and len(heads) >= 2:
+            E, p_tag, before, after = spin_correction([s_["T_bf"] @ X for s_ in sp], [s_["T_cam_tag"][:3, 3] for s_ in sp])
+            sh, tilt = np.linalg.norm(E[:2, 3]) * 1000, np.degrees(np.linalg.norm(g.R_to_rotvec(E[:3, :3])))
+            if sh < 25.0 and tilt < 3.0:
+                X = X @ E
+                B = B.copy()
+                B[:3, 3] = p_tag
+                lateral = {"before_mm": before * 1000, "after_mm": after * 1000, "shift_mm": float(sh), "tilt_deg": float(tilt),
+                           "views": len(sp), "headings": len(heads)}
+                log(f"spin check ({len(sp)} views straight down, {len(heads)} headings): the tag centre wandered "
+                    f"{before * 1000:.2f} mm -> {after * 1000:.2f} mm after a {sh:.1f} mm / {tilt:.2f} deg correction")
+                if after > 0.0015:
+                    log("WARNING: the spin check still scatters by more than 1.5 mm - is the camera mount loose, or "
+                        "does the robot's TF disagree with our kinematic model?")
+            else:
+                log(f"WARNING: spin check wants an implausible correction ({sh:.0f} mm / {tilt:.1f} deg) - ignored")
+        else:
+            log("spin check skipped (the arm could not reach enough headings above the tag) - the result is still "
+                "usable; for the best accuracy put the tag where the arm can turn above it and calibrate again")
+
+    # --- depth vs. tag geometry
+    use = [s for s in samples if s.get("depth_dist")]
+    z_meas = np.array([s["depth_dist"] for s in use])
+    z_true = np.array([np.linalg.norm(s["T_cam_tag"][:3, 3]) for s in use])
+    dfit, dinfo = fit_depth(z_meas, z_true)
+    if dinfo.get("ratio_median") is not None:
+        log(f"depth check over {dinfo['n']} views ({z_true.min() * 100:.0f}-{z_true.max() * 100:.0f} cm): the depth image reads "
+            f"{(dinfo['ratio_median'] - 1) * 100:+.1f} % vs. the tag geometry"
+            + (f" -> correcting it (k1 {dfit[0]:.4f}, k2 {dfit[1]:+.4f}; that was {dinfo['error_at_40cm_mm']:+.1f} mm at 40 cm)"
+               if dfit else " - fine, no correction needed"))
+    res = {
+        "X": X, "B": B, "rms_px": rms, "spread_mm": spread_mm, "views": len(good),
+        "tag": {"dict": want["dict"], "id": want["id"], "size": size, "size_given": size_given,
+                "size_motion": size_motion, "size_sigma": sig * size_given, "size_depth": size_depth,
+                "scale_used": scale_used},
+        "table_z": float(B[2, 3]), "depth_ratio": dinfo.get("ratio_median"), "depth_fit": dfit, "depth_info": dinfo,
+        "lateral": lateral, "K": K, "tilt_deg": float(np.degrees(np.arccos(np.clip(abs(B[2, 2]), 0, 1)))),
+        "samples": samples,
+    }
     try:
         ex.move_joint(q0, "back to start", clearance=0.02, finger_clearance=0.02)
     except P.PlanError:
@@ -352,6 +556,119 @@ def measure_table(ex, frame: Frame | None = None) -> pc.Plane:
     return plane
 
 
+# ----------------------------------------------------------------------------- fingertip touch-off
+def surface_height(ex, frame: Frame, xy, radius: float = 0.02) -> float:
+    """base_link z of whatever surface lies at ``xy`` (median of the depth points within ``radius``)."""
+    Pc, _ = pc.deproject(frame.depth, frame.K)
+    T = ex.T_base_cam(frame.q)
+    Pb = Pc @ T[:3, :3].T + T[:3, 3]
+    sel = (np.linalg.norm(Pb[:, :2] - np.asarray(xy)[None, :2], axis=1) < radius) & (Pc[:, 2] > 0.15)
+    if sel.sum() < 200:
+        raise CalibError("the camera does not see the table at the touch-off point")
+    z = Pb[sel, 2]
+    med = np.median(z)
+    return float(np.mean(z[np.abs(z - med) < 0.003]))          # depth comes in 1 mm steps: average, don't pick
+
+
+def touch_prepare(ex, xy, log=print, hover: float = 0.05) -> dict:
+    """Measure the surface at ``xy`` exactly the way the build does (depth image from the scan height),
+    then bring the fingertips ``hover`` above it, tool vertical.  The touch-off thereby ties
+    "what the depth camera calls the table" to "where the fingertips touch" - the one relation
+    every pick and place depends on - so a residual depth error cancels instead of adding up."""
+    cfg = ex.cfg
+    xy = np.asarray(xy, float)[:2]
+    frame, _ = ex.look(xy, cfg["workspace"]["observe_height"], None, "look at the touch-off point")
+    z_surf = surface_height(ex, frame, xy)
+    q = ex.q()
+    T = ex.world.fk(q)
+    x_t = T[:3, 0] * [1, 1, 0]                               # tool exactly vertical, keep its heading
+    x_t /= np.linalg.norm(x_t)
+    z_t = np.array([0, 0, -1.0])
+    best = None
+    for yaw in (0.0, np.pi / 2, np.pi, -np.pi / 2):
+        Tg = g.make_T(np.column_stack([x_t, np.cross(z_t, x_t), z_t]) @ g.rot_z(yaw), [xy[0], xy[1], z_surf + hover])
+        try:
+            qg = ex._ik_free(Tg, q, clearance=0.004, finger_clearance=0.004)
+        except P.PlanError:
+            continue
+        cost = float(np.abs(qg - q).max())
+        if best is None or cost < best[0]:
+            best = (cost, qg)
+    if best is None:
+        raise CalibError("cannot reach the touch-off point with the gripper pointing straight down")
+    ex.move_joint(best[1], "above the touch-off point", clearance=0.004, finger_clearance=0.004)
+    log(f"touch-off point ({xy[0]:.3f}, {xy[1]:.3f}): the depth camera puts the surface at z = {z_surf * 1000:.1f} mm; "
+        f"fingertips should now be ~{hover * 1000:.0f} mm above it")
+    return {"xy": [float(xy[0]), float(xy[1])], "z_surf": z_surf, "hover": hover}
+
+
+def touch_result(ex, ref: dict, q=None) -> dict:
+    """Gripper length from the pose in which the fingertips touch the surface measured by touch_prepare."""
+    cfg = ex.cfg
+    q = ex.q() if q is None else q
+    length = float(ex.ur.fk_flange(q)[2, 3] - ref["z_surf"])
+    gr = cfg["gripper"]
+    nominal = gr["body_length"] + gr["finger_length"]
+    return {"length": length, "trim": length - nominal, "nominal": nominal}
+
+
+def _slow(ex, path, tcp_speed: float) -> P.Trajectory:
+    return P.retime(path, ex.vmax, ex.amax, tcp_vmax=tcp_speed, fk=ex.world.fk, label="touch")
+
+
+def auto_touch(ex, xy, log=print, force: float = 8.0, ref: dict | None = None) -> dict:
+    """Fully automatic touch-off with the wrist force sensor: lower the fingertips at 5 mm/s until the
+    force changes by ``force`` N, back off, touch again at 1 mm/s, read the joints at contact."""
+    bk = ex.bk
+    if not bk.has_force():
+        raise CalibError("no wrist force signal (is /force_torque_sensor_broadcaster/wrench published?) - "
+                         "use the manual jog buttons instead")
+    ref = ref or touch_prepare(ex, xy, log)
+    free = dict(clearance=-1.0, finger_clearance=-1.0)       # we are deliberately going to touch the table
+
+    def descend(depth: float, speed: float):
+        q = ex.q()
+        Tg = ex.world.fk(q)
+        Tg[2, 3] -= depth
+        path = P.plan_cartesian(ex.world, q, Tg, step=0.002, **ex._kw(**free))
+        tr = _slow(ex, path, speed)
+        hit = bk.execute_guarded(tr, force)
+        ex.robot_time += tr.duration
+        return hit
+
+    def rise(dz: float):
+        q = ex.q()
+        Tg = ex.world.fk(q)
+        Tg[2, 3] += dz
+        path = P.plan_cartesian(ex.world, q, Tg, step=0.002, **ex._kw(**free))
+        tr = _slow(ex, path, 0.03)
+        bk.execute(tr)
+        ex.robot_time += tr.duration
+
+    bk.annotate("Touch-off", "lowering the fingertips until they touch")
+    hit = descend(ref["hover"] + 0.035, 0.005)
+    if hit is None:
+        rise(ref["hover"] + 0.035)
+        raise CalibError("no contact within 35 mm below the expected surface - nothing was changed. "
+                         "Check the camera calibration (step 4) or use the manual jog.")
+    rise(0.003)
+    hit2 = descend(0.007, 0.001)                             # the slow second touch is the measurement
+    if hit2 is None:
+        rise(0.05)
+        raise CalibError("the first contact was not confirmed by the slow second touch (force noise, or something "
+                         "soft under the fingertips) - nothing was changed. Try again or use the manual jog.")
+    res = touch_result(ex, ref, hit2)
+    res["coarse_fine_mm"] = float((ex.ur.fk_flange(hit2)[2, 3] - ex.ur.fk_flange(hit)[2, 3]) * 1000)
+    q_c = hit2
+    rise(0.06)
+    if abs(res["coarse_fine_mm"]) > 1.5:
+        raise CalibError(f"the fast and the slow touch disagree by {res['coarse_fine_mm']:+.1f} mm (force noise?) - "
+                         f"nothing was changed. Try again or use the manual jog.")
+    log(f"touch-off: contact at flange z = {ex.ur.fk_flange(q_c)[2, 3] * 1000:.1f} mm -> gripper length "
+        f"{res['length'] * 1000:.1f} mm (nominal {res['nominal'] * 1000:.1f} mm, trim {res['trim'] * 1000:+.1f} mm)")
+    return res
+
+
 def pixel_to_table(uv, q, K: np.ndarray, T_base_cam: np.ndarray, plane: pc.Plane) -> np.ndarray:
     """Intersect the camera ray through pixel ``uv`` with the table plane -> xy in base_link."""
     ray = T_base_cam[:3, :3] @ np.array([(uv[0] - K[0, 2]) / K[0, 0], (uv[1] - K[1, 2]) / K[1, 1], 1.0])
@@ -375,8 +692,9 @@ def default_areas(cfg, T_base_cam: np.ndarray, plane: pc.Plane) -> dict:
     yaw = float(np.degrees(np.arctan2(tang[1], tang[0])))
     ws = cfg["workspace"]
     return {
-        "build": {"center": [float(v) for v in c + tang * 0.17], "yaw_deg": yaw, "size": ws["build"]["size"]},
-        "supply": {"center": [float(v) for v in c - tang * 0.17], "yaw_deg": yaw, "size": ws["supply"]["size"]},
+        # 38 cm apart: leaves ~11 cm of empty table in between, which is where blocks get knocked over
+        "build": {"center": [float(v) for v in c + tang * 0.19], "yaw_deg": yaw, "size": ws["build"]["size"]},
+        "supply": {"center": [float(v) for v in c - tang * 0.19], "yaw_deg": yaw, "size": ws["supply"]["size"]},
     }
 
 

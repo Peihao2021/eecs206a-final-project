@@ -20,6 +20,13 @@ ASSETS_DIR = ROOT / "assets"
 WEB_DIR = ROOT / "web"
 
 
+# Version of the calibration procedure / gripper model.  A calibration file written by an older
+# release keeps its observe pose and work areas, everything else has to be redone: v2 changed the
+# nominal gripper length (the stored touch-off trim would be off by 9 mm) and added the depth
+# correction and the finger-direction question.
+CALIB_VERSION = 2
+
+
 def _deep_update(base: dict, over: dict) -> dict:
     for k, v in over.items():
         if isinstance(v, dict) and isinstance(base.get(k), dict):
@@ -52,9 +59,7 @@ class Config:
         name = None
         if calib:
             name = robot_name() if calib == "auto" else calib
-            f = CALIB_DIR / f"{name}.json"
-            if f.exists():
-                _deep_update(data, json.loads(f.read_text()).get("config", {}))
+            _deep_update(data, cls.read_calibration(name).get("config", {}))
             data["_calibration"] = cls.calibration_status(name)
         if overrides:
             _deep_update(data, copy.deepcopy(overrides))
@@ -67,9 +72,15 @@ class Config:
     @staticmethod
     def read_calibration(name: str) -> dict:
         f = CALIB_DIR / f"{name}.json"
-        if f.exists():
-            return json.loads(f.read_text())
-        return {"robot": name, "config": {}, "done": {}, "info": {}}
+        if not f.exists():
+            return {"robot": name, "version": CALIB_VERSION, "config": {}, "done": {}, "info": {}}
+        c = json.loads(f.read_text())
+        if c.get("version", 1) < CALIB_VERSION:
+            c["done"] = {k: v for k, v in c.get("done", {}).items() if k in ("observe", "workspace")}
+            c.get("config", {}).pop("gripper", None)
+            c["info"] = {"migrated_from_version": c.get("version", 1)}
+            c["version"] = CALIB_VERSION
+        return c
 
     @staticmethod
     def calibration_status(name: str) -> dict:
@@ -82,6 +93,7 @@ class Config:
         """Merge ``config_patch`` into calibration/<name>.json (creates it if needed)."""
         CALIB_DIR.mkdir(exist_ok=True)
         c = Config.read_calibration(name)
+        c["version"] = CALIB_VERSION
         _deep_update(c.setdefault("config", {}), config_patch)
         if step:
             c.setdefault("done", {})[step] = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -89,6 +101,18 @@ class Config:
             _deep_update(c.setdefault("info", {}), info)
         Config.calibration_file(name).write_text(json.dumps(c, indent=2))
         return c
+
+    @staticmethod
+    def unset_done(name: str, steps: list[str]):
+        """Mark calibration steps as not done any more (their result depended on something that changed)."""
+        f = Config.calibration_file(name)
+        if not f.exists():
+            return
+        c = Config.read_calibration(name)
+        if any(st in c.get("done", {}) for st in steps):
+            for st in steps:
+                c.get("done", {}).pop(st, None)
+            f.write_text(json.dumps(c, indent=2))
 
     def copy(self, overrides: dict | None = None) -> "Config":
         d = copy.deepcopy(self.d)
@@ -126,6 +150,12 @@ class Config:
         if "matrix" in m:
             return np.array(m["matrix"], float)
         return g.make_T(g.rpy_to_R(m["rpy"]), m["xyz"])
+
+    @property
+    def depth_fit(self) -> tuple | None:
+        """(k1, k2) of the depth correction z_true = k1 z + k2 z^2, or None."""
+        k = self.d["camera"].get("depth_fit")
+        return None if not k else (float(k[0]), float(k[1]))
 
     @property
     def K(self) -> np.ndarray:

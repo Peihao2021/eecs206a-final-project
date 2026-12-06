@@ -65,7 +65,8 @@ class Bridge(Node):
         self.depth = None
         self.info = None             # color CameraInfo
         self.dinfo = None            # depth CameraInfo (when depth is not aligned)
-        self.wrench = None
+        self.wrench = None           # (recv_time, [fx, fy, fz, tx, ty, tz], counter)
+        self.wrench_n = 0
         self.program_running = None
         self.topics = {"color": None, "depth": None, "info": None, "dinfo": None}
         self.depth_aligned = True
@@ -105,7 +106,8 @@ class Bridge(Node):
     def on_wrench(self, msg):
         f, t = msg.wrench.force, msg.wrench.torque
         with self.lock:
-            self.wrench = (time.time(), [f.x, f.y, f.z, t.x, t.y, t.z])
+            self.wrench_n += 1
+            self.wrench = (time.time(), [f.x, f.y, f.z, t.x, t.y, t.z], self.wrench_n)
 
     def _store(self, key):
         def cb(msg):
@@ -168,10 +170,12 @@ class Bridge(Node):
     def op_status(self, p):
         now = time.time()
         with self.lock:
-            j, c, dpt, info = self.joint, self.color, self.depth, self.info
+            j, c, dpt, info, w = self.joint, self.color, self.depth, self.info, self.wrench
         age = lambda x: None if x is None else round(now - x[0], 3)  # noqa: E731
         return {
             "ok": True, "joint_age": age(j), "color_age": age(c), "depth_age": age(dpt), "have_info": info is not None,
+            "wrench_age": age(w), "wrench_topic": self.args.wrench,
+            "depth_size": None if dpt is None else [dpt[1].width, dpt[1].height],
             "controller": bool(self.traj.server_is_ready()), "gripper": bool(self.grip.service_is_ready()),
             "program_running": self.program_running, "topics": self.topics, "depth_aligned": self.depth_aligned,
             "color_size": None if c is None else [c[1].width, c[1].height],
@@ -248,11 +252,42 @@ class Bridge(Node):
             return None
         return fut.result()
 
+    def _force_baseline(self, seconds=0.3):
+        """Mean force vector over a short window (the arm must be at rest), or None if there is no signal."""
+        acc, last = [], -1
+        t_end = time.time() + seconds
+        while time.time() < t_end:
+            with self.lock:
+                w = self.wrench
+            if w is None or time.time() - w[0] > 0.25:
+                return None
+            if w[2] != last:
+                last = w[2]
+                acc.append(w[1][:3])
+            time.sleep(0.004)
+        if len(acc) < 3:
+            return None
+        mean = [sum(a[i] for a in acc) / len(acc) for i in range(3)]
+        dev = max((sum((a[i] - mean[i]) ** 2 for i in range(3)) ** 0.5) for a in acc)
+        return mean, dev
+
     def op_execute(self, p):
-        """Follow a joint trajectory; blocks until the controller reports the result."""
+        """Follow a joint trajectory; blocks until the controller reports the result.
+
+        With ``guard_force`` [N] the wrist force is watched during the motion: as soon as it differs
+        from its value at the start by more than that (``guard_count`` samples in a row), the goal is cancelled
+        and the joint positions at that instant are returned (``contact``)."""
         if not self.traj.wait_for_server(timeout_sec=2.0):
             return {"ok": False, "error": f"trajectory controller action '{self.args.action}' is not available "
                                           f"(is enable_comms running?)"}, []
+        guard = p.get("guard_force")
+        base = None
+        if guard is not None:
+            got = self._force_baseline()
+            if got is None:
+                return {"ok": False, "error": f"no wrist force messages on {self.args.wrench} - a guarded move is not possible"}, []
+            base, noise = got
+            guard = max(float(guard), 3.0 * noise + 1.0)       # never trigger on the sensor's own noise
         goal = FollowJointTrajectory.Goal()
         goal.trajectory.joint_names = JOINTS
         for t, q, qd in zip(p["t"], p["q"], p["qd"]):
@@ -265,7 +300,37 @@ class Bridge(Node):
         if gh is None or not gh.accepted:
             return {"ok": False, "error": "the controller rejected the trajectory"}, []
         self.goal_handle = gh
-        res = self._wait(gh.get_result_async(), float(p.get("timeout_s", 60.0)))
+        fut = gh.get_result_async()
+        contact = None
+        if guard is None:
+            res = self._wait(fut, float(p.get("timeout_s", 60.0)))
+        else:
+            ev = threading.Event()
+            fut.add_done_callback(lambda f: ev.set())
+            deadline = time.time() + float(p.get("timeout_s", 60.0))
+            over, last, stale = 0, -1, False
+            while not ev.wait(0.003):
+                with self.lock:
+                    w, j = self.wrench, self.joint
+                if w is None or time.time() - w[0] > 0.25 or time.time() > deadline:
+                    stale = True
+                    break
+                if w[2] == last:
+                    continue
+                last = w[2]
+                df = sum((w[1][i] - base[i]) ** 2 for i in range(3)) ** 0.5
+                over = over + 1 if df > float(guard) else 0
+                if over >= int(p.get("guard_count", 3)):
+                    contact = {"q": list(j[1]), "force": df}
+                    break
+            if contact is not None or stale:
+                gh.cancel_goal_async()
+                ev.wait(3.0)
+                self.goal_handle = None
+                if stale:
+                    return {"ok": False, "error": "the wrist force signal stopped during a guarded move - motion cancelled"}, []
+                return {"ok": True, "contact": True, "q_contact": contact["q"], "force": contact["force"]}, []
+            res = fut.result()
         self.goal_handle = None
         if res is None:
             gh.cancel_goal_async()
@@ -273,7 +338,7 @@ class Bridge(Node):
         code = res.result.error_code
         status = res.status               # 4 = SUCCEEDED, 5 = CANCELED, 6 = ABORTED
         if status == 4 and code == 0:
-            return {"ok": True}, []
+            return {"ok": True, "contact": False}, []
         if status == 5:
             return {"ok": False, "canceled": True, "error": "trajectory canceled"}, []
         return {"ok": False, "error": f"trajectory failed (status {status}, code {code}) {res.result.error_string}"}, []

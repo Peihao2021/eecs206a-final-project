@@ -34,6 +34,16 @@ class RobotBackend:
         self.stop_event = threading.Event()
         self.gripper_closed = False
         self.speed_scale = 1.0
+        self.depth_fit: tuple | None = None    # (k1, k2): true z = k1 z + k2 z^2 (found by the calibration)
+        self.raw_depth = False                 # True while calibrating: hand out the uncorrected depth
+
+    def fix_depth(self, depth: np.ndarray) -> np.ndarray:
+        """Apply the depth-scale correction found by the camera calibration (see calibration.fit_depth)."""
+        k = self.depth_fit
+        if k is None or self.raw_depth or (abs(k[0] - 1.0) < 1e-6 and abs(k[1]) < 1e-9):
+            return depth
+        d = depth.astype(np.float32)
+        return np.where(d > 0, np.float32(k[0]) * d + np.float32(k[1]) * d * d, 0.0).astype(np.float32)
 
     # --- arm
     def get_q(self) -> np.ndarray:
@@ -42,6 +52,15 @@ class RobotBackend:
     def execute(self, traj) -> None:
         """Follow a joint trajectory (blocking).  Raises Stopped / RobotError."""
         raise NotImplementedError
+
+    def has_force(self) -> bool:
+        """Is a wrist force signal available for guarded moves?"""
+        return False
+
+    def execute_guarded(self, traj, force: float = 8.0) -> np.ndarray | None:
+        """Follow ``traj`` but stop as soon as the wrist force changes by ``force`` newton.
+        Returns the joint positions at the moment of contact, or None if the motion finished freely."""
+        raise RobotError("this robot has no force signal - use the manual jog instead")
 
     # --- gripper (open / close only, like the lab's /toggle_gripper)
     def set_gripper(self, closed: bool) -> None:

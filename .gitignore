@@ -8,3 +8,4 @@ MUJOCO_LOG.TXT
 sim/MUJOCO_LOG.TXT
 # the old check-in-2 scene (60x30x10 blocks, 2F-85) is kept locally only
 sim/
+calibration/

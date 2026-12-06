@@ -110,7 +110,12 @@ def grasps_for_target(cfg: Config, orient: str, supply_orient: str = "upright") 
     """All grasp candidates (in preference order) that can deliver a block into ``orient``."""
     mo = cfg["motion"]
     if orient == "upright":
-        return top_grasps(cfg, "T") + top_grasps(cfg, "W")
+        # Across the 25 mm width first: a standing block is 2.5x harder to tip in that direction, so it
+        # survives being caught a few mm off-centre and the jaws opening next to it.  Gripping across
+        # the 10 mm thickness tilts the block in the fingers as soon as the pick is a little off.
+        w = top_grasps(cfg, "W")
+        centred = [gr for gr in w if gr.params["offset"] == 0.0]
+        return centred + top_grasps(cfg, "T") + [gr for gr in w if gr.params["offset"] != 0.0]
     if orient == "flat":
         return flat_grasps(cfg)
     if orient == "side":
@@ -149,6 +154,7 @@ def place_poses(T_target: np.ndarray, grasp: Grasp, max_tilt: float | None = Non
 def pick_ok(T_block: np.ndarray, grasp: Grasp) -> bool:
     """Is this grasp geometrically meaningful for a block resting at T_block (world z up)?"""
     T = T_block @ grasp.T_block_tcp
+    tol = 0.06                              # the table (hence the block) may be tilted by a degree or two
     if grasp.kind == "side":
-        return abs(-T[2, 2] - np.sin(grasp.tilt)) < 1e-3 and abs(T[2, 1]) < 1e-3   # tilted approach, level jaws
-    return -T[2, 2] > 0.999
+        return abs(-T[2, 2] - np.sin(grasp.tilt)) < tol and abs(T[2, 1]) < tol     # tilted approach, level jaws
+    return -T[2, 2] > 1 - tol ** 2 / 2

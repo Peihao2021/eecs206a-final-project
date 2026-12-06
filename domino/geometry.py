@@ -177,6 +177,12 @@ def block_pose(orient: str, yaw: float, xy, z_base: float, dims) -> np.ndarray:
     return make_T(block_R(orient, yaw), [xy[0], xy[1], z_base + block_height(orient, dims) / 2])
 
 
+def block_pose_on(F: np.ndarray, orient: str, dims) -> np.ndarray:
+    """Pose of a block resting on the support frame ``F`` (origin on the surface, z = surface normal,
+    x = heading of the block's long footprint edge)."""
+    return F @ make_T(_R0[orient], [0, 0, block_height(orient, dims) / 2])
+
+
 def classify_block_R(R: np.ndarray) -> tuple[str, float, float]:
     """Inverse of :func:`block_R`:  (orient, yaw, tilt_from_resting[rad]) of an arbitrary rotation."""
     up = np.abs(R[2, :])                    # |z-component| of block axes L, W, T

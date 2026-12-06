@@ -26,13 +26,18 @@ class SimRobot(RobotBackend):
     name = "sim"
 
     def __init__(self, cfg: Config, block_poses: list[np.ndarray], T_flange_cam: np.ndarray | None = None,
-                 tag: dict | None = None, video: VideoSink | None = None, q0=None, targets: list | None = None):
+                 tag: dict | None = None, video: VideoSink | None = None, q0=None, targets: list | None = None,
+                 table_plane=None):
+        """``table_plane`` (perception.Plane): make the physical table slightly tilted w.r.t. base_link
+        (gravity stays perpendicular to it), as on a real bench where robot and desk are separate."""
         super().__init__()
         self.cfg = cfg
         self.T_flange_cam = cfg.T_flange_cam if T_flange_cam is None else np.array(T_flange_cam, float)
         self.sc = S.build(cfg, max(len(block_poses), 1), "sim", T_flange_cam=self.T_flange_cam, tag=tag)
         self.mj = self.sc.mj
         self.m = self.sc.model
+        if table_plane is not None:
+            self._tilt_table(table_plane)
         self.d = self.sc.new_data()
         self.dt = float(self.m.opt.timestep)
         self.q_cmd = cfg.seed_q.copy() if q0 is None else np.asarray(q0, float).copy()
@@ -57,8 +62,27 @@ class SimRobot(RobotBackend):
         self._debug_until = -1.0
         self.targets = targets or []         # list of 4x4 target poses drawn as outlines in the video
         self.placed: set[int] = set()
+        # --- imperfections of a real setup (all off by default; used by the calibration tests / fake lab)
+        self.depth_err: tuple | None = None  # (a1, a2): the camera reports a1 z + a2 z^2 instead of z
+        self.q_offset = np.zeros(6)          # joint zero offsets: the arm really is at reported q + offset
         self.rng = np.random.default_rng(cfg["sim"].get("supply_seed", 0) + 101)
         self.wait(0.25)
+
+    def _tilt_table(self, plane):
+        m, n = self.m, plane.n
+        x = np.array([1.0, 0, 0]) - n * n[0]
+        x /= np.linalg.norm(x)
+        R = np.column_stack([x, np.cross(n, x), n])
+        for gi in range(m.ngeom):
+            name = m.geom(gi).name
+            if m.geom_bodyid[gi] != 0 or name in ("floor", "pedestal") or name.startswith("block_"):
+                continue
+            p = m.geom_pos[gi].copy()
+            off = p[2] - self.cfg.table_z                      # how far above/below the level table top it was
+            m.geom_pos[gi] = np.array([p[0], p[1], plane.z_at(p[:2])]) + n * off
+            m.geom_quat[gi] = g.quat_from_R(R @ g.R_from_quat(m.geom_quat[gi]))
+            m.geom_sameframe[gi] = 0
+        m.opt.gravity[:] = -9.81 * n
 
     # ------------------------------------------------------------------ stepping
     def _step(self):
@@ -68,7 +92,7 @@ class SimRobot(RobotBackend):
             self.video.add(self._render_video())
 
     def get_q(self) -> np.ndarray:
-        return self.sc.get_arm(self.d)
+        return self.sc.get_arm(self.d) - self.q_offset
 
     def execute(self, traj) -> None:
         n = int(np.ceil(traj.duration / self.dt))
@@ -76,16 +100,59 @@ class SimRobot(RobotBackend):
             if (k & 31) == 0:
                 self.check_stop()
             q, qd = traj.sample(k * self.dt)
-            self.d.ctrl[self.sc.act_pos] = q
+            self.d.ctrl[self.sc.act_pos] = q + self.q_offset
             self.d.ctrl[self.sc.act_vel] = qd
             self._step()
         self.q_cmd = traj.q[-1].copy()
-        self.d.ctrl[self.sc.act_pos] = self.q_cmd
+        self.d.ctrl[self.sc.act_pos] = self.q_cmd + self.q_offset
         self.d.ctrl[self.sc.act_vel] = 0
         self.wait(0.12)
         err = np.abs(self.get_q() - self.q_cmd).max()
         if err > 0.03:
             raise RobotError(f"arm could not reach the commanded pose (error {np.degrees(err):.1f} deg) - blocked?")
+
+    def set_joint_offset(self, off) -> None:
+        """Pretend the joint encoders have zero offsets: reported q = true q - off (the arm does not move)."""
+        self.q_offset = np.asarray(off, float).copy()
+        self.q_cmd = self.sc.get_arm(self.d) - self.q_offset
+
+    # ------------------------------------------------------------------ wrist force (guarded moves)
+    def has_force(self) -> bool:
+        return True
+
+    def tool_force(self) -> float:
+        """Total contact force [N] on the gripper (what the UR wrist F/T sensor would feel)."""
+        m, d, mj = self.m, self.d, self.mj
+        tot = np.zeros(3)
+        f6 = np.zeros(6)
+        for ci in range(d.ncon):
+            c = d.contact[ci]
+            k1, k2 = self.sc.geom_kind[c.geom1], self.sc.geom_kind[c.geom2]
+            on1, on2 = k1 in (S.K_GRIPPER, S.K_FINGER), k2 in (S.K_GRIPPER, S.K_FINGER)
+            if on1 == on2:
+                continue
+            mj.mj_contactForce(m, d, ci, f6)                    # force of geom1 on geom2, contact frame
+            tot += (-1.0 if on1 else 1.0) * (c.frame.reshape(3, 3).T @ f6[:3])
+        return float(np.linalg.norm(tot))
+
+    def execute_guarded(self, traj, force: float = 8.0) -> np.ndarray | None:
+        n = int(np.ceil(traj.duration / self.dt))
+        hit = None
+        for k in range(n + 1):
+            if (k & 31) == 0:
+                self.check_stop()
+            q, qd = traj.sample(k * self.dt)
+            self.d.ctrl[self.sc.act_pos] = q + self.q_offset
+            self.d.ctrl[self.sc.act_vel] = qd
+            self._step()
+            if self.tool_force() > force:
+                hit = self.get_q()
+                break
+        self.q_cmd = self.get_q() if hit is not None else traj.q[-1].copy()
+        self.d.ctrl[self.sc.act_pos] = self.q_cmd + self.q_offset
+        self.d.ctrl[self.sc.act_vel] = 0
+        self.wait(0.15)
+        return hit
 
     def set_gripper(self, closed: bool) -> None:
         self.d.ctrl[self.sc.act_grip] = self.sc.stroke if closed else 0.0
@@ -118,22 +185,59 @@ class SimRobot(RobotBackend):
         r.enable_depth_rendering()
         depth = r.render().astype(np.float32).copy()
         r.disable_depth_rendering()
+        if self.depth_err is not None:                       # a mis-calibrated stereo head
+            depth = (self.depth_err[0] * depth + self.depth_err[1] * depth * depth).astype(np.float32)
+        depth = self.fix_depth(self._degrade_depth(depth))
+        return Frame(color=color, depth=depth, K=self.K.copy(), q=self.get_q(), stamp=float(self.d.time))
+
+    def _degrade_depth(self, depth: np.ndarray) -> np.ndarray:
+        """Make the rendered depth look like an active-stereo camera (RealSense D4xx):
+          * foreground "fattening": object edges are smeared outwards by a few pixels (matching window)
+          * occlusion shadow: a band next to every foreground object that only one imager sees -> no depth
+          * ragged edges, speckle holes, noise growing with z^2, 1 mm quantisation, range limits"""
         pc = self.cfg["perception"]
         cc = self.cfg["camera"]
-        # RealSense-like artefacts: range limits, noise growing with z^2, dropouts at depth edges, 1 mm units
+        rng = self.rng
+        model = self.cfg["sim"].get("depth_model", "realsense")
         valid = (depth > cc["depth_min"]) & (depth < cc["depth_max"])
-        k = int(pc.get("edge_dropout", 0))
-        if k > 0:
+        if model == "realsense":
+            f = float(self.K[0, 0])
+            # --- fattening: near pixels win inside the matching window, with a ragged outline
+            r = int(self.cfg["sim"].get("depth_fatten_px", 2))
+            if r > 0:
+                near = cv2.erode(depth, np.ones((2 * r + 1, 2 * r + 1), np.uint8))          # min filter
+                near1 = cv2.erode(depth, np.ones((3, 3), np.uint8))
+                pick = rng.random(depth.shape)
+                depth = np.where(pick < 0.45, near, np.where(pick < 0.8, near1, depth)).astype(np.float32)
+                depth = cv2.medianBlur(depth, 3)
+            # --- occlusion: the second imager sits `baseline` to the right (image +x); a pixel is lost when
+            #     something nearer further right projects onto the same spot of the other image
+            B = float(self.cfg["sim"].get("stereo_baseline", 0.05))
+            disp = f * B / np.maximum(depth, 1e-3)
+            u = np.arange(depth.shape[1], dtype=np.float32)[None, :]
+            xr = u - disp
+            run_min = np.minimum.accumulate(xr[:, ::-1], axis=1)[:, ::-1]
+            occl = np.zeros_like(valid)
+            occl[:, :-1] = xr[:, :-1] > run_min[:, 1:] + 0.5
+            valid &= ~occl
+            # --- band of unreliable pixels around depth steps + speckle holes
             ker = np.ones((3, 3), np.uint8)
-            jump = (cv2.dilate(depth, ker) - cv2.erode(depth, ker)) > 0.008
-            jump = cv2.dilate(jump.astype(np.uint8), np.ones((2 * k + 1, 2 * k + 1), np.uint8)) > 0
-            valid &= ~jump
+            jump = (cv2.dilate(depth, ker) - cv2.erode(depth, ker)) > 0.006
+            valid &= ~(jump & (rng.random(depth.shape) < 0.6))
+            valid &= rng.random(depth.shape) > 0.004
+        else:
+            k = int(pc.get("edge_dropout", 0))
+            if k > 0:
+                ker = np.ones((3, 3), np.uint8)
+                jump = (cv2.dilate(depth, ker) - cv2.erode(depth, ker)) > 0.008
+                jump = cv2.dilate(jump.astype(np.uint8), np.ones((2 * k + 1, 2 * k + 1), np.uint8)) > 0
+                valid &= ~jump
         sig = pc.get("depth_noise", 0.0)
         if sig > 0:
-            depth = depth + self.rng.normal(0, 1, depth.shape).astype(np.float32) * sig * (depth / 0.4) ** 2
+            depth = depth + rng.normal(0, 1, depth.shape).astype(np.float32) * sig * (depth / 0.4) ** 2
         depth = np.round(depth * 1000.0) / 1000.0
         depth[~valid] = 0.0
-        return Frame(color=color, depth=depth, K=self.K.copy(), q=self.get_q(), stamp=float(self.d.time))
+        return depth.astype(np.float32)
 
     # ------------------------------------------------------------------ video
     def annotate(self, text: str, sub: str | None = None) -> None:

@@ -19,15 +19,10 @@ from domino.executor import Executor  # noqa: E402
 from domino.video import VideoSink  # noqa: E402
 
 SPECS = {
-    "bridge": [("upright", 90, -20, 0), ("upright", 90, 20, 0), ("flat", 0, 0, 0)],
     "single_up": [("upright", 0, 0, 0)],
     "single_side": [("side", 0, 0, 0)],
     "single_flat": [("flat", 0, 0, 0)],
     "mix3": [("upright", 0, -60, 0), ("side", 0, 0, 0), ("flat", 90, 60, 0)],
-    "tower4x": [("flat", 0, 0, 0), ("flat", 90, 0, 0), ("flat", 0, 0, 0), ("flat", 90, 0, 0)],
-    "arch10": [("upright", 90, -45, 0), ("upright", 90, -5, 0), ("upright", 90, 5, 0), ("upright", 90, 45, 0),
-               ("flat", 0, -25, 0), ("flat", 0, 25, 0), ("upright", 90, -25, 0), ("upright", 90, 25, 0),
-               ("flat", 0, 0, 0), ("side", 0, 0, 0)],
 }
 
 if __name__ == "__main__":
@@ -45,7 +40,8 @@ if __name__ == "__main__":
     if args.json:
         s = St.Structure.from_json(json.loads(Path(args.json).read_text()))
     else:
-        s = St.make(SPECS[args.preset], dm, args.preset)
+        from domino import generator as Gn
+        s = Gn.preset(args.preset, cfg) if args.preset in Gn.PRESETS else St.make(SPECS[args.preset], dm, args.preset)
     supply = simsetup.random_supply(cfg, args.blocks, args.seed)
     video = VideoSink(Path(args.video), cfg["sim"]["video_fps"]) if args.video else None
     t0 = time.time()
