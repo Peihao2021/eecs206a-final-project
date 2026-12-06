@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import hashlib
 import json
@@ -368,11 +369,13 @@ def api_sim_start(data: dict = Body(...)):
 
 
 def _mjpeg(feed: LiveFeed):
-    def gen():
+    async def gen():
         n = -1
         idle = 0
         while True:
-            n2, jpg = feed.wait_next(n, 1.0)
+            # A disconnected preview must release its request even while the
+            # camera is idle. A synchronous iterator holds an API worker until it yields.
+            n2, jpg = await asyncio.to_thread(feed.wait_next, n, 1.0)
             if n2 == n or jpg is None:
                 idle += 1
                 if idle > 900:                 # ~15 min without a new frame: let the client reconnect

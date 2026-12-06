@@ -86,6 +86,9 @@ class BridgeInspection(unittest.TestCase):
         result = self.check(5, [(0, 0.008, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)])
         self.assertEqual(result, "ok")
         self.assertEqual(self.states(), ["shifted", "ok", "ok"])
+        check = self.ex._latest_verification["blocks"][5]
+        self.assertEqual(check["decision_view"], 2)
+        self.assertLess(np.linalg.norm(check["views"][check["decision_view"]]["offset_mm"]), 1)
         self.assertEqual(self.ex.slot_of[5], 5)
         self.ex._learn_release.assert_not_called()
         self.assertGreater(min(np.linalg.norm(a - b) for i, a in enumerate(self.views) for b in self.views[:i]), 0.03)
@@ -104,6 +107,7 @@ class BridgeInspection(unittest.TestCase):
         with self.assertRaises(BoundedPlacement):
             self.check(5, [(0, 0.009, 0, 0), (0, -0.009, 0, 0), (0.009, 0, 0, 0)])
         self.assertEqual(self.states(), ["shifted"] * 3)
+        self.assertNotIn("decision_view", self.ex._latest_verification["blocks"][5])
         self.assertIn(5, self.ex.slot_of)
         self.assertIsNone(self.ex.world.block_kinds[5])
         self.ex._learn_release.assert_not_called()

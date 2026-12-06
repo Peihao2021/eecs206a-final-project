@@ -88,6 +88,36 @@ def _inside_margin(hull: np.ndarray, p: np.ndarray) -> float:
     return d
 
 
+def _contact_loads(rects: np.ndarray, hull: np.ndarray, com: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Split a unit vertical load over the contact patches, preserving its total force and moment."""
+    if len(rects) == 1:
+        return np.ones(1), com[None, :]
+    centres = (rects[:, :2] + rects[:, 2:]) / 2
+    areas = np.prod(rects[:, 2:] - rects[:, :2], axis=1)
+    weights = areas / areas.sum()
+    moments = weights[:, None] * centres
+    # Uniform pressure on every patch balances a load at their combined area centroid.
+    # Move a fraction of that pressure to the hull edge lying in the direction of the actual COM.
+    centre = moments.sum(axis=0)
+    edge = np.roll(hull, -1, axis=0) - hull
+    outward = np.column_stack((edge[:, 1], -edge[:, 0]))
+    ratio = (outward @ (com - centre)) / np.sum(outward * (hull - centre), axis=1)
+    side = int(np.argmax(ratio))
+    fraction = float(np.clip(ratio[side], 0, 1))
+    if fraction < 1e-12:
+        return weights, moments
+    boundary = centre + (com - centre) / fraction
+    along = np.clip((boundary - hull[side]) @ edge[side] / (edge[side] @ edge[side]), 0, 1)
+    weights = weights * (1 - fraction)
+    moments = moments * (1 - fraction)
+    for vertex, share in ((hull[side], 1 - along), (hull[(side + 1) % len(hull)], along)):
+        touching = np.all((rects[:, :2] - EPS <= vertex) & (vertex <= rects[:, 2:] + EPS), axis=1)
+        force = fraction * share * areas[touching] / areas[touching].sum()
+        weights[touching] += force
+        moments[touching] += force[:, None] * vertex
+    return weights, moments
+
+
 @dataclass
 class Structure:
     blocks: list[Block] = field(default_factory=list)
@@ -219,7 +249,7 @@ class Structure:
                 err(i, "floating", f"Block {i} is floating: it must rest on the table or on top of another block.")
 
         # stability, top-down: load = (mass, mass-weighted xy) carried by each block
-        mass = np.array([cfg.block_spec(b.kind)["mass"] for b in self.blocks]) if cfg else np.ones(n)
+        mass = np.array([cfg.block_spec(b.kind)["mass"] for b in self.blocks], dtype=float) if cfg else np.ones(n)
         mom = np.array([[b.x, b.y] for b in self.blocks], float) if n else np.zeros((0, 2))
         mom *= mass[:, None]
         order = sorted(range(n), key=lambda i: -los[i][2])
@@ -245,13 +275,12 @@ class Structure:
             elif margins[i] < STAB_WARN:
                 warnings.append({"block": i, "code": "marginal",
                                  "msg": f"Block {i} is only marginally stable ({margins[i]:.1f} mm)."})
-            # pass the load down, split by contact area, applied at each contact patch centre
-            if contact[i]:
-                areas = np.array([(r[2] - r[0]) * (r[3] - r[1]) for _, r in contact[i]])
-                w = areas / areas.sum()
-                for (j, r), wj in zip(contact[i], w):
-                    mass[j] += mass[i] * wj
-                    mom[j] += mass[i] * wj * np.array([(r[0] + r[2]) / 2, (r[1] + r[3]) / 2])
+            if contact[i] and m >= 0:
+                # With the load outside the hull there is no static reaction, already flagged above.
+                reactions, moments = _contact_loads(np.array([r for _, r in contact[i]]), hull, com)
+                for (j, _), force, moment in zip(contact[i], reactions, moments):
+                    mass[j] += mass[i] * force
+                    mom[j] += mass[i] * moment
 
         height = max((h[2] for h in his), default=0.0)
         return {"ok": not errors, "errors": errors, "warnings": warnings, "supports": supports,

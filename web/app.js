@@ -279,7 +279,7 @@ function specFromHit(hit, orient, yaw, ignore, kind = S.kind) {
   return { orient, yaw, kind, x, y, z: dropZ(orient, yaw, x, y, ignore, kind) };
 }
 function pushHistory() {
-  S.history.push(JSON.stringify(S.blocks));
+  S.history.push(JSON.stringify(structure()));
   if (S.history.length > 80) S.history.shift();
 }
 function remaining(kind) {
@@ -406,13 +406,14 @@ function undo() {
   if (!S.history.length) return;
   const prev = JSON.parse(S.history.pop());
   S.sel = null;
-  setBlocks(prev, false);
+  setBlocks(prev.blocks, false);
+  S.name = prev.name;
 }
 $$('.tool').forEach((t) => t.addEventListener('click', () => setTool(S.tool === t.dataset.orient ? null : t.dataset.orient)));
 $('#rotBtn').addEventListener('click', rotate);
 $('#delBtn').addEventListener('click', removeSel);
 $('#undoBtn').addEventListener('click', undo);
-$('#clearBtn').addEventListener('click', () => { S.sel = null; setBlocks([]); });
+$('#clearBtn').addEventListener('click', () => { S.sel = null; setBlocks([]); S.name = ''; });
 window.addEventListener('keydown', (ev) => {
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName) || S.tab !== 'design') return;
   const k = ev.key.toLowerCase();
@@ -853,6 +854,21 @@ function inventoryText(inventory) {
   if (inventory.unidentified_supply_regions) materials.push(`${inventory.unidentified_supply_regions} unidentified supply regions`);
   return materials.join(' · ');
 }
+function wristMeasurements(block) {
+  if (!['ok', 'shifted', 'height'].includes(block.status)) return [];
+  const view = block.views?.[block.decision_view];
+  const pose = view || block;
+  const values = [];
+  if ((view || block.pose_verified !== false) && pose.offset_mm?.length === 2 &&
+      pose.offset_mm.every(Number.isFinite) && Number.isFinite(pose.yaw_error_deg)) {
+    values.push(`XY ${Math.hypot(...pose.offset_mm).toFixed(1)} mm`, `yaw ${Math.abs(pose.yaw_error_deg).toFixed(1)}°`);
+  }
+  if (block.height_referenced && Number.isFinite(block.top_dz_mm)) {
+    values.push(`top ΔZ ${block.top_dz_mm.toFixed(1)} mm`);
+    if (Number.isFinite(block.top_tilt_deg)) values.push(`top tilt ${block.top_tilt_deg.toFixed(1)}°`);
+  }
+  return values;
+}
 function updateReal(j) {
   const stock = j.progress?.inventory || j.result?.report?.inventory;
   $('#runInventory').textContent = stock ? `Execution scan · ${inventoryText(stock)}` : '';
@@ -875,7 +891,8 @@ function finishReal(j) {
   result.append(title, document.createTextNode(ok ? `robot time ${j.result.report.robot_time.toFixed(0)} s` : (j.error || '')));
   const checks = j.result?.report?.verify?.blocks || [];
   const hidden = checks.filter(b => b.status === 'occluded').map(b => '#' + b.block);
-  const heightOnly = checks.filter(b => b.status === 'ok' && b.pose_verified === false).map(b => '#' + b.block);
+  const heightOnly = checks.filter(b => b.status === 'ok' && b.pose_verified === false &&
+    !b.views?.[b.decision_view]?.offset_mm).map(b => '#' + b.block);
   if (hidden.length || heightOnly.length) {
     const visibility = document.createElement('div');
     visibility.textContent = [
@@ -883,6 +900,21 @@ function finishReal(j) {
       heightOnly.length ? `Surface height confirmed, full pose unmeasured: ${heightOnly.join(', ')}` : '',
     ].filter(Boolean).join(' · ');
     result.append(visibility);
+  }
+  const rows = document.createElement('ul');
+  for (const block of [...checks].sort((a, b) => a.block - b.block)) {
+    const values = wristMeasurements(block);
+    if (!values.length) continue;
+    const row = document.createElement('li');
+    row.textContent = `#${block.block} · ${values.join(' · ')}`;
+    rows.append(row);
+  }
+  if (rows.childElementCount) {
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = 'Wrist measurements at last check';
+    details.append(summary, rows);
+    result.append(details);
   }
   $('#realResult').replaceChildren(result);
 }

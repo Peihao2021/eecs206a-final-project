@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from domino import assembly, generator, grasps, structure
@@ -50,11 +52,38 @@ class MixedDesignTest(unittest.TestCase):
             self.assertAlmostEqual(grasps.top_grasps(cfg, "T")[0].width, width)
             self.assertAlmostEqual(abs(grasps.flat_grasps(cfg)[0].T_block_tcp[2, 3]),
                                    width / 2 - cfg["motion"]["flat_tip_clearance"])
-        # The upper block transmits its weight at y=5 mm (centre of its contact patch).
+        # On one support the transmitted weight must act at the upper block's COM, y=10 mm.
         spec = [("flat", 0, 0, 0), ("flat", 0, 0, 10)]
         for upper, fraction in (("thin", 0.5), ("thick", 2 / 3)):
             s = structure.make(spec, self.cfg, kinds=["thin", upper])
-            self.assertAlmostEqual(s.validate(self.cfg, 15)["margins"][0], 12.5 - fraction * 5)
+            self.assertAlmostEqual(s.validate(self.cfg, 15)["margins"][0], 12.5 - fraction * 10)
+
+    def test_offset_load_with_heavier_reprint(self):
+        kinds = ["thin", "thick", "thin"]
+        stack = structure.make([("upright", 90, 0, 0), ("flat", 0, 0, 0), ("flat", 0, 10, 0)],
+                               self.cfg, kinds=kinds)
+        for thin_g, thick_g, stable in ((11, 22, True), (22, 27.5, False)):
+            cfg = self.cfg.copy({"block_sets": {"thin": {"mass": thin_g / 1000},
+                                                "thick": {"mass": thick_g / 1000}}})
+            verdict = stack.validate(cfg)
+            self.assertAlmostEqual(verdict["margins"][1], 5 - 10 * thin_g / (thin_g + thick_g))
+            self.assertEqual(verdict["ok"], stable, verdict)
+            physical = assembly.physics_check(cfg, assembly.target_poses(stack, cfg), kinds=kinds, settle=1.5)
+            self.assertEqual(physical["ok"], stable, physical)
+
+    def test_bridge_reactions_balance_offset_load(self):
+        rects = np.array([[-20., -10, -10, 10], [10., -10, 20, 10], [-5., -5, 5, 5]])
+        corners = [[x, y] for x0, y0, x1, y1 in rects for x in (x0, x1) for y in (y0, y1)]
+        hull = structure._hull(np.array(corners))
+        for com in ([0, 0], [7, -5], [-15, 9], [20, 10]):
+            weights, moments = structure._contact_loads(rects, hull, np.array(com))
+            self.assertAlmostEqual(weights.sum(), 1.0)
+            np.testing.assert_allclose(moments.sum(axis=0), com, atol=1e-10)
+            self.assertTrue(np.all(weights >= 0))
+            loaded = weights > 0
+            reaction_points = moments[loaded] / weights[loaded, None]
+            self.assertTrue(np.all(reaction_points >= rects[loaded, :2] - 1e-10))
+            self.assertTrue(np.all(reaction_points <= rects[loaded, 2:] + 1e-10))
 
     def test_full_inventory(self):
         slots = [("upright", 90, x, y) for x in (-70, 0, 70) for y in (-80, -40, 0, 40, 80)]

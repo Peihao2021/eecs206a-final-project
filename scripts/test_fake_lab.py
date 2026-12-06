@@ -11,7 +11,7 @@ with respect to the software default.
 Prerequisites (two terminals with a ROS 2 Python that also has mujoco/opencv):
     python scripts/fake_lab.py --rate 4
     python bridge/ros2_bridge.py --port 5761
-Then:  .venv/bin/python scripts/test_fake_lab.py [preset]          (E2E_GUARD=1: set blocks down by feel)
+Then:  .venv/bin/python scripts/test_fake_lab.py [preset or saved design.json]  (E2E_GUARD=1: set blocks down by feel)
 """
 import json
 import os
@@ -68,8 +68,28 @@ def truth():
     raise RuntimeError("fake lab state file not readable - is scripts/fake_lab.py running?")
 
 
+def verify_scanned_poses(detections, state):
+    """Match by physical location first so swapping two material or pose labels fails."""
+    poses = np.asarray(state["blocks"])
+    xy = np.asarray([[d["x"], d["y"]] for d in detections])
+    distances = np.linalg.norm(xy[:, None] - poses[None, :, :2, 3], axis=2)
+    matches = distances.argmin(axis=1)
+    assert len(detections) == len(poses) == len(set(matches)), "missing or duplicate supply detection"
+    errors = []
+    for detection, index, row in zip(detections, matches, distances):
+        kind = state["block_kinds"][index]
+        orient, yaw, _ = g.classify_block_R(poses[index, :3, :3])
+        assert (detection["kind"], detection["orient"]) == (kind, orient), (index, detection, kind, orient)
+        xy_mm = 1000 * row[index]
+        yaw_deg = abs(np.degrees(g.wrap_pi(2 * (detection["yaw"] - yaw)))) / 2
+        assert xy_mm < 6 and yaw_deg < 8, (index, detection, xy_mm, yaw_deg)
+        errors.append((xy_mm, yaw_deg))
+    return np.asarray(errors)
+
+
 def main():
-    preset = sys.argv[1] if len(sys.argv) > 1 else "gate"
+    target = sys.argv[1] if len(sys.argv) > 1 else "gate"
+    saved_design = json.loads(Path(target).read_text()) if Path(target).suffix == ".json" else None
     from uuid import uuid4
     robot = f"fakelab_{uuid4().hex[:10]}"
     env = dict(os.environ, DOMINO_ROBOT=robot, DOMINO_BRIDGE_PORT=os.environ.get("DOMINO_BRIDGE_PORT", "5761"))
@@ -145,19 +165,20 @@ def main():
             assert np.linalg.norm(np.array(w["build"]["center"]) - ws["build"]["center"]) < .005
             print(f"    corner marker registered; measured build centre {w['build']['center']}")
         print("[7] scan the table")
-        s = call(f"/api/preset/{preset}")
+        s = saved_design if saved_design is not None else call(f"/api/preset/{target}")
         call("/api/real/scan", {"structure": s})
         j = wait_job("scan")
         print(f"    {j['result']['count']} blocks found ({j['result']['upright']} upright)")
         assert j["result"]["count"] == len(tr["blocks"])
         from collections import Counter
         seen = call("/api/real/status")["scan"]["detections"]
-        assert Counter(d["kind"] for d in seen) == Counter(tr["block_kinds"]), "wrong material count in the scan"
+        xy_max, yaw_max = verify_scanned_poses(seen, truth()).max(axis=0)
+        print(f"    every scanned material and resting pose matched; max XY {xy_max:.2f} mm, max yaw {yaw_max:.2f} deg")
         stock = j["result"]["inventory"]["by_kind"]
         needs = Counter(b.get("kind") or true_cfg.default_kind for b in s["blocks"])
         assert all(stock[k]["available"] == n for k, n in Counter(tr["block_kinds"]).items()), stock
         assert all(stock[k]["needed"] == n for k, n in needs.items()), (stock, needs)
-        print(f"[8] digital-twin simulation of '{preset}' ({len(s['blocks'])} blocks)")
+        print(f"[8] digital-twin simulation of '{target}' ({len(s['blocks'])} blocks)")
         guard = os.environ.get("E2E_GUARD") == "1"
         call("/api/sim/start", {"structure": s, "source": "scan", "speed": 0.5, "guard": guard})
         j = wait_job("sim")

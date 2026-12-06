@@ -80,7 +80,9 @@ cd eecs206a-final-project && git pull && ./run.sh                        # C：�
 
 超时消息会标出操作阶段。若夹爪切换的结果未知，观察实际开合，再用 `I see open fingers` 或 `I see closed fingers` 登记。若需要复核一次真机故障，保存该次 Lab Data，其中有原始深度帧、相机关节位置、供料计数和放置判定。
 
-改参数：新建 `config/local.yaml`，只写要覆盖的项（结构同 `config/default.yaml`）。
+真机运行结束后，展开 *Wrist measurements at last check* 可逐块查看腕部相机实际量到的水平偏差和偏航。有桌面深度参照且能拟合顶面时，还会显示顶面高度差和倾角。被上层完全挡住的块会列出编号。只看得到部分顶面时，结果会提示哪些块只核对了高度。
+
+参数覆盖写在 `config/local.yaml`，结构同 `config/default.yaml`，只需写要改的项。重新打印后，分别称一块薄料和一块厚料。在 `block_sets.thin.mass` 和 `block_sets.thick.mass` 填各自的单块质量，单位为 kg（称得的克数除以 1000），然后重启服务。默认值分别为 0.011 和 0.022 kg。设计校验和数字孪生使用这两个质量。腕部相机按尺寸和深度识别厚薄。如果重印也改变了外形，需要同步核对这两款的 `L`、`W`、`T`（米）。
 
 ## 代码结构
 
@@ -120,6 +122,7 @@ DOMINO_BLOCKS=mixed .venv/bin/python scripts/batch_test.py --stock-pose mixed --
 .venv/bin/python scripts/test_mixed_execution.py       # 错料、深度丢失、持续滑移与部分完成
 .venv/bin/python scripts/test_bridge_inspection.py     # 双横梁假偏移、真实滑移、倾斜和独立视角
 .venv/bin/python scripts/test_release_feedback.py      # 同一块补偿、局部支撑高度和库存口径
+.venv/bin/python scripts/test_reprinted_blocks.py      # 全平躺供料，改变仿真实体重量，控制器沿用配置值
 python3 scripts/test_ros_timeouts.py                   # 用装有 rclpy 的 ROS Python 测延迟、取消和未知夹爪状态
 .venv/bin/python scripts/test_staging.py               # 满库存时暂存位置的深度与后续抓取检查
 DOMINO_BLOCKS=mixed .venv/bin/python scripts/test_recovery.py
@@ -134,6 +137,12 @@ python bridge/ros2_bridge.py --port 5761
 ```
 
 搭建回归以匹配材料后的 MuJoCo 真值验收，要求最终中心误差小于 6 mm、转角小于 8°。视觉纠偏使用 5 mm、7° 两道更早的阈值。
+
+重打印实验使用相同外形和摩擦的积木，控制器沿用薄 11 g、厚 22 g。六场七块双桥实验包含全平躺的标准块、薄厚同时加重到 1.5 倍和 2 倍，以及两款加重比例不同的情况。42 块都一次放成，最大中心误差 1.15 mm、最大姿态误差 0.30°。另一项三层偏心结构试验中，按薄 22 g、厚 27.5 g 计算的支撑余量只有 0.56 mm，低于设计要求的 1 mm，设计器会指出具体支撑块。
+
+16 组全平躺供料共 176 块（119 薄、57 厚）。旧版在其中一组把隔着约 5 mm 桌面的两块薄料连成一个轮廓。使用缝里实际测到的桌面深度分割后，176 块的材料和姿态都识别正确，最大水平定位误差 1.10 mm。去掉同一帧缝内的有效深度后，这个区域保留为未知障碍。两块真的接触时也保留为障碍。
+
+自拼图形用浏览器在画布上逐块摆出 3 薄 2 厚，包含交叉叠放、竖立和侧立。导出再导入同一份 JSON 后，网页模拟的最大中心误差为 0.83 mm。在 ROS 2 模拟台用同一设计、11 块全平躺库存和加重的实体模型（薄 22 g、厚 33 g）走完整真机软件流程，扫描逐块匹配 11/11，五块一次搭完，最大真值中心误差 1.50 mm、姿态误差 0.15°。
 
 **双横梁现场问题回归。** `pillars` 用四根薄柱、两根厚梁和一块薄顶板。对摆正的横梁只污染首次腕部深度图，让它看起来横移了 9 mm，七块均一次放好。持续注入 8 mm 顶面高度异常时，机械臂保留该梁，完成另一侧并跳过顶板。用 11 块料、相同布局种子 70 配对测试，正常搭建的模拟运动时间取整后，全竖立供料从 99 秒变为 100 秒，混合供料两版均为 96 秒，全平躺供料均为 103 秒。另在相机偏差、深度噪声、桌面倾斜和摩擦扰动下跑了 12 个预设与 3 个随机设计，15/15 达到真值验收要求。
 

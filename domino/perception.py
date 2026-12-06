@@ -159,6 +159,36 @@ def _fit_rect(pts: np.ndarray, c0: np.ndarray, yaw0: float, L: float, S: float, 
     return c, float(g.wrap_pi(yaw)), f, rms
 
 
+def _stock_components(mask, flat_areas, min_fill, heights, ix, iy, local_floor):
+    """Label stock outlines, reopening a filled gap only with measured local table returns."""
+    components = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if not flat_areas:
+        return components
+    _, labels, stats, _ = components
+    oversized = 1 + np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] > 1.55 * max(flat_areas))
+    if not len(oversized):
+        return components
+    # Stereo bleed and hole filling can connect separate corners. Four independent
+    # table cells within 3 x 3 supply the evidence; invalid or filled cells do not vote.
+    measured_floor = np.zeros_like(mask)
+    low_return = np.abs(heights - local_floor[iy, ix]) < 0.0035
+    measured_floor[iy[low_return], ix[low_return]] = 1
+    gap = cv2.boxFilter(measured_floor, cv2.CV_16U, (3, 3), normalize=False,
+                        borderType=cv2.BORDER_CONSTANT) >= 4
+    split = False
+    for component in oversized:
+        left, top, width, height = stats[component, :4]
+        region = np.s_[top:top + height, left:left + width]
+        blob = labels[region] == component
+        observed = (blob & ~gap[region]).astype(np.uint8)
+        _, _, pieces, _ = cv2.connectedComponentsWithStats(observed, connectivity=8)
+        if np.count_nonzero(pieces[1:, cv2.CC_STAT_AREA] >= min_fill * min(flat_areas)) >= 2:
+            crop = mask[region]
+            crop[blob & gap[region]] = 0
+            split = True
+    return cv2.connectedComponentsWithStats(mask, connectivity=8) if split else components
+
+
 def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | None = None,
                   orients=("upright", "side", "flat"), table: Plane | None = None,
                   ) -> tuple[list[Detection], np.ndarray, Plane | None, dict]:
@@ -257,7 +287,8 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
         # bridge the holes a glossy / narrow top face gets in stereo depth, then drop the speckle
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((2 * k2 + 1, 2 * k2 + 1), np.uint8))
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2 * k1 + 1, 2 * k1 + 1), np.uint8))
-        n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        flat_areas = [np.prod(footprints[s]) / cell**2 for s in grp if s[1] == "flat"]
+        n, lab, stats, _ = _stock_components(mask, flat_areas, pc["min_fill"], hs, ix, iy, local_floor)
         A_min = min(float(np.prod(footprints[shape])) for shape in grp) / cell**2
         for ci in range(1, n):
             area = stats[ci, cv2.CC_STAT_AREA]

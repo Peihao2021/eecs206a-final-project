@@ -1969,6 +1969,10 @@ class Executor:
             self.log(f"  block #{step.block} wrist depth: {' / '.join(v['state'] for v in views)} -> {state}")
         result = dict((chosen or first)["surface"])
         result["views"] = evidence
+        if chosen is not None:
+            # A table block can be localised from its stock footprint even when its
+            # height-map outline is incomplete. Record the view used for the decision.
+            result["decision_view"] = next(i for i, view in enumerate(views) if view is chosen)
         result["status"] = {"unconfirmed": "unknown", "absent": "missing", "fallen": "missing"}.get(state, state)
         res["blocks"][idx] = result
         for entry, bi in zip(res["blocks"], placed_ids):

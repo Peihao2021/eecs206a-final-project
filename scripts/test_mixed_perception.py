@@ -280,6 +280,44 @@ def simulated_scans(cfg):
     assert max(errors) < 2.5
 
 
+def flat_supply_scans(cfg):
+    from domino import simsetup
+    from domino.backends.sim import SimRobot
+    from domino.executor import Executor
+    from test_fake_lab import verify_scanned_poses
+
+    errors = []
+    for seed in (1, 2, 3, 4, 6, 9, 16, 19, 25, 30, 37, 45, 52, 61, 70, 91):
+        plane = simsetup.tilted_table(cfg, 0.5 + (seed % 7) * 0.28, seed * 0.31)
+        kinds = simsetup.supply_kinds(cfg, 11, seed)
+        poses = simsetup.random_supply(cfg, 11, seed, ["flat"] * 11, plane=plane, kinds=kinds)
+        sim = SimRobot(cfg, poses, block_kinds=kinds, table_plane=plane)
+        try:
+            ex = Executor(cfg, sim, log=lambda _: None)
+            if seed == 3:
+                # These two thin corners leave a 5 mm strip of table. Use this same
+                # overview frame for the comparison so only depth in the gap changes.
+                sup = cfg["workspace"]["supply"]
+                axis = np.radians(sup["yaw_deg"]) + (np.pi / 2 if sup["size"][1] > sup["size"][0] else 0)
+                frame, camera = ex.look(sup["center"], cfg.supply_observe_height, axis, "scan supply")
+                ex.look = lambda *args, **kwargs: (frame, camera)
+            found = ex.scan(check_build=False)
+            errors.extend(verify_scanned_poses([d.to_json() for d in found],
+                                               {"blocks": sim.block_poses(), "block_kinds": kinds}))
+            if seed == 3:
+                points, pixels = pc.deproject(frame.depth, frame.K)
+                world = points @ camera[:3, :3].T + camera[:3, 3]
+                seam = (poses[0][:2, 3] + poses[8][:2, 3]) / 2
+                gap = pixels[(abs(plane.height(world)) < 0.0035) & (np.linalg.norm(world[:, :2] - seam, axis=1) < 0.014)]
+                assert len(gap) > 0
+                frame.depth[gap[:, 0], gap[:, 1]] = 0
+                assert len(ex.scan(check_build=False)) == 9 and len(ex._unidentified) == 1
+        finally:
+            sim.close()
+    xy, yaw = np.asarray(errors).max(axis=0)
+    print(f"{len(errors)} flat thin/thick supply poses, max XY {xy:.2f} mm and yaw {yaw:.2f} deg; blind gap stayed occupied")
+
+
 if __name__ == "__main__":
     cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
     camera = g.make_T(np.diag([1, -1, -1]), [0.5, 0, 0.42])
@@ -295,3 +333,4 @@ if __name__ == "__main__":
     print("PASS: six mixed-stock poses, ambiguous thickness, tilted/shifted/occluded tops, wrist motion, camera rectification and partial tag views")
     if "--sim" in sys.argv:
         simulated_scans(cfg)
+        flat_supply_scans(cfg)

@@ -11,8 +11,19 @@ OUT = sys.argv[2] if len(sys.argv) > 2 else "/tmp"
 
 
 async def check_mixed(pg):
-    """Place both thicknesses through the canvas and round-trip exactly those blocks through a file."""
+    """With --sim, execute the same hand-built design that was saved and imported."""
     await pg.wait_for_selector('#materialRow:visible')
+    await pg.wait_for_selector('#verdict.ok')
+    async def save_design():
+        async with pg.expect_download() as download:
+            await pg.click('#saveBtn')
+        path = Path(await (await download.value).path())
+        return path, json.loads(path.read_text())
+    _, original = await save_design()
+    assert original['name'] and original['blocks']
+    await pg.click('#clearBtn')
+    await pg.click('#undoBtn')
+    assert (await save_design())[1] == original
     await pg.click('#clearBtn')
     await pg.click('#viewBar button[data-view=top]')
     await pg.wait_for_timeout(200)
@@ -24,16 +35,56 @@ async def check_mixed(pg):
         await pg.locator('#three').focus()
         await pg.mouse.move(cx + offset, cy)
         await pg.mouse.click(cx + offset, cy)
+    expected = [('thin', 'flat', 0, 5), ('thick', 'flat', 0, 10)]
+    rollout = '--sim' in sys.argv
+    if rollout:
+        # A crossed thin cap on the thick base, plus an upright and a block on edge.
+        for kind, tool, dx, dy in [('thin', 'f', 65, 0), ('thin', 'u', -100, 125),
+                                   ('thick', 's', 115, 135)]:
+            await pg.select_option('#material', kind)
+            await pg.locator('#three').focus()
+            await pg.keyboard.press(tool)
+            if tool == 'f':
+                await pg.keyboard.press('r')
+            await pg.mouse.move(cx + dx, cy + dy)
+            await pg.mouse.click(cx + dx, cy + dy)
+        expected += [('thin', 'flat', 90, 25), ('thin', 'upright', 90, 25), ('thick', 'side', 90, 12.5)]
     await pg.keyboard.press('Escape')
-    await pg.wait_for_function("document.querySelector('#verdict').innerText.includes('2 blocks')")
-    async with pg.expect_download() as download:
-        await pg.click('#saveBtn')
-    blocks_file = Path(await (await download.value).path())
-    blocks = json.loads(blocks_file.read_text())['blocks']
-    assert [(b['kind'], b['z']) for b in blocks] == [('thin', 5), ('thick', 10)], blocks
+    await pg.wait_for_function("n => document.querySelector('#verdict.ok')?.innerText.includes(n + ' blocks')",
+                               arg=len(expected))
+    blocks_file, saved = await save_design()
+    assert saved['name'] == '', saved
+    blocks = saved['blocks']
+    assert [(b['kind'], b['orient'], b['yaw'], b['z']) for b in blocks] == expected, blocks
     await pg.click('#clearBtn')
     await pg.set_input_files('#fileIn', blocks_file)
-    await pg.wait_for_function("document.querySelector('#verdict').innerText.includes('Buildable') && document.querySelectorAll('#labels div').length === 2")
+    await pg.wait_for_function("n => document.querySelector('#verdict.ok') && document.querySelectorAll('#labels div').length === n",
+                               arg=len(expected))
+    if rollout:
+        await pg.click('#toSimBtn')
+        await pg.fill('#simBlocks', str(len(blocks)))
+        await pg.select_option('#simStockPose', 'flat')
+        async with pg.expect_response(lambda res: res.url.endswith('/api/sim/start')) as started:
+            await pg.click('#simRun')
+        response = await started.value
+        assert response.ok and response.request.post_data_json['structure'] == saved
+        job_id = (await response.json())['job']
+        async def finished_job():
+            while True:
+                job = await (await pg.request.get(URL.rstrip('/') + '/api/job')).json()
+                assert job['id'] == job_id, job
+                if job['state'] != 'running':
+                    return job
+                await asyncio.sleep(1)
+        job = await asyncio.wait_for(finished_job(), timeout=300)
+        assert job['state'] == 'done', job.get('error')
+        poses = job['result']['placement']
+        assert [p['block'] for p in poses] == [b['id'] for b in blocks], poses
+        assert all(p['ok'] and p['pos_mm'] < 6 and p['ang_deg'] < 8 for p in poses), poses
+        await pg.wait_for_selector('#simStatus.ok')
+        assert await pg.locator('#simResult table tr').count() == len(blocks) + 1
+        print(f"manual mixed rollout from flat stock ({job_id})", poses)
+        await pg.click('#tabs [data-tab=design]')
     # A user may restart their manual design while an agent's request is still in flight.
     requested, finish = asyncio.Event(), asyncio.Event()
     async def delayed_agent(route):
@@ -137,13 +188,22 @@ async def main():
             await pg.wait_for_function("document.querySelector('#gripState').textContent === 'open'")
             assert observed_states == [False], observed_states
             job.update(state="done", error="", result={"ok": True, "report": {"robot_time": 103, "verify": {"blocks": [
-                {"block": 2, "status": "occluded", "pose_verified": False},
-                {"block": 5, "status": "ok", "pose_verified": False}]}}})
+                {"block": 2, "status": "occluded", "pose_verified": False, "offset_mm": [8, 6]},
+                {"block": 5, "status": "ok", "pose_verified": False, "top_dz_mm": 6, "height_referenced": False},
+                {"block": 4, "status": "ok", "pose_verified": True, "offset_mm": [0, 1.2],
+                 "yaw_error_deg": -1.8, "top_dz_mm": -0.4, "top_tilt_deg": 0.7, "height_referenced": True},
+                {"block": 0, "status": "ok", "pose_verified": False, "decision_view": 2, "views": [
+                    {"offset_mm": [9, 0], "yaw_error_deg": 4}, {"offset_mm": [2, 0], "yaw_error_deg": 1},
+                    {"offset_mm": [1.5, 2], "yaw_error_deg": 0.6}]}]}}})
             await pg.reload()
+            await pg.click('#tabs [data-tab=robot]')
             await pg.wait_for_function("document.querySelector('#realResult').textContent.includes('Covered at final check: #2')")
             assert "full pose unmeasured: #5" in await pg.text_content('#realResult')
+            await pg.click('#realResult summary')
+            assert await pg.locator('#realResult li').all_inner_texts() == [
+                "#0 · XY 2.5 mm · yaw 0.6°", "#4 · XY 1.2 mm · yaw 1.8° · top ΔZ -0.4 mm · top tilt 0.7°"]
             assert not errs, errs
-            print("PASS: saved vs execution inventory, unknown gripper and observed open state")
+            print("PASS: scanned inventory, observed gripper state, wrist pose measurements and occluded blocks")
             await b.close()
             return
         if "--areas" in sys.argv:
