@@ -223,17 +223,36 @@ def _corner_errors(X, B, samples, size, K):
     return np.array(errors)
 
 
-def _fit_views(X, B, samples, size, K):
+def _log_view(log, prefix, label, errors, count, kept):
+    # Match refine_handeye's per-coordinate RMS, but show all four corners, even rejected ones.
+    rms = np.sqrt(np.mean(errors ** 2) / 2)
+    corners = ", ".join(f"{e:.2f}" for e in errors)
+    log(f"{prefix} {label}: {'KEEP' if kept else 'DROP'} rms_xy={rms:.2f}px "
+        f"corners_px=[{corners}] inliers={count}/4")
+
+
+def _fit_views(X, B, samples, size, K, *, log=print, stage="initial"):
     """Fit the stationary square across viewpoints, masking independently occluded corner observations."""
     keep = np.ones((len(samples), 4), bool)
-    for ceiling in (float("inf"), 8.0, 5.0, 3.0, 2.5):
+    ceilings = (float("inf"), 8.0, 5.0, 3.0, 2.5)
+    required = max(8, len(samples) // 2)
+    for iteration, ceiling in enumerate(ceilings, 1):
         errors = _corner_errors(X, B, samples, size, K)
         typical = np.median(errors)
         deviation = np.median(np.abs(errors - typical))
-        valid = errors <= min(ceiling, max(1.5, typical + 3.0 * 1.4826 * deviation))
-        valid[valid.sum(axis=1) < 3] = False
-        if np.count_nonzero(valid.any(axis=1)) < max(8, len(samples) // 2):
-            raise CalibError("too few consistent tag views; clear the marker corners and repeat calibration")
+        threshold = min(ceiling, max(1.5, typical + 3.0 * 1.4826 * deviation))
+        valid = errors <= threshold
+        counts = valid.sum(axis=1)
+        valid[counts < 3] = False
+        kept = np.count_nonzero(valid.any(axis=1))
+        prefix = f"[fit {stage} {iteration}/{len(ceilings)}]"
+        for i, (sample, err, count) in enumerate(zip(samples, errors, counts), 1):
+            _log_view(log, prefix, sample.get("label", f"sample {i}"), err, count, count >= 3)
+        log(f"{prefix} kept={kept}/{len(samples)} required={required} threshold={threshold:.3f}px "
+            f"median={typical:.3f}px size={size * 1000:.1f}mm")
+        if kept < required:
+            raise CalibError(f"too few consistent tag views {prefix} ({kept}/{len(samples)}, need {required}); "
+                             "clear the marker corners and repeat calibration")
         keep = valid
         X, B, rms, _, _ = refine_handeye(X, B, [s["T_bf"] for s in samples], [s["corners"] for s in samples],
                                          size, K, corner_mask=keep)
@@ -436,6 +455,7 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
         ob["T_bf"] = ur.fk_flange(f.q)
         ob["q"] = f.q
         ob["kind"] = kind
+        ob["label"] = tag
         samples.append(ob)
         bk.show_debug(draw_tag(f.color, ob), 1.0)
         return True
@@ -500,7 +520,7 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
         raise CalibError(f"only {len(samples)} usable views - make sure the tag stays visible and the arm has room")
 
     K = samples[0]["K"]
-    X, B, rms, mask = _fit_views(X, B, samples, size, K)
+    X, B, rms, mask = _fit_views(X, B, samples, size, K, log=log)
 
     # --- is the tag really that big?  The arm's own motion is the ruler.
     size_given = size
@@ -519,7 +539,7 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
         for s_ in samples:
             s_["T_cam_tag"], s_["err"] = tag_pose(s_["corners"], size, K, None, s_.get("normal"))
             s_["size"] = size
-        X, B, rms, mask = _fit_views(X, B, samples, size, K)
+        X, B, rms, mask = _fit_views(X, B, samples, size, K, log=log, stage="rescaled")
     good, depth_pairs, devs = [], [], []
     for s, valid in zip(samples, mask):
         centre, raw = _tag_centres(s, valid, size)
@@ -566,13 +586,17 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
                     grab(f"spin {k}/6", "spin")
         sp, centres = [], []
         for s in samples[n0:]:
-            valid = _corner_errors(X, B, [s], size, K)[0] <= 2.5
+            errors = _corner_errors(X, B, [s], size, K)[0]
+            valid = errors <= 2.5
             centre, raw = _tag_centres(s, valid, size)
-            if valid.sum() >= 3 and centre is not None:
+            accepted = valid.sum() >= 3 and centre is not None
+            _log_view(log, "[spin]", s["label"], errors, valid.sum(), accepted)
+            if accepted:
                 sp.append(s)
                 centres.append(centre)
                 if raw is not None:
                     depth_pairs.append((np.linalg.norm(raw), np.linalg.norm(centre)))
+        log(f"[spin] kept={len(sp)}/{len(samples) - n0} threshold=2.500px")
         heads = {int(round(np.degrees(np.arctan2((s_["T_bf"] @ X)[:3, 0] @ e2, (s_["T_bf"] @ X)[:3, 0] @ e1)) / 90.0)) % 4 for s_ in sp}
         if len(sp) >= 3 and len(heads) >= 2:
             E, p_tag, before, after = spin_correction([s_["T_bf"] @ X for s_ in sp], centres)
