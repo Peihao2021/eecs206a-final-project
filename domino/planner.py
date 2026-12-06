@@ -139,6 +139,12 @@ def _shortcut(world: PlanningWorld, path, rng, iters=150, **kw):
     return out
 
 
+class JointPath(list):
+    """Waypoints of a collision-checked joint path plus the check they passed (``free(q) -> bool``),
+    so that later corner rounding can be verified against the same obstacles."""
+    free = None
+
+
 def plan_joint(world: PlanningWorld, q0, q1, seed: int = 0, **kw) -> list[np.ndarray]:
     """Collision-free joint path q0 -> q1 (list of waypoints).  Raises PlanError."""
     q0, q1 = np.asarray(q0, float), np.asarray(q1, float)
@@ -154,7 +160,9 @@ def plan_joint(world: PlanningWorld, q0, q1, seed: int = 0, **kw) -> list[np.nda
     for attempt in range(3):
         path = _rrt_connect(world, q0, q1, rng, **kw)
         if path is not None:
-            return _shortcut(world, path, rng, **kw)
+            out = JointPath(_shortcut(world, path, rng, **kw))
+            out.free = lambda q: world.free(q, **kw)
+            return out
     raise PlanError("RRT-Connect found no path")
 
 
@@ -225,7 +233,11 @@ def retime(path, vmax, amax, tcp_vmax: float | None = None, fk=None, dt: float =
         q = np.asarray(path[0], float)
         return Trajectory(np.array([0.0, dt]), np.array([q, q]), np.zeros((2, 6)), label)
     if smooth and len(path) > 2:
-        P = _smooth_corners(P)
+        Ps = _smooth_corners(P)
+        free = getattr(path, "free", None)
+        # rounding a corner of a planned polyline cuts towards the obstacle it went around: keep it only if still free
+        if free is None or all(free(q) for q in Ps):
+            P = Ps
     dP = np.diff(P, axis=0)
     ds = np.linalg.norm(dP, axis=1)
     keep = ds > 1e-10

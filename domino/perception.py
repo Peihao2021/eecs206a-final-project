@@ -216,79 +216,96 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
     yy, xx = np.mgrid[0:H, 0:W]
     k1 = max(int(round(0.001 / cell)), 1)
     k2 = max(int(round(0.002 / cell)), 1)
-    for orient in ("upright", "side", "flat"):
-        if orient not in orients:
-            continue
-        Hh = g.block_height(orient, dims)
-        long_e, short_e = g.block_footprint(orient, dims)
-        tol = min(pc["h_tol"], Hh * 0.48)
-        mask = ((np.abs(hmap - Hh) < tol) & (taken == 0)).astype(np.uint8)
+    max_rim = pc.get("max_rim", 0.004)
+    heights = {o: g.block_height(o, dims) for o in ("upright", "side", "flat") if o in orients}
+    tols = {o: min(pc["h_tol"], hgt * 0.48) for o, hgt in heights.items()}
+    # Resting orientations whose heights are too close to separate pixel by pixel (thick block: 25 mm on
+    # its side, 20 mm flat) share one height layer; the blob's median height and its footprint decide.
+    groups: list[list[str]] = []
+    for o in sorted(heights, key=lambda o_: -heights[o_]):
+        if groups and heights[groups[-1][-1]] - heights[o] < 2 * pc["h_tol"]:
+            groups[-1].append(o)
+        else:
+            groups.append([o])
+    for grp in groups:
+        mask = ((hmap > heights[grp[-1]] - tols[grp[-1]]) & (hmap < heights[grp[0]] + tols[grp[0]]) & (taken == 0)).astype(np.uint8)
         # bridge the holes a glossy / narrow top face gets in stereo depth, then drop the speckle
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((2 * k2 + 1, 2 * k2 + 1), np.uint8))
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2 * k1 + 1, 2 * k1 + 1), np.uint8))
         n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        A_exp = long_e * short_e / cell**2
+        A_min = min(float(np.prod(g.block_footprint(o, dims))) for o in grp) / cell**2
         for ci in range(1, n):
             area = stats[ci, cv2.CC_STAT_AREA]
-            if area < pc["min_fill"] * A_exp:
+            if area < pc["min_fill"] * A_min:
                 continue
             x_, y_, w_, h_ = (stats[ci, k] for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
             comp = np.zeros((H, W), bool)
             sub = lab[y_:y_ + h_, x_:x_ + w_] == ci
             comp[y_:y_ + h_, x_:x_ + w_] = sub
             pts = np.column_stack([xx[comp], yy[comp]]).astype(np.float64) * cell + [x0 + cell / 2, y0 + cell / 2]
-            c, yaw, le, se = _pca_rect(pts)
-            side = cv2.pointPolygonTest(roi_cv, (float(c[0]), float(c[1])), True)     # > 0 inside [m]
+            c0, yaw0, le, se = _pca_rect(pts)
+            side = cv2.pointPolygonTest(roi_cv, (float(c0[0]), float(c0[1])), True)     # > 0 inside [m]
             if side < 0:
-                if side > -0.03 and area > 0.6 * A_exp:
-                    info["warnings"].append(f"a block at ({c[0]:.3f}, {c[1]:.3f}) is just outside the area - it is ignored")
+                if side > -0.03 and area > 0.6 * A_min:
+                    info["warnings"].append(f"a block at ({c0[0]:.3f}, {c0[1]:.3f}) is just outside the area - it is ignored")
                 taken |= cv2.dilate(comp.astype(np.uint8), np.ones((9, 9), np.uint8))
                 continue
-
-            def reject(why: str, warn: str | None = None):
-                rejected.append({"orient": orient, "x": float(c[0]), "y": float(c[1]), "yaw": float(yaw),
-                                 "size_mm": [round(le * 1000, 1), round(se * 1000, 1)], "why": why})
-                if warn:
-                    info["warnings"].append(warn)
-
-            # stereo depth "fattens" foreground edges by a few pixels: accept a generous rim, but not two blocks
-            grow_l, grow_s = pc.get("max_rim", 0.004) * 2 + 0.002, pc.get("max_rim", 0.004) * 2 + 0.001
-            if le > long_e + grow_l or se > short_e + grow_s:
-                reject("merged" if area > 1.3 * A_exp else "too big",
-                       f"blob at ({c[0]:.3f}, {c[1]:.3f}) looks like {orient} blocks touching each other "
-                       f"({le * 1000:.0f} x {se * 1000:.0f} mm) - spread the blocks apart" if area > 1.3 * A_exp else None)
-                continue
-            # cut off by the edge of the camera image (or of the height map)?  Then the pose would be wrong.
-            ch, sh = np.cos(yaw), np.sin(yaw)
-            cor = np.array([[c[0] + a_ * ch * long_e / 2 - b_ * sh * short_e / 2, c[1] + a_ * sh * long_e / 2 + b_ * ch * short_e / 2,
-                             table.z_at(c) + Hh] for a_, b_ in ((1, 1), (-1, 1), (-1, -1), (1, -1))])
-            px = project(cor, T_base_cam, frame.K)
-            if (px[:, 0].min() < 3 or px[:, 1].min() < 3 or px[:, 0].max() > img_w - 4 or px[:, 1].max() > img_h - 4
-                    or x_ <= 0 or y_ <= 0 or x_ + w_ >= W or y_ + h_ >= H):
-                reject("cut off", f"a block at ({c[0]:.3f}, {c[1]:.3f}) is only partly visible - it is ignored")
-                continue
-            if le < 0.55 * long_e or se < 0.45 * short_e:
-                reject("too small")
-                continue
-            if area * cell**2 / max(le * se, 1e-9) < 0.55:               # a block top is a filled rectangle
-                reject("not solid")
-                continue
-            # pose: fit the outline of the known rectangle to the blob boundary
-            cnts, _ = cv2.findContours(sub.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-            bnd = np.concatenate([cn.reshape(-1, 2) for cn in cnts]).astype(np.float64)
-            bnd = (bnd + [x_, y_]) * cell + [x0 + cell / 2, y0 + cell / 2]
-            c2, yaw2, rim, rms = _fit_rect(bnd, c, yaw, long_e, short_e)
-            rim += cell / 2                                               # the contour runs through cell centres
-            if np.linalg.norm(c2 - c) < 0.004 and rms < 0.0025:
-                c, yaw = c2, yaw2
-                rims.append(rim)
-            elif rms > 0.004:
-                reject("odd shape")
-                continue
             hh = float(np.median(hmap[comp]))
-            score = float(np.clip(1.0 - abs(le - long_e) / long_e - abs(se - short_e) / short_e - abs(hh - Hh) / Hh, 0, 1))
-            T = g.block_pose_on(table.frame(c, yaw), orient, dims)      # stands perpendicular to the table
-            dets.append(Detection(orient, c, yaw, hh, (le, se), score, T))
+            bnd = None
+            det, first = None, None
+            for orient in sorted(grp, key=lambda o_: abs(hh - heights[o_])):       # nearest height first
+                Hh = heights[orient]
+                long_e, short_e = g.block_footprint(orient, dims)
+                A_exp = long_e * short_e / cell**2
+                c, yaw, why, warn, rim_ok = c0, yaw0, None, None, None
+                # cut off by the edge of the camera image (or of the height map)?  Then the pose would be wrong.
+                ch, sh = np.cos(yaw0), np.sin(yaw0)
+                cor = np.array([[c0[0] + a_ * ch * long_e / 2 - b_ * sh * short_e / 2, c0[1] + a_ * sh * long_e / 2 + b_ * ch * short_e / 2,
+                                 table.z_at(c0) + Hh] for a_, b_ in ((1, 1), (-1, 1), (-1, -1), (1, -1))])
+                px = project(cor, T_base_cam, frame.K)
+                # stereo depth "fattens" foreground edges by a few pixels: accept a generous rim, but not two blocks
+                if le > long_e + 2 * max_rim + 0.002 or se > short_e + 2 * max_rim + 0.001:
+                    why = "merged" if area > 1.3 * A_exp else "too big"
+                    if area > 1.3 * A_exp:
+                        warn = (f"blob at ({c0[0]:.3f}, {c0[1]:.3f}) looks like {orient} blocks touching each other "
+                                f"({le * 1000:.0f} x {se * 1000:.0f} mm) - spread the blocks apart")
+                elif (px[:, 0].min() < 3 or px[:, 1].min() < 3 or px[:, 0].max() > img_w - 4 or px[:, 1].max() > img_h - 4
+                        or x_ <= 0 or y_ <= 0 or x_ + w_ >= W or y_ + h_ >= H):
+                    why, warn = "cut off", f"a block at ({c0[0]:.3f}, {c0[1]:.3f}) is only partly visible - it is ignored"
+                elif le < 0.55 * long_e or se < 0.45 * short_e or area < pc["min_fill"] * A_exp:
+                    why = "too small"
+                elif area * cell**2 / max(le * se, 1e-9) < 0.55:               # a block top is a filled rectangle
+                    why = "not solid"
+                else:
+                    # pose: fit the outline of the known rectangle to the blob boundary
+                    if bnd is None:
+                        cnts, _ = cv2.findContours(sub.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                        bnd = np.concatenate([cn.reshape(-1, 2) for cn in cnts]).astype(np.float64)
+                        bnd = (bnd + [x_, y_]) * cell + [x0 + cell / 2, y0 + cell / 2]
+                    fits = [_fit_rect(bnd, c0, yaw0, long_e, short_e)]
+                    if long_e / short_e < 1.6:           # nearly square face: which side is the long one? try both
+                        fits.append(_fit_rect(bnd, c0, yaw0 + np.pi / 2, long_e, short_e))
+                    c2, yaw2, rim, rms = min(fits, key=lambda f_: f_[3])
+                    if np.linalg.norm(c2 - c0) < 0.004 and rms < 0.0025:
+                        c, yaw, rim_ok = c2, yaw2, rim + cell / 2          # the contour runs through cell centres
+                    elif rms > 0.004:
+                        why = "odd shape"
+                if why is None:
+                    score = float(np.clip(1.0 - abs(le - long_e) / long_e - abs(se - short_e) / short_e - abs(hh - Hh) / Hh, 0, 1))
+                    T = g.block_pose_on(table.frame(c, yaw), orient, dims)      # stands perpendicular to the table
+                    det = Detection(orient, c, yaw, hh, (le, se), score, T)
+                    if rim_ok is not None:
+                        rims.append(rim_ok)
+                    break
+                if first is None:
+                    first = (orient, why, warn)
+            if det is None:
+                rejected.append({"orient": first[0], "x": float(c0[0]), "y": float(c0[1]), "yaw": float(yaw0),
+                                 "size_mm": [round(le * 1000, 1), round(se * 1000, 1)], "why": first[1]})
+                if first[2]:
+                    info["warnings"].append(first[2])
+                continue
+            dets.append(det)
             # lower layers must not re-detect the skirt of this block
             grow = max(int(round(0.005 / cell)), 1)
             taken |= cv2.dilate(comp.astype(np.uint8), np.ones((2 * grow + 1, 2 * grow + 1), np.uint8))

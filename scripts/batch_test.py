@@ -70,7 +70,7 @@ def one(job):
             truth = cfg.copy(ov)
             if "tilt" in parts:
                 plane = simsetup.tilted_table(truth, r_tilt, r_dir)
-        supply = simsetup.random_supply(truth, 10, seed * 7 + 1, plane=plane)
+        supply = simsetup.random_supply(truth, truth["block"]["max_count"], seed * 7 + 1, plane=plane)
         sim = SimRobot(truth, supply, T_flange_cam=T_cam, table_plane=plane)
         log = []
         ex = Executor(cfg, sim, log=log.append)
@@ -104,7 +104,8 @@ if __name__ == "__main__":
     from domino import generator as Gn
     over = _parse(a.set)
     stress = None if a.stress is None else True if a.stress == "all" else a.stress.split(",")
-    jobs = [("preset", n, sd, stress, over) for n in Gn.PRESETS for sd in range(a.seeds)]
+    from domino.config import Config
+    jobs = [("preset", n, sd, stress, over) for n in Gn.presets(Config.load(calib=None, overrides=over)) for sd in range(a.seeds)]
     jobs += [("random", "random", 100 + k, stress, over) for k in range(a.random)]
     t0 = time.time()
     with ProcessPoolExecutor(a.workers) as pool:

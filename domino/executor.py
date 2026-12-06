@@ -73,12 +73,24 @@ class SupplyBlock:
     refined: bool = False         # pose comes from a close-up look (not only from the overview scan)
 
 
+# no collision checks: for the last millimetres of a move that is meant to end in contact
+FREE = dict(clearance=-1.0, finger_clearance=-1.0, held_clearance=-1.0, held_table=False)
+
+
 @dataclass
 class Action:
-    kind: str                     # 'traj' | 'grip' | 'note'
+    kind: str                     # 'traj' | 'touch' | 'grip' | 'note'
     traj: P.Trajectory | None = None
     closed: bool = False
     text: str = ""
+    # --- 'touch': a move watched by the wrist force sensor; it stops as soon as something is felt
+    force: float = 0.0            # contact threshold [N]
+    alt: P.Trajectory | None = None    # the open-loop move the rest of the plan starts from (None: same as traj)
+    on_hit: str = "ok"            # 'ok': go on from where the arm stopped | 'release': skip to the next gripper action
+    z_ref: float | None = None    # TCP height at which contact is expected (reported in the log)
+    miss: str = ""                # what to log if nothing was felt
+    backoff: float = 0.0          # lift this much after the contact
+    tcp_v: float | None = None    # TCP speed cap if the move has to be re-planned from where the arm really is
 
 
 @dataclass
@@ -117,6 +129,8 @@ class Executor:
         self.supply_dirty = False                  # set when a neighbour in the supply area may have been nudged
         self.refine_on = bool(cfg["perception"].get("refine_before_pick", True))
         self._refine_miss = 0
+        self._guard_on: bool | None = None         # wrist force available -> blocks are set down by feel
+        self.contacts: list[float] = []            # where the support was felt, relative to the expected height [m]
         self._pick_fc = 0.006
         self.T_base_build = cfg.T_base_build
         self.opening = self.open_w                 # believed finger gap (for collision checks)
@@ -155,13 +169,25 @@ class Executor:
         kw.update(over)
         return kw
 
-    def _traj(self, path, fine: bool = False, carry: bool = False, label: str = "") -> P.Trajectory:
-        tcp_v = None
+    def _tcp_v(self, fine: bool = False, carry: bool = False) -> float | None:
         if fine:
-            tcp_v = self.mo["tcp_speed_fine"] * float(np.clip(self.speed / 0.5, 0.4, 1.6))
-        elif carry:
-            tcp_v = self.mo["tcp_speed_carry"] * float(np.clip(self.speed / 0.5, 0.3, 2.0))
+            return self.mo["tcp_speed_fine"] * float(np.clip(self.speed / 0.5, 0.4, 1.6))
+        if carry:
+            return self.mo["tcp_speed_carry"] * float(np.clip(self.speed / 0.5, 0.3, 2.0))
+        return None
+
+    def _traj(self, path, fine: bool = False, carry: bool = False, label: str = "", tcp_v: float | None = None) -> P.Trajectory:
+        tcp_v = self._tcp_v(fine, carry) if tcp_v is None else tcp_v
         return P.retime(path, self.vmax, self.amax, tcp_vmax=tcp_v, fk=self.world.fk, label=label)
+
+    def _guard(self) -> bool:
+        """Is there a wrist force signal to set blocks down by feel?"""
+        if self._guard_on is None:
+            try:
+                self._guard_on = bool(self.mo.get("guarded_place", True)) and bool(self.bk.has_force())
+            except (RobotError, Stopped):
+                self._guard_on = False
+        return self._guard_on
 
     def _ik_free(self, T: np.ndarray, seed, **kw) -> np.ndarray:
         """Closest collision-free IK solution; raises PlanError with the reason."""
@@ -193,13 +219,61 @@ class Executor:
                 err = e
         raise err
 
+    def _from_here(self, tr: P.Trajectory, tcp_v: float | None) -> P.Trajectory:
+        """``tr`` re-planned as a straight TCP line from where the arm really is to the planned end pose
+        (after a contact the arm stands a few mm away from where the plan continues)."""
+        q = self.q()
+        if np.abs(q - tr.q[0]).max() < 1e-4:
+            return tr
+        path = P.plan_cartesian(self.world, q, self.world.fk(tr.q[-1]), step=0.002, **dict(FREE, opening=self.opening))
+        return P.retime(path, self.vmax, self.amax, tcp_vmax=self._tcp_v(fine=True) if tcp_v is None else tcp_v,
+                        fk=self.world.fk, label=tr.label)
+
+    def _nudge_up(self, dz: float):
+        q = self.q()
+        T = self.world.fk(q)
+        T[2, 3] += dz
+        path = P.plan_cartesian(self.world, q, T, step=0.0005, **dict(FREE, opening=self.opening))
+        tr = P.retime(path, self.vmax, self.amax, tcp_vmax=0.01, fk=self.world.fk, label="back off")
+        self.bk.execute(tr)
+        self.robot_time += tr.duration
+
     def run_actions(self, acts: list[Action]):
+        off = False              # the arm is not where the plan continues (a guarded move ended somewhere else)
+        skip = False             # something was felt well above the expected height: let go right there
         for a in acts:
             self.bk.check_stop()
-            if a.kind == "traj":
-                self.bk.execute(a.traj)
-                self.robot_time += a.traj.duration
+            if a.kind in ("traj", "touch"):
+                if skip:
+                    continue
+                guarded = a.kind == "touch" and self._guard()
+                tr = a.traj if (a.kind == "traj" or guarded or a.alt is None) else a.alt
+                if off:
+                    tr = self._from_here(tr, a.tcp_v)
+                    off = False
+                if not guarded:
+                    self.bk.execute(tr)
+                    self.robot_time += tr.duration
+                    continue
+                hit = self.bk.execute_guarded(tr, a.force)
+                self.robot_time += tr.duration
+                off = hit is not None or a.alt is not None
+                if hit is None:
+                    if a.miss:
+                        self.log("  " + a.miss)
+                    continue
+                if a.z_ref is not None:
+                    dz = float(self.world.fk(hit)[2, 3] - a.z_ref)
+                    self.contacts.append(dz)
+                    if abs(dz) > 0.0015:
+                        self.log(f"  felt the support {abs(dz) * 1000:.1f} mm {'above' if dz > 0 else 'below'} the expected height")
+                if a.on_hit == "release":
+                    skip = True
+                    self.log(f"  contact during '{tr.label}', well above the expected height - letting go here")
+                if a.backoff > 0:
+                    self._nudge_up(a.backoff)
             elif a.kind == "grip":
+                skip = False
                 self.bk.set_gripper(a.closed)
                 self.robot_time += self.cfg["gripper"]["toggle_time"]
             elif a.kind == "note":
@@ -505,9 +579,23 @@ class Executor:
             path, q_pre = self._transit(q0, T_pre, q_grasp, opening=self.open_w)
         acts.append(Action("note", text="pick"))
         acts.append(Action("traj", self._traj(path, label="to pre-grasp")))
-        with _stage("pick"):
-            path = P.plan_cartesian(w, q_pre, T_pick, **kw_pick)
-        acts.append(Action("traj", self._traj(path, fine=True, label="approach")))
+        guard = self._guard()
+        if guard and grasp.kind == "flat":
+            # the fingertips have to skim the table: feel for it instead of trusting the measured height
+            T_hi = T_pick.copy()
+            T_hi[:3, 3] += up * mo["place_search"]
+            with _stage("pick"):
+                path = P.plan_cartesian(w, q_pre, T_hi, **kw_pick)
+                nominal = P.plan_cartesian(w, path[-1], T_pick, step=0.001, **kw_pick)
+            acts.append(Action("traj", self._traj(path, fine=True, label="approach")))
+            # the last millimetres slowly; if the table is felt before the planned height: stop, lift 1 mm, grip there
+            acts.append(Action("touch", self._traj(nominal, tcp_v=mo["touch_speed"], label="feel for the table"),
+                               force=mo["place_force"], backoff=0.001))
+            path = nominal
+        else:
+            with _stage("pick"):
+                path = P.plan_cartesian(w, q_pre, T_pick, **kw_pick)
+            acts.append(Action("traj", self._traj(path, fine=True, label="approach")))
         acts.append(Action("grip", closed=True))
         q = path[-1]
         w.attach(i, grasp.T_tcp_block)
@@ -557,16 +645,36 @@ class Executor:
         with _stage("place"):
             path = P.plan_cartesian(w, q_hover, T_near, **dict(kw_place, held_clearance=0.0015))
         acts.append(Action("traj", self._traj(path, carry=True, label="lower")))
+        # With a wrist force signal the block is not released at a computed height: it is lowered slowly
+        # until the support is felt (searching +-place_search around the expected height), then let go.
+        T_pre = T_set.copy()
+        if guard and not sliding:
+            T_pre[:3, 3] += up * mo["place_search"]
         with _stage("place"):
-            path = P.plan_cartesian(w, path[-1], T_set, **kw_place)
-        acts.append(Action("traj", self._traj(path, fine=True, label="set down")))
+            path = P.plan_cartesian(w, path[-1], T_pre, **kw_place)
+        tr = self._traj(path, fine=True, label="set down")
+        # anything felt on this faster stretch means the support is much higher than believed: stop, let go
+        acts.append(Action("touch", tr, force=mo["place_force_fast"], on_hit="release") if guard else Action("traj", tr))
         if sliding:
             T_in = T_place.copy()
             T_in[:3, 3] += up * mo["slide_height"]
             path = P.plan_cartesian(w, path[-1], T_in, step=0.001, **kw_place)
             acts.append(Action("traj", self._traj(path, fine=True, label="slide in")))
-            path = P.plan_cartesian(w, path[-1], T_place, step=0.001, **kw_place)
-            acts.append(Action("traj", self._traj(path, fine=True, label="lower")))
+        q_above = path[-1]
+        if np.linalg.norm(w.fk(q_above)[:3, 3] - T_place[:3, 3]) > 1e-5:
+            with _stage("place"):
+                path = P.plan_cartesian(w, q_above, T_place, step=0.001, **kw_place)
+        lower = self._traj(path, fine=True, label="lower") if path[-1] is not q_above else None
+        if guard:
+            T_low = T_place.copy()
+            T_low[:3, 3] -= up * (mo["place_drop"] + mo["place_search"])
+            search = P.plan_cartesian(w, q_above, T_low, step=0.001, **dict(FREE, opening=grasp.width))
+            acts.append(Action("touch", self._traj(search, tcp_v=mo["touch_speed"], label="touch down"), force=mo["place_force"],
+                               alt=lower, z_ref=float(T_place[2, 3] - mo["place_drop"]),
+                               miss=f"nothing felt within {mo['place_search'] * 1000:.0f} mm below the expected height - "
+                                    f"let go there (the measured heights are off: redo the touch-off)"))
+        elif lower is not None:
+            acts.append(Action("traj", lower))
         acts.append(Action("grip", closed=False))
         q = path[-1]
         w.detach(T_target)
@@ -950,6 +1058,8 @@ class Executor:
         try:
             self.bk.set_gripper(False)
             self.opening = self.open_w
+            self.log("wrist force signal found: every block is lowered until its support is felt, then released" if self._guard()
+                     else f"no wrist force signal: blocks are released {self.mo['place_drop'] * 1000:.1f} mm above the expected height")
             self.emit(type="stage", stage="scan")
             self.scan(need=n)
             self.emit(type="stage", stage="plan")
@@ -988,6 +1098,10 @@ class Executor:
             if final_verify:
                 self.note("Verifying the structure", "wrist depth vs. expected height map")
                 rep.verify = self.verify(structure)
+            if self.contacts:
+                c = np.array(self.contacts) * 1000
+                self.log(f"supports were felt {np.median(c):+.1f} mm from the expected height "
+                         f"(median of {len(c)}, range {c.min():+.1f} .. {c.max():+.1f} mm)")
             self.note("Done", f"{n} blocks placed")
             self.go_home()
             rep.ok = True

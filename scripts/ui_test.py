@@ -63,7 +63,7 @@ async def main():
         await pg.click("#viewBar button[data-view=iso]")
         await pg.wait_for_timeout(300)
         await pg.screenshot(path=f"{OUT}/ui_2_random.png")
-        await pg.click("#presets button:nth-child(7)")
+        await pg.click("#presets button:last-child")
         await pg.wait_for_timeout(1200)
         await pg.screenshot(path=f"{OUT}/ui_3_temple.png")
         print(f"initial labels {n0}; after manual build {n1}: {v1[:70]}")

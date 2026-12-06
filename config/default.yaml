@@ -4,13 +4,16 @@
 # `gripper`, `camera`, `workspace` entries below, so you normally never edit this file by hand.
 # ---------------------------------------------------------------------------------------------
 
-block:
-  L: 0.050            # measured from assets/domino.stl  (50 x 25 x 10 mm)
-  W: 0.025
-  T: 0.010
-  mass: 0.011         # 11 g (weighed) PLA
+# Which blocks are on the table.  Switch in the web UI (Design tab) - the choice is stored in
+# config/local.yaml - or set the environment variable DOMINO_BLOCKS=thin|thick.
+block_set: thick
+block_sets:
+  thin:                 # assets/domino.stl, white PLA
+    {L: 0.050, W: 0.025, T: 0.010, mass: 0.011, max_count: 10, color: [0.96, 0.96, 0.94]}
+  thick:                # assets/thick_domino.stl, dark grey PLA
+    {L: 0.050, W: 0.025, T: 0.020, mass: 0.022, max_count: 5, color: [0.40, 0.41, 0.44]}
+block:                  # (the selected set is merged in here; anything written here overrides it)
   friction: 0.40
-  max_count: 10       # how many physical blocks we own
 
 design:
   tolerance_mm: 2.5   # a structure must survive every block being misplaced by this much (physics check)
@@ -91,7 +94,12 @@ motion:
   side_tilts_deg: [25, 35, 18, 45]
   side_heights: [0.034, 0.030, 0.038]
   flat_tip_clearance: 0.0025   # fingertip height above the surface when pinching a flat block
-  place_drop: 0.0010           # release this far above the support
+  place_drop: 0.0010           # release this far above the support (only used without a wrist force signal)
+  guarded_place: false         # true: with a wrist force signal, lower the block until the support is FELT, then let go
+  place_search: 0.004          # ... feeling for it from this far above to this far below the expected height
+  place_force: 6.0             # N, contact threshold during the slow search (8 mm/s)
+  place_force_fast: 15.0       # N, anything felt earlier on the way down: stop and let go right there
+  touch_speed: 0.008           # m/s during the search
   touch_gap: 0.0020            # gap left to a neighbour the design says is touching (absorbs placement error)
   slide_height: 0.0025         # slide towards a touching neighbour this far above the support, then lower
   knock_mode: auto             # auto | inplace | staging  (where upright blocks get knocked over)

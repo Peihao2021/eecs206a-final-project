@@ -124,13 +124,37 @@ def _fingerprint(s: Structure) -> str:
 def api_config():
     cfg = ST.cfg
     out = cfg.public()
-    out["presets"] = [{"id": k, "title": v["title"], "count": len(v["blocks"])} for k, v in Gn.PRESETS.items()]
+    out["presets"] = [{"id": k, "title": v["title"], "count": len(v["blocks"])} for k, v in Gn.presets(cfg).items()]
+    out["block_set_locked"] = bool(os.environ.get("DOMINO_BLOCKS"))
     out["gl"] = os.environ.get("MUJOCO_GL", "")
     out["ros"] = ros_available()
     out["llm"] = bool(ST.llm_key or Gn.llm_available())
     out["robot_name"] = robot_name()
     out["connected"] = ST.robot is not None
     return out
+
+
+@app.post("/api/blockset")
+def api_blockset(data: dict = Body(...)):
+    """Switch between the thin and the thick blocks (stored in config/local.yaml)."""
+    if ST.jobs.busy():
+        _bad(f"'{ST.jobs.current.title}' is running - wait or press Stop", 409)
+    name = data.get("name")
+    if name not in (ST.cfg.d.get("block_sets") or {}):
+        _bad("unknown block set")
+    if os.environ.get("DOMINO_BLOCKS"):
+        _bad("the block set is fixed by the environment variable DOMINO_BLOCKS")
+    import yaml
+    from .config import CONFIG_DIR
+    f = CONFIG_DIR / "local.yaml"
+    loc = (yaml.safe_load(f.read_text()) or {}) if f.exists() else {}
+    loc["block_set"] = name
+    f.write_text(yaml.safe_dump(loc, sort_keys=False))
+    ST.reload()
+    ST.scan = None
+    ST.last_sim_ok = None
+    _rlog(f"[blocks] now using the '{name}' blocks {(ST.cfg.dims * 1000).round(1).tolist()} mm, at most {ST.cfg['block']['max_count']}")
+    return api_config()
 
 
 @app.get("/api/preset/{name}")

@@ -120,8 +120,9 @@ class SimRobot(RobotBackend):
     def has_force(self) -> bool:
         return True
 
-    def tool_force(self) -> float:
-        """Total contact force [N] on the gripper (what the UR wrist F/T sensor would feel)."""
+    def tool_force_vec(self) -> np.ndarray:
+        """Net contact force [N] on the gripper (what the UR wrist F/T sensor would feel, minus the tool weight).
+        The two finger forces on a held block cancel; what remains is what the block / fingers push against."""
         m, d, mj = self.m, self.d, self.mj
         tot = np.zeros(3)
         f6 = np.zeros(6)
@@ -133,11 +134,15 @@ class SimRobot(RobotBackend):
                 continue
             mj.mj_contactForce(m, d, ci, f6)                    # force of geom1 on geom2, contact frame
             tot += (-1.0 if on1 else 1.0) * (c.frame.reshape(3, 3).T @ f6[:3])
-        return float(np.linalg.norm(tot))
+        return tot
+
+    def tool_force(self) -> float:
+        return float(np.linalg.norm(self.tool_force_vec()))
 
     def execute_guarded(self, traj, force: float = 8.0) -> np.ndarray | None:
         n = int(np.ceil(traj.duration / self.dt))
-        hit = None
+        f0 = self.tool_force_vec()
+        hit, over = None, 0
         for k in range(n + 1):
             if (k & 31) == 0:
                 self.check_stop()
@@ -145,7 +150,8 @@ class SimRobot(RobotBackend):
             self.d.ctrl[self.sc.act_pos] = q + self.q_offset
             self.d.ctrl[self.sc.act_vel] = qd
             self._step()
-            if self.tool_force() > force:
+            over = over + 1 if np.linalg.norm(self.tool_force_vec() - f0) > force else 0
+            if over >= 2:
                 hit = self.get_q()
                 break
         self.q_cmd = self.get_q() if hit is not None else traj.q[-1].copy()

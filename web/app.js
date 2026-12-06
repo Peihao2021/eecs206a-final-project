@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+let BLOCK_COLOR = 0xf2efe6;      // set from the block set in use (white thin / dark grey thick)
 import { OrbitControls } from './vendor/OrbitControls.js';
 
 const $ = (s) => document.querySelector(s);
@@ -168,7 +169,7 @@ function buildPlate() {
 const blockGroup = new THREE.Group();
 scene.add(blockGroup);
 const MAT = {
-  block: () => new THREE.MeshStandardMaterial({ color: 0xf2efe6, roughness: 0.55, metalness: 0.0 }),
+  block: () => new THREE.MeshStandardMaterial({ color: BLOCK_COLOR, roughness: 0.55, metalness: 0.0 }),
   edge: new THREE.LineBasicMaterial({ color: 0x4b5563 }),
   edgeSel: new THREE.LineBasicMaterial({ color: 0x4f9cf9 }),
 };
@@ -212,7 +213,7 @@ function paintBlocks(hover = null) {
   for (const m of blockGroup.children) {
     const id = m.userData.id;
     const sel = id === S.sel, isBad = bad.has(id), hov = id === hover;
-    m.material.color.set(isBad ? 0xf7b0b3 : 0xf2efe6);
+    m.material.color.set(isBad ? 0xf7b0b3 : BLOCK_COLOR);
     m.material.emissive.set(hov ? 0x2d6fd0 : sel ? 0x173a6b : 0x000000);
     m.children[0].material = sel || hov ? MAT.edgeSel : MAT.edge;
     m.material.opacity = (S.drag && S.drag.moved && S.drag.id === id) ? 0.25 : 1;
@@ -765,6 +766,20 @@ setInterval(() => { if (S.tab === 'robot' && S.connected && S.jobState !== 'runn
     CFG = await api('/api/config');
   } catch (e) { toast('Cannot reach the server.', true, 10000); return; }
   DIM = CFG.block_mm; PLATE = CFG.build_size_mm;
+  if (CFG.block_color) BLOCK_COLOR = new THREE.Color().setRGB(...CFG.block_color.map((v) => Math.min(1, v * 1.25))).getHex();
+  const sw = $('#blockSet');
+  for (const [name, b] of Object.entries(CFG.block_sets || {})) {
+    const btn = document.createElement('button');
+    btn.textContent = `${name} ${b.mm.join('×')} (${b.max})`;
+    btn.title = `Use the ${name} blocks: ${b.mm.join(' × ')} mm, at most ${b.max}`;
+    if (name === CFG.block_set) btn.classList.add('on');
+    btn.disabled = !!CFG.block_set_locked;
+    btn.addEventListener('click', async () => {
+      if (name === CFG.block_set) return;
+      try { await api('/api/blockset', { name }); window.location.reload(); } catch (e) { toast(e.message, true, 8000); }
+    });
+    sw.appendChild(btn);
+  }
   buildPlate();
   resize();
   frame();

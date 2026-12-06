@@ -56,6 +56,8 @@ class Config:
         local = CONFIG_DIR / "local.yaml"
         if local.exists():
             _deep_update(data, yaml.safe_load(local.read_text()) or {})
+        if os.environ.get("DOMINO_BLOCKS"):
+            data["block_set"] = os.environ["DOMINO_BLOCKS"].strip()
         name = None
         if calib:
             name = robot_name() if calib == "auto" else calib
@@ -63,6 +65,11 @@ class Config:
             data["_calibration"] = cls.calibration_status(name)
         if overrides:
             _deep_update(data, copy.deepcopy(overrides))
+        # the block set in use (thin / thick) fills in `block`
+        sets = data.get("block_sets") or {}
+        if data.get("block_set") not in sets:
+            raise ValueError(f"unknown block_set '{data.get('block_set')}' (available: {', '.join(sets)})")
+        data["block"] = {**sets[data["block_set"]], **(data.get("block") or {})}
         return cls(data, name)
 
     @staticmethod
@@ -193,6 +200,10 @@ class Config:
         d = self.d
         return {
             "block_mm": [round(v * 1000, 3) for v in self.dims],
+            "block_set": d.get("block_set"),
+            "block_sets": {k: {"mm": [round(v[x] * 1000, 1) for x in ("L", "W", "T")], "max": v["max_count"]}
+                           for k, v in (d.get("block_sets") or {}).items()},
+            "block_color": d["block"].get("color"),
             "max_blocks": d["block"]["max_count"],
             "build_size_mm": [round(v * 1000) for v in d["workspace"]["build"]["size"]],
             "gripper": d["gripper"],

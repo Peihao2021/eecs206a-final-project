@@ -69,7 +69,7 @@ class FakeLab(Node):
         self.T_cam = T_cam
         plane = simsetup.tilted_table(cfg, args.tilt, 1.1) if args.tilt > 0 else None
         self.plane = plane
-        supply = simsetup.random_supply(cfg, args.blocks, args.seed, plane=plane)
+        supply = simsetup.random_supply(cfg, args.blocks or cfg["block"]["max_count"], args.seed, plane=plane)
         tag = {"id": 0, "size": args.tag_size, "xy": [0.50, 0.0], "yaw": 0.3, "dictionary": "DICT_4X4_250"}
         self.sim = SimRobot(cfg, supply, T_flange_cam=T_cam, tag=tag, table_plane=plane)
         if args.depth_scale != 1.0:
@@ -277,7 +277,7 @@ class FakeLab(Node):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rate", type=float, default=4.0, help="simulated seconds per wall-clock second")
-    ap.add_argument("--blocks", type=int, default=10)
+    ap.add_argument("--blocks", type=int, default=None, help="blocks on the table (default: all of the block set)")
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--table-z", type=float, default=-0.007)
     ap.add_argument("--gripper-extra", type=float, default=0.004)

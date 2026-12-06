@@ -265,7 +265,7 @@ def build(cfg: Config, n_blocks: int = 10, mode: str = "sim", T_flange_cam: np.n
         b = w.add_body(name=f"block_{i}", pos=[3.0 + 0.12 * i, 3.0, 0.5])
         b.add_freejoint(name=f"block_{i}_j")
         b.add_geom(name=f"block_{i}_geom", type=G.mjGEOM_BOX, size=dims / 2, mass=cfg["block"]["mass"],
-                   rgba=[0.96, 0.96, 0.94, 1], friction=[mu, 0.004, 0.0001], condim=4,
+                   rgba=[*cfg["block"].get("color", [0.96, 0.96, 0.94]), 1], friction=[mu, 0.004, 0.0001], condim=4,
                    solref=[0.003, 1], solimp=[0.95, 0.995, 0.0005, 0.5, 2], contype=1, conaffinity=1,
                    group=2 if physics else 0)
 

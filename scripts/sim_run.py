@@ -31,18 +31,19 @@ if __name__ == "__main__":
     ap.add_argument("--json", default=None, help="structure json file instead of a preset")
     ap.add_argument("--video", default=None)
     ap.add_argument("--seed", type=int, default=7)
-    ap.add_argument("--blocks", type=int, default=10)
+    ap.add_argument("--blocks", type=int, default=None, help="supply blocks (default: all of the block set)")
+    ap.add_argument("--block-set", default=None, help="thin | thick (default: config)")
     ap.add_argument("--speed", type=float, default=None)
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
-    cfg = Config.load(calib=None)
+    cfg = Config.load(calib=None, overrides={"block_set": args.block_set} if args.block_set else None)
     dm = cfg.dims * 1000
     if args.json:
         s = St.Structure.from_json(json.loads(Path(args.json).read_text()))
     else:
         from domino import generator as Gn
         s = Gn.preset(args.preset, cfg) if args.preset in Gn.PRESETS else St.make(SPECS[args.preset], dm, args.preset)
-    supply = simsetup.random_supply(cfg, args.blocks, args.seed)
+    supply = simsetup.random_supply(cfg, args.blocks or cfg["block"]["max_count"], args.seed)
     video = VideoSink(Path(args.video), cfg["sim"]["video_fps"]) if args.video else None
     t0 = time.time()
     sim = SimRobot(cfg, supply, video=video)

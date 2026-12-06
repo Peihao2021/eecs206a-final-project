@@ -9,7 +9,7 @@ EECS 106A/206A Final Project。网页上拖拽（或随机 / Agent 生成）一�
               腕部 RGB-D 扫描 → 高度图检测积木 → 选料 → 近距离复看 → 顶抓 / 侧抓翻转 / 推倒再抓 → 放置 → 复检
 ```
 
-积木尺寸来自 `assets/domino.stl`：**50 × 25 × 10 mm**，11 g，最多 10 块。夹爪是 Hand-E（标准铝手指，尺寸取自厂家图纸：法兰到指尖 146 mm，行程 50 mm，手指厚 8.2 mm、宽 24 mm），只用实验室提供的 `/toggle_gripper` 开/合。
+两种积木，在网页 **1 Design** 页最上方的开关切换（选择保存在 `config/local.yaml`）：**thick** 50 × 25 × 20 mm 深灰色、最多 5 块（`assets/thick_domino.stl`，默认）；**thin** 50 × 25 × 10 mm 白色、最多 10 块（`assets/domino.stl`）。夹爪是 Hand-E（标准铝手指，尺寸取自厂家图纸：法兰到指尖 146 mm，行程 50 mm，手指厚 8.2 mm、宽 24 mm），只用实验室提供的 `/toggle_gripper` 开/合。
 
 ---
 

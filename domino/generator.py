@@ -40,6 +40,25 @@ PRESETS: dict[str, dict] = {
 }
 
 
+# small structures for the thick blocks (50 x 25 x 20 mm, only 5 of them)
+PRESETS.update({
+    "pyramid5": {"title": "Pyramid", "only": "thick", "blocks": [("flat", 0, -50, 0), ("flat", 0, 0, 0), ("flat", 0, 50, 0),
+                                                                ("flat", 0, -25, 0), ("flat", 0, 25, 0)]},
+    "double_bridge3": {"title": "Double bridge", "only": "thick",
+                       "blocks": [("upright", 90, -40, 0), ("upright", 90, 0, 0), ("upright", 90, 40, 0),
+                                  ("flat", 0, -25, 0), ("flat", 0, 25, 0)]},
+    "arch": {"title": "Arch with post", "only": "thick", "blocks": [("upright", 90, -20, 0), ("upright", 90, 20, 0),
+                                                                   ("flat", 0, 0, 0), ("upright", 90, 0, 0)]},
+    "steps": {"title": "Steps", "only": "thick", "blocks": [("flat", 0, -25, 0), ("flat", 0, 25, 0), ("flat", 0, 25, 0)]},
+})
+
+
+def presets(cfg: Config) -> dict[str, dict]:
+    """The presets that can be built with the block set in use."""
+    sel, n = cfg.d.get("block_set"), cfg["block"]["max_count"]
+    return {k: v for k, v in PRESETS.items() if len(v["blocks"]) <= n and v.get("only", sel) == sel}
+
+
 def preset(name: str, cfg: Config) -> St.Structure:
     p = PRESETS[name]
     s = St.make(p["blocks"], cfg.dims * 1000, p["title"])
@@ -99,7 +118,7 @@ def random_structure(cfg: Config, n: int | None = None, seed: int | None = None,
     nmax = cfg["block"]["max_count"]
     best = None
     for attempt in range(tries):
-        target = int(n) if n else int(rng.integers(5, nmax + 1))
+        target = int(n) if n else int(rng.integers(min(5, max(3, nmax - 2)), nmax + 1))
         target = min(target, nmax)
         symmetric = rng.random() < 0.6
         s = St.Structure(name="Random")
