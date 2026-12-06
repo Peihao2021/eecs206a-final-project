@@ -21,7 +21,7 @@ from .config import Config
 COLORS = {"upright": (255, 90, 60), "side": (60, 200, 90), "flat": (70, 140, 255)}   # RGB
 
 
-@dataclass
+@dataclass(eq=False)
 class Detection:
     orient: str
     xy: np.ndarray                 # centre on the table, base_link
@@ -407,6 +407,14 @@ def measure_structure(frame, T_base_cam: np.ndarray, cfg: Config, T_base_build: 
         upd = hi[2] > reg
         reg[upd] = hi[2]
         owner[ya:yb, xa:xb][upd] = bi
+    # Heights are judged against the table as it appears in this very image (bare table around the
+    # structure), so a few mm of depth bias between two camera poses cannot fake a wrong placement.
+    bare = seen & (cv2.dilate((owner >= 0).astype(np.uint8), np.ones((31, 31), np.uint8)) == 0)
+    z0 = float(np.median(hmap[bare])) if bare.sum() > 400 else 0.0
+    if abs(z0) > 15.0:
+        z0 = 0.0
+    out["table_mm"] = z0
+    tol = 5.0
     ok_all = True
     for bi, (lo, hi) in enumerate(blocks_mm):
         m = (owner == bi)
@@ -415,9 +423,14 @@ def measure_structure(frame, T_base_cam: np.ndarray, cfg: Config, T_base_build: 
         if vis.sum() < 12:
             out["blocks"].append({"index": bi, "visible": False})
             continue
-        err = hmap[vis] - hi[2]
-        good = float((np.abs(err) < 4.0).mean())
-        res = {"index": bi, "visible": True, "match": good, "dz_mm": float(np.median(err))}
+        err = hmap[vis] - z0 - hi[2]
+        good = float((np.abs(err) < tol).mean())
+        # is there a surface of that height at all, even if not exactly there (block shifted)?
+        foot = np.zeros((H, W), np.uint8)
+        foot[int(round(lo[1] + H / 2)):int(round(hi[1] + H / 2)), int(round(lo[0] + W / 2)):int(round(hi[0] + W / 2))] = 1
+        grown = (cv2.dilate(foot, np.ones((25, 25), np.uint8)) > 0) & seen
+        near = float(min((np.abs(hmap[grown] - z0 - hi[2]) < tol).sum() / max(int(foot.sum()), 1), 1.0))
+        res = {"index": bi, "visible": True, "match": good, "near": near, "dz_mm": float(np.median(err))}
         out["blocks"].append(res)
         if good < 0.55:
             ok_all = False

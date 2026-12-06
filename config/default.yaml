@@ -103,6 +103,11 @@ motion:
   touch_speed: 0.008           # m/s during the search
   touch_gap: 0.0020            # gap left to a neighbour the design says is touching (absorbs placement error)
   slide_height: 0.0025         # slide towards a touching neighbour this far above the support, then lower
+  step_retries: 2              # a step that went wrong is tried again this often (after looking at the tables again)
+  check_tol: 0.005             # after a placement the block may be this far off [m] ...
+  check_tol_deg: 12.0          # ... and turned this much before it is picked up and placed again
+  learn_release: true          # learn the offset blocks get when the fingers let go, and aim against it
+  gripper_feedback: true       # use the gripper's own object detection if it can be reached
   knock_mode: auto             # auto | inplace | staging  (where upright blocks get knocked over)
   push_height: 0.040
   push_standoff: 0.012

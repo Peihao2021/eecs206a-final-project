@@ -62,6 +62,10 @@ class RobotBackend:
         Returns the joint positions at the moment of contact, or None if the motion finished freely."""
         raise RobotError("this robot has no force signal - use the manual jog instead")
 
+    def holding(self) -> bool | None:
+        """Is there an object between the closed fingers?  None = the gripper gives no feedback."""
+        return None
+
     # --- gripper (open / close only, like the lab's /toggle_gripper)
     def set_gripper(self, closed: bool) -> None:
         raise NotImplementedError

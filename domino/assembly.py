@@ -116,7 +116,8 @@ def _place_class(gw: GripperWorld, cfg: Config, grasp: G.Grasp, T: np.ndarray, s
 
 
 def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = None,
-                  T_base_build: np.ndarray | None = None, max_options: int = 10) -> list[Step]:
+                  T_base_build: np.ndarray | None = None, max_options: int = 10, placed=()) -> list[Step]:
+    """Build order for the blocks that are not in ``placed`` yet (those already stand in the build area)."""
     dims_mm = cfg.dims * 1000
     rep = structure.validate(dims_mm, cfg["block"]["max_count"], np.array(cfg["workspace"]["build"]["size"]) * 1000)
     if not rep["ok"]:
@@ -245,9 +246,13 @@ def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = N
     best = {"mask": 0, "count": -1}
     masks: dict[int, int] = {}
 
+    mask0 = 0
+    for i in placed:
+        mask0 |= 1 << int(i)
+
     def dfs(mask: int, order: list) -> list | None:
-        if len(order) == n:
-            m = 0
+        if len(order) == n - bin(mask0).count("1"):
+            m = mask0
             for i, _ in order:
                 masks[i] = m
                 m |= 1 << i
@@ -268,7 +273,7 @@ def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = N
         dead.add(mask)
         return None
 
-    order = dfs(0, [])
+    order = dfs(mask0, [])
     if order is None:
         stuck = [i for i in range(n) if not (best["mask"] >> i) & 1]
         details = [{"block": i, "code": "unreachable", "msg": reason.get(i, f"block {i} cannot be placed")}

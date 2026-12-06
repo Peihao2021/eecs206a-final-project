@@ -162,6 +162,8 @@ class RosRobot(RobotBackend):
         self.vmax = np.array(cfg["robot"]["vmax"]) * cfg["real"]["max_speed"] * 1.15
         self._exec_lock = threading.Lock()
         self.rec = None                    # recorder.Recorder: saves every captured frame of the session
+        self._grip_sock = None             # the gripper's own socket interface on the robot controller (if reachable)
+        self._grip_fb: bool | None = None  # None = not probed yet
 
     # ------------------------------------------------------------------ plumbing
     def req(self, op: str, timeout: float = 5.0, **params) -> tuple[dict, list]:
@@ -261,6 +263,42 @@ class RosRobot(RobotBackend):
     def set_gripper(self, closed: bool) -> None:
         if closed != self.gripper_closed:
             self.toggle_gripper()
+
+    def _gripper_get(self, var: str) -> int | None:
+        """Read one variable (POS, OBJ, ...) from the Hand-E's socket interface on the UR controller
+        (port 63352, plain text 'GET POS' -> 'POS 153').  Read-only; None if it cannot be reached."""
+        import socket
+        host = os.environ.get("EE106_UR_ROBOT_IP") or self.cfg["real"].get("robot_ip")
+        if not host:
+            return None
+        try:
+            if self._grip_sock is None:
+                self._grip_sock = socket.create_connection((host, int(self.cfg["real"].get("gripper_port", 63352))), timeout=0.6)
+                self._grip_sock.settimeout(0.6)
+            self._grip_sock.sendall(f"GET {var}\n".encode())
+            ans = self._grip_sock.recv(64).decode(errors="ignore").split()
+            return int(ans[1]) if len(ans) >= 2 and ans[0] == var else None
+        except (OSError, ValueError):
+            try:
+                if self._grip_sock is not None:
+                    self._grip_sock.close()
+            except OSError:
+                pass
+            self._grip_sock = None
+            return None
+
+    def holding(self) -> bool | None:
+        """Is there an object between the closed fingers?  Uses the gripper's finger position
+        (255 = fully closed on nothing).  None if the gripper cannot be asked."""
+        if self._grip_fb is None:
+            self._grip_fb = self._gripper_get("POS") is not None
+        if not self._grip_fb:
+            return None
+        time.sleep(0.15)
+        pos = self._gripper_get("POS")
+        if pos is None:
+            return None
+        return bool(self.gripper_closed and pos < int(self.cfg["real"].get("gripper_empty_pos", 240)))
 
     # ------------------------------------------------------------------ camera
     def _frame(self, after: float, depth: bool, wait: float) -> Frame:

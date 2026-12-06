@@ -515,7 +515,7 @@ async function startSim(twin = false) {
     S.simVideo = null;
     $('#simResult').innerHTML = ''; $('#simSteps').innerHTML = ''; $('#toRobotBtn').classList.add('hidden');
     await api('/api/sim/start', { structure: structure(), speed: +$('#simSpeed').value / 100, seed: +$('#simSeed').value,
-      blocks: +$('#simBlocks').value, source: twin || $('#simTwin').checked ? 'scan' : 'random', guard: $('#simGuard').checked });
+      blocks: +$('#simBlocks').value, source: twin || $('#simTwin').checked ? 'scan' : 'random', guard: $('#simGuard').checked, verify: twin && $('#realVerify').checked });
     S.jobKind = 'sim'; S.jobState = 'running';
     $('#simStream').src = `/api/stream/sim?t=${Date.now()}`;
     updateView();
@@ -688,7 +688,7 @@ function renderStatus(st) {
 $('#connectBtn').addEventListener('click', async () => {
   const b = $('#connectBtn'); b.disabled = true; b.textContent = 'Connecting…';
   const r = await act('/api/real/connect', {});
-  if (r) { $('#camStream').src = `/api/stream/camera?t=${Date.now()}`; if (r.fk_check_mm !== null && r.fk_check_mm !== undefined) { logLine(`kinematics check vs TF (base_link → wrist_3_link): ${r.fk_check_mm.toFixed(2)} mm`, r.fk_check_mm < 3 ? 'g' : 'e'); if (r.fk_check_mm > 6) toast(`Kinematic model is off by ${r.fk_check_mm.toFixed(1)} mm vs the robot TF — motions are blocked. See README.`, true, 12000); } else logLine('kinematics check skipped (TF base_link → wrist_3_link not available)'); }
+  if (r) { $('#camStream').src = `/api/stream/camera?t=${Date.now()}`; if (r.fk_check_mm !== null && r.fk_check_mm !== undefined) { logLine(`kinematics check vs TF (base_link → wrist_3_link): ${r.fk_check_mm.toFixed(2)} mm`, r.fk_check_mm < 3 ? 'g' : 'e'); logLine(`gripper feedback (is something between the fingers?): ${r.gripper_feedback ? 'available' : 'not available - the camera check after every placement is used instead'}`); if (r.fk_check_mm > 6) toast(`Kinematic model is off by ${r.fk_check_mm.toFixed(1)} mm vs the robot TF — motions are blocked. See README.`, true, 12000); } else logLine('kinematics check skipped (TF base_link → wrist_3_link not available)'); }
   b.disabled = false; refreshStatus();
 });
 $('#gripToggle').addEventListener('click', () => act('/api/real/gripper', { action: 'toggle' }));

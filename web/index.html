@@ -190,7 +190,7 @@
         <div class="row"><button id="scanBtn">① Scan the table</button><span id="scanInfo" class="muted small"></span></div>
         <div class="row"><button id="twinBtn">② Simulate with the scanned blocks</button></div>
         <label>Robot speed <span id="realSpeedLbl">30%</span><input type="range" id="realSpeed" min="10" max="60" step="5" value="30"></label>
-        <label class="check"><input type="checkbox" id="realVerify"> re-scan and verify after every block (slower)</label>
+        <label class="check" title="After every block the camera looks at the build area. The log says how far the block is from its target; a block that moved, fell over or is missing is picked up and placed again."><input type="checkbox" id="realVerify" checked> check every block after placing it and put it right if needed</label>
         <label class="check" title="Lowers each block slowly until the wrist force sensor feels the support, lifts 0.7 mm and lets go. Unchecked: lets go 1 mm above the expected height."><input type="checkbox" id="realGuard"> set blocks down by feel (wrist force sensor) — use it once ② Auto touch has worked</label>
         <button id="execBtn" class="go big">③ EXECUTE ON THE ROBOT</button>
         <ol id="realSteps" class="plan"></ol>

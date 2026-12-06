@@ -277,6 +277,7 @@ def api_sim_start(data: dict = Body(...)):
             ex.set_speed(speed)
             if data.get("guard") is not None:                 # set blocks down by feel (wrist force)?
                 ex.mo = dict(ex.mo, guarded_place=bool(data["guard"]))
+            ex.verify_each = bool(data.get("verify", False))
             rep = ex.run(s)
             targets = A.target_poses(s, ex.cfg, ex.T_base_build)
             if rep.ok:
@@ -462,7 +463,14 @@ def api_real_connect():
         out["fk_check_mm"] = ST.fk_err_mm = None if d is None else d * 1000
     except Exception:  # noqa: BLE001
         out["fk_check_mm"] = None
-    _rlog(f"[connect] robot '{robot_name()}', FK vs TF {out['fk_check_mm']} mm, bridge {json.dumps(out.get('bridge'), default=str)}")
+    try:
+        fb = ST.robot.holding()
+    except Exception:  # noqa: BLE001
+        fb = None
+    out["gripper_feedback"] = fb is not None
+    _rlog(f"[connect] robot '{robot_name()}', FK vs TF {out['fk_check_mm']} mm, gripper feedback "
+          f"{'available' if fb is not None else 'not available (the camera check after every placement is used)'}, "
+          f"bridge {json.dumps(out.get('bridge'), default=str)}")
     ST.rec.note("connect", robot=robot_name(), fk_check_mm=out["fk_check_mm"], bridge=out.get("bridge"),
                 calibration=out.get("calibration"), q=out.get("q"))
     return out
@@ -824,7 +832,7 @@ def api_real_execute(data: dict = Body(...)):
         ex = _executor(job.log, _progress_hook(job))
         ex.bk.stop_event = job.stop_event
         ex.set_speed(speed)
-        ex.verify_each = bool(data.get("verify", False))
+        ex.verify_each = bool(data.get("verify", True))          # look at every block after placing it, put it right
         if data.get("guard") is not None:                     # set blocks down by feel (wrist force)?
             ex.mo = dict(ex.mo, guarded_place=bool(data["guard"]))
         job.log(f"executing on the real robot at {speed * 100:.0f} % speed - keep a hand on the E-stop")

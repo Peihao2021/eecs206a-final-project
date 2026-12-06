@@ -147,7 +147,7 @@ def main():
         assert j["result"]["ok"], j["result"]
         print(f"    sim ok, video {j['result']['video']}")
         print("[9] EXECUTE on the (fake) real robot")
-        call("/api/real/execute", {"structure": s, "speed": 0.5, "guard": guard})
+        call("/api/real/execute", {"structure": s, "speed": 0.5, "guard": guard, "verify": True})
         j = wait_job("real", timeout=1500)
         assert j["result"]["ok"], j["result"]
         time.sleep(1.5)

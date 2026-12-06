@@ -61,7 +61,9 @@ cd eecs206a-final-project && git pull && ./run.sh                        # C：�
 | **7 Build** | 拿走 tag → `① Scan the table` → `② Simulate with the scanned blocks` → 调速度（先用 20–30%）→ `③ EXECUTE ON THE ROBOT`。右上角 **■ STOP** 随时可停。 |
 | **Lab data** | `📦 Pack lab data`：把本次所有相机帧（彩色 + 深度）、日志、标定打包成 `runs/lab_data_<时间>.zip`。 |
 
-换结构只需重做第 7 步。保护性停止后 `ros2 run ur7e_utils reset_state` 再重新 Scan。
+换结构只需重做第 7 步。保护性停止后 `ros2 run ur7e_utils reset_state`，然后直接再点 Execute：已经搭好的积木会被认出来，从断的地方继续。
+
+放完检查（默认勾选 `check every block…`）：每放一块，相机看一眼搭建区，日志写出这块离目标差多少（`check: block #1 is 2.3 mm / 1 deg from its target`）。偏出 5 mm / 12°、倒了或不见了，会自动重做这一步（最多再试 2 次）：偏了的原地重新抓放，倒在搭建区的先搬回供料区，掉在两区之间的会被找回来用。松手时积木被手指带偏的量会被学习并反向补偿。
 
 放置高度：默认在积木底面离支撑面 1 mm 处松手。勾选 `set blocks down by feel` 后改为慢速下探，腕部力传感器感到接触即停、回退 0.7 mm 再松手。
 
@@ -93,6 +95,7 @@ cd eecs206a-final-project && git pull && ./run.sh                        # C：�
 .venv/bin/python scripts/batch_test.py --stress       # 加入标定残差、深度噪声、摩擦变化、桌面倾斜
 .venv/bin/python scripts/test_calibration.py          # 标定全流程
 .venv/bin/python scripts/test_planner.py              # RRT 绕障
+.venv/bin/python scripts/test_recovery.py             # 故障注入：粘指、抓空、途中掉落、放倒、中断后续建
 # 真机链路端到端（无需硬件）：MuJoCo 包装成实验室的 ROS 2 接口
 python scripts/fake_lab.py --rate 4                   # 需要带 rclpy 的 Python
 python bridge/ros2_bridge.py --port 5761

@@ -73,7 +73,7 @@ def one(job):
         supply = simsetup.random_supply(truth, truth["block"]["max_count"], seed * 7 + 1, plane=plane)
         sim = SimRobot(truth, supply, T_flange_cam=T_cam, table_plane=plane)
         log = []
-        ex = Executor(cfg, sim, log=log.append)
+        ex = Executor(cfg, sim, log=log.append, verify=bool(over.get("_verify")))
         rep = ex.run(s)
         sim.wait(0.5)
         errs = simsetup.placement_errors(A.target_poses(s, truth, simsetup.true_build_frame(truth, plane)),
@@ -100,9 +100,12 @@ if __name__ == "__main__":
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--set", action="append", help="config override, e.g. --set motion.place_drop=0.002")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--verify", action="store_true", help="check every block after placing it (as on the real robot)")
     a = ap.parse_args()
     from domino import generator as Gn
     over = _parse(a.set)
+    if a.verify:
+        over["_verify"] = True
     stress = None if a.stress is None else True if a.stress == "all" else a.stress.split(",")
     from domino.config import Config
     jobs = [("preset", n, sd, stress, over) for n in Gn.presets(Config.load(calib=None, overrides=over)) for sd in range(a.seeds)]

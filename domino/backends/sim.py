@@ -160,6 +160,12 @@ class SimRobot(RobotBackend):
         self.wait(0.15)
         return hit
 
+    def holding(self) -> bool | None:
+        """Like the Hand-E's object detection: the fingers stopped before they were fully closed."""
+        if not self.cfg["sim"].get("gripper_feedback", True):
+            return None
+        return bool(self.gripper_closed and self.opening() > 0.003)
+
     def set_gripper(self, closed: bool) -> None:
         self.d.ctrl[self.sc.act_grip] = self.sc.stroke if closed else 0.0
         self.gripper_closed = closed
