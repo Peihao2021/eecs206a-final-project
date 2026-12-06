@@ -129,6 +129,8 @@ class Executor:
         self.supply_dirty = False                  # set when a neighbour in the supply area may have been nudged
         self.refine_on = bool(cfg["perception"].get("refine_before_pick", True))
         self._refine_miss = 0
+        self._side_ok: set[int] = set()            # supply blocks that can be taken with a side grasp
+        self._side_left = 0                        # 'side' steps still to do (those blocks are kept for them)
         self._guard_on: bool | None = None         # wrist force available -> blocks are set down by feel
         self.contacts: list[float] = []            # where the support was felt, relative to the expected height [m]
         self._pick_fc = 0.006
@@ -670,7 +672,7 @@ class Executor:
             T_low[:3, 3] -= up * (mo["place_drop"] + mo["place_search"])
             search = P.plan_cartesian(w, q_above, T_low, step=0.001, **dict(FREE, opening=grasp.width))
             acts.append(Action("touch", self._traj(search, tcp_v=mo["touch_speed"], label="touch down"), force=mo["place_force"],
-                               alt=lower, z_ref=float(T_place[2, 3] - mo["place_drop"]),
+                               alt=lower, z_ref=float(T_place[2, 3] - mo["place_drop"]), backoff=mo.get("place_backoff", 0.0007),
                                miss=f"nothing felt within {mo['place_search'] * 1000:.0f} mm below the expected height - "
                                     f"let go there (the measured heights are off: redo the touch-off)"))
         elif lower is not None:
@@ -704,6 +706,24 @@ class Executor:
         self.world.held = held
         self.opening = opening
 
+    def _side_capable(self, sb: SupplyBlock) -> bool:
+        """Can this upright supply block be taken with a side grasp (reach and room for the tilted gripper)?"""
+        for gr in G.grasps_for_target(self.cfg, "side"):
+            if not G.pick_ok(sb.T, gr):
+                continue
+            T_pick = sb.T @ gr.T_block_tcp
+            T_pre = T_pick.copy()
+            T_pre[:3, 3] -= T_pick[:3, 2] * 0.09
+            for q in self.world.ik(T_pick, seed=self.world.seed)[:2]:
+                if self.world.violation(q, opening=self.open_w, ignore=(sb.idx,), finger_clearance=0.003, clearance=0.003,
+                                        soft=("table",), soft_clearance=0.0008) is None and self.world.ik(T_pre, seed=q):
+                    return True
+        return False
+
+    def _keep(self, sb: SupplyBlock) -> bool:
+        """Is this block better left alone for now (it is one of the few a later 'side' step can use)?"""
+        return self._side_left > 0 and sb.idx in self._side_ok
+
     def _isolation(self, sb: SupplyBlock) -> float:
         d = [np.linalg.norm(o.T[:2, 3] - sb.T[:2, 3]) for o in self.supply if o is not sb and not o.used]
         return min(d) if d else 1.0
@@ -729,7 +749,10 @@ class Executor:
             cands = [s for s in self.supply if not s.used and s.orient == sb_filter]
             if not cands:
                 raise TaskError(f"no {sb_filter} block left in the supply area for block {step.block}")
-            cands.sort(key=lambda s: (s.failed, not s.refined, self._isolation(s)))
+            if step.orient == "side":
+                cands.sort(key=lambda s: (s.failed, s.idx not in self._side_ok, not s.refined, self._isolation(s)))
+            else:
+                cands.sort(key=lambda s: (s.failed, self._keep(s), not s.refined, self._isolation(s)))
             q0 = self.q()
             t0 = time.time()
             look_at = None
@@ -830,9 +853,12 @@ class Executor:
         tz = plane.z_at(c[:2])
         z_t = np.array([0, 0, -1.0])
         Rt = np.column_stack([np.cross(d3, z_t), d3, z_t])           # closing axis along the push
-        p0 = np.array([c[0], c[1], tz + mo["push_height"]]) - d3 * (T / 2 + mo["push_standoff"] + blade)
+        # A thick block slides instead of tipping if it is pushed too low (it tips when the push height
+        # exceeds  T / (2 mu_table) + mu_finger T): push the thick ones near their top edge.
+        h_push = max(mo["push_height"], min(L - 0.006, 2.2 * T))
+        p0 = np.array([c[0], c[1], tz + h_push]) - d3 * (T / 2 + mo["push_standoff"] + blade)
         T_start = g.make_T(Rt, p0)
-        T_above = g.make_T(Rt, p0 + [0, 0, L + 0.03 - mo["push_height"]])
+        T_above = g.make_T(Rt, p0 + [0, 0, L + 0.03 - h_push])
         T_end = g.make_T(Rt, p0 + d3 * (mo["push_standoff"] + mo["push_travel"]))
         T_up = g.make_T(Rt, T_end[:3, 3] + [0, 0, 0.07])
         kw = dict(opening=self.closed_w, ignore=(i,), finger_clearance=0.003, clearance=0.003)
@@ -855,7 +881,7 @@ class Executor:
         c = (T_pred[:2, 3] + origin_xy) / 2
         frame, Tbc = self.look(c, 0.32, None, "re-detect")
         roi = np.array([c + v for v in ((-0.085, -0.085), (0.085, -0.085), (0.085, 0.085), (-0.085, 0.085))])
-        dets, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=roi, table=self.table)
+        dets, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=roi)      # table fitted locally, around the block
         self.bk.show_debug(dbg, 2.0)
         self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
         known = [o.T[:2, 3] for o in self.supply if o is not sb and not o.used]
@@ -931,7 +957,7 @@ class Executor:
         last = "no upright block left in the supply area"
         for _ in range(5):
             cands = [s for s in self.supply if not s.used and s.orient == "upright"]
-            cands.sort(key=lambda s: (s.failed, not s.refined, self._isolation(s)))
+            cands.sort(key=lambda s: (s.failed, self._keep(s), not s.refined, self._isolation(s)))
             q0 = self.q()
             look_at = None
             for sb in cands:
@@ -990,7 +1016,7 @@ class Executor:
             sb, d = None, None
             if mode in ("auto", "inplace"):
                 cands = [s for s in self.supply if not s.used and s.orient == "upright"]
-                cands.sort(key=lambda s: (s.failed, -self._isolation(s)))
+                cands.sort(key=lambda s: (s.failed, self._keep(s), -self._isolation(s)))
                 mid = np.array(self.cfg["workspace"]["supply"]["center"])
                 for c in cands:
                     ax = c.T[:2, 2] / max(np.linalg.norm(c.T[:2, 2]), 1e-9)      # block T axis, horizontal
@@ -1066,6 +1092,11 @@ class Executor:
             steps = A.plan_assembly(structure, self.cfg, self.gw, self.T_base_build)
             self.emit(type="plan", steps=[s.to_json() for s in steps])
             self.log("build order: " + ", ".join(f"#{s.block}({s.orient})" for s in steps))
+            self._side_left = sum(st.orient == "side" for st in steps)
+            if self._side_left:
+                self._side_ok = {sb.idx for sb in self.supply if sb.orient == "upright" and self._side_capable(sb)}
+                self.log(f"  {len(self._side_ok)} supply block(s) can be taken from the side - kept for the "
+                         f"{self._side_left} 'side' step(s)")
             for k, step in enumerate(steps):
                 self.bk.check_stop()
                 t0 = time.time()
@@ -1084,6 +1115,8 @@ class Executor:
                             self.do_pick_place(step, "side", "side block")
                         else:
                             raise
+                    if step.orient == "side":
+                        self._side_left -= 1
                 info = {"block": step.block, "orient": step.orient, "plan_s": round(time.time() - t0, 2),
                         "robot_s": round(self.robot_time - rt0, 1)}
                 if self.verify_each:

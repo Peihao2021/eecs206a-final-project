@@ -253,7 +253,8 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
             hh = float(np.median(hmap[comp]))
             bnd = None
             det, first = None, None
-            for orient in sorted(grp, key=lambda o_: abs(hh - heights[o_])):       # nearest height first
+            # best match first: height and footprint width together (a few mm of height bias must not flip it)
+            for orient in sorted(grp, key=lambda o_: abs(hh - heights[o_]) + abs(se - g.block_footprint(o_, dims)[1])):
                 Hh = heights[orient]
                 long_e, short_e = g.block_footprint(orient, dims)
                 A_exp = long_e * short_e / cell**2

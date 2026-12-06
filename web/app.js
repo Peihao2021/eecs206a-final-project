@@ -515,7 +515,7 @@ async function startSim(twin = false) {
     S.simVideo = null;
     $('#simResult').innerHTML = ''; $('#simSteps').innerHTML = ''; $('#toRobotBtn').classList.add('hidden');
     await api('/api/sim/start', { structure: structure(), speed: +$('#simSpeed').value / 100, seed: +$('#simSeed').value,
-      blocks: +$('#simBlocks').value, source: twin || $('#simTwin').checked ? 'scan' : 'random' });
+      blocks: +$('#simBlocks').value, source: twin || $('#simTwin').checked ? 'scan' : 'random', guard: $('#simGuard').checked });
     S.jobKind = 'sim'; S.jobState = 'running';
     $('#simStream').src = `/api/stream/sim?t=${Date.now()}`;
     updateView();
@@ -744,14 +744,14 @@ $('#camStream').addEventListener('click', async (ev) => {
 $('#scanBtn').addEventListener('click', async () => { if (await act('/api/real/scan', {})) pollJob(); });
 $('#twinBtn').addEventListener('click', () => {
   if (!S.status || !S.status.scan) { toast('Scan the table first.', true); return; }
-  $('#simTwin').checked = true; setTab('sim'); startSim(true);
+  $('#simTwin').checked = true; $('#simGuard').checked = $('#realGuard').checked; setTab('sim'); startSim(true);
 });
 $('#realSpeed').addEventListener('input', () => { $('#realSpeedLbl').textContent = `${$('#realSpeed').value}%`; });
 $('#execBtn').addEventListener('click', async () => {
   if (!S.check || !S.check.ok) { toast('The structure is not buildable.', true); return; }
   if (!window.confirm('The real robot will start moving.\n\n• supply blocks upright, build plate empty\n• nobody inside the workspace\n• one hand on the E-stop\n\nStart?')) return;
   $('#realResult').innerHTML = '';
-  if (await act('/api/real/execute', { structure: structure(), speed: +$('#realSpeed').value / 100, verify: $('#realVerify').checked })) pollJob();
+  if (await act('/api/real/execute', { structure: structure(), speed: +$('#realSpeed').value / 100, verify: $('#realVerify').checked, guard: $('#realGuard').checked })) pollJob();
 });
 function updateReal(j) { renderSteps($('#realSteps'), (j.progress || {}).steps, (j.progress || {}).current); }
 function finishReal(j) {

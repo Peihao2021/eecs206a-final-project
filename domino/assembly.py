@@ -218,6 +218,8 @@ def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = N
         why = {}
         soft = tuple(placed.index(k) for k in supports[i])
         n_best = 0
+        # a side grasp only works from some directions of the supply block: keep many variants to choose from
+        max_opt = max_options * (5 if blocks[i].orient == "side" else 1)
         for gr in cand_grasps[blocks[i].orient]:
             for T in G.place_poses(T_tgt[i], gr):
                 fc, v = _place_class(gw, cfg, gr, T, soft, slide)
@@ -228,10 +230,10 @@ def plan_assembly(structure: Structure, cfg: Config, gw: GripperWorld | None = N
                     if v.startswith("block "):
                         v = f"block {placed[int(v.split()[1])]}"
                     why[v] = why.get(v, 0) + 1
-            if n_best >= max_options or len(out) >= 3 * max_options:
+            if n_best >= max_opt or len(out) >= 3 * max_opt:
                 break
         out.sort(key=lambda o: -o[2])                      # roomiest first (stable: keeps grasp preference)
-        del out[max_options:]
+        del out[max_opt:]
         if not out and why:
             worst = max(why, key=why.get)
             reason[i] = (f"the gripper cannot place block {i}: its fingers (which open to "

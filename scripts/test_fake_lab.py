@@ -11,7 +11,7 @@ with respect to the software default.
 Prerequisites (two terminals with a ROS 2 Python that also has mujoco/opencv):
     python scripts/fake_lab.py --rate 4
     python bridge/ros2_bridge.py --port 5761
-Then:  .venv/bin/python scripts/test_fake_lab.py [preset]
+Then:  .venv/bin/python scripts/test_fake_lab.py [preset]          (E2E_GUARD=1: set blocks down by feel)
 """
 import json
 import os
@@ -141,12 +141,13 @@ def main():
         assert j["result"]["count"] == len(tr["blocks"])
         s = call(f"/api/preset/{preset}")
         print(f"[8] digital-twin simulation of '{preset}' ({len(s['blocks'])} blocks)")
-        call("/api/sim/start", {"structure": s, "source": "scan", "speed": 0.5})
+        guard = os.environ.get("E2E_GUARD") == "1"
+        call("/api/sim/start", {"structure": s, "source": "scan", "speed": 0.5, "guard": guard})
         j = wait_job("sim")
         assert j["result"]["ok"], j["result"]
         print(f"    sim ok, video {j['result']['video']}")
         print("[9] EXECUTE on the (fake) real robot")
-        call("/api/real/execute", {"structure": s, "speed": 0.5})
+        call("/api/real/execute", {"structure": s, "speed": 0.5, "guard": guard})
         j = wait_job("real", timeout=1500)
         assert j["result"]["ok"], j["result"]
         time.sleep(1.5)

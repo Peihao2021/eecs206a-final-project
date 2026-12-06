@@ -275,6 +275,8 @@ def api_sim_start(data: dict = Body(...)):
         try:
             ex = Executor(cfg, sim, log=job.log, on_event=_progress_hook(job))
             ex.set_speed(speed)
+            if data.get("guard") is not None:                 # set blocks down by feel (wrist force)?
+                ex.mo = dict(ex.mo, guarded_place=bool(data["guard"]))
             rep = ex.run(s)
             targets = A.target_poses(s, ex.cfg, ex.T_base_build)
             if rep.ok:
@@ -823,6 +825,8 @@ def api_real_execute(data: dict = Body(...)):
         ex.bk.stop_event = job.stop_event
         ex.set_speed(speed)
         ex.verify_each = bool(data.get("verify", False))
+        if data.get("guard") is not None:                     # set blocks down by feel (wrist force)?
+            ex.mo = dict(ex.mo, guarded_place=bool(data["guard"]))
         job.log(f"executing on the real robot at {speed * 100:.0f} % speed - keep a hand on the E-stop")
         rep = ex.run(s)
         job.result = {"ok": rep.ok, "report": rep.to_json()}

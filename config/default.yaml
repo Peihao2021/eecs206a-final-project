@@ -98,6 +98,7 @@ motion:
   guarded_place: false         # true: with a wrist force signal, lower the block until the support is FELT, then let go
   place_search: 0.004          # ... feeling for it from this far above to this far below the expected height
   place_force: 6.0             # N, contact threshold during the slow search (8 mm/s)
+  place_backoff: 0.0007        # after the contact: lift this much, so nothing is pressed while the fingers open
   place_force_fast: 15.0       # N, anything felt earlier on the way down: stop and let go right there
   touch_speed: 0.008           # m/s during the search
   touch_gap: 0.0020            # gap left to a neighbour the design says is touching (absorbs placement error)
