@@ -40,8 +40,54 @@ def exercise(name, design, cfg, poses, kinds, prepare=None):
         sim.close()
 
 
+def test_fallen_thin_post(cfg):
+    design = structure.make([("upright", 90, 0, 0)], cfg, kinds=["thin"])
+    target = assembly.target_poses(design, cfg)[0]
+    fallen = geometry.block_pose("flat", 0.35, target[:2, 3] + [.017, .012],
+                                 cfg.table_z, cfg.dims_for("thin"))
+    stock = simsetup.random_supply(cfg, 2, 7, kinds=["thin", "thin"])
+
+    for resume, spare in ((False, True), (True, True), (True, False)):
+        poses = [fallen if resume else stock[0]] + ([stock[1]] if spare else [])
+        repair_closes = []
+
+        def observe(sim, ex):
+            toggle, move = sim.set_gripper, sim.execute
+            fallen_seen = resume
+
+            def grip(closed):
+                if closed and fallen_seen:
+                    repair_closes.append(sim.sc.tcp_pose(sim.d).copy())
+                toggle(closed)
+
+            def execute(traj):
+                nonlocal fallen_seen
+                move(traj)
+                if traj.label == "retreat" and not fallen_seen:
+                    part = min(range(sim.n), key=lambda i: np.linalg.norm(sim.block_pose(i)[:2, 3] - target[:2, 3]))
+                    assert np.linalg.norm(sim.block_pose(part)[:2, 3] - target[:2, 3]) < .01
+                    sim.sc.set_block(sim.d, part, fallen)
+                    sim.mj.mj_forward(sim.m, sim.d)
+                    sim.wait(.3)
+                    fallen_seen = True
+
+            sim.set_gripper, sim.execute = grip, execute
+
+        report, errors = exercise(f"fallen thin post (resume={resume}, spare={spare})", design, cfg, poses,
+                                  ["thin"] * len(poses), observe)
+        assert report.ok == spare, report.error
+        assert len(repair_closes) == (2 if spare else 1), repair_closes
+        assert np.linalg.norm(repair_closes[0][:2, 3] - fallen[:2, 3]) < .008
+        assert all(tcp[2, 2] < -.99 for tcp in repair_closes), repair_closes
+        if spare:
+            assert errors[0]["ok"]
+        else:
+            assert report.steps[0]["state"] == "unconfirmed", report.steps
+
+
 def main():
     cfg = Config.load(calib=None, overrides={"block_set": "mixed", "motion": {"step_retries": 1}})
+    test_fallen_thin_post(cfg)
     # Two upright sources near the lab arm's outer reach. The far one can
     # turn into the flat base. Keep the near one for a top-down pick of the post.
     outer = cfg.copy({

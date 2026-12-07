@@ -83,14 +83,16 @@ class Config:
     @classmethod
     def load(cls, calib: str | None = "auto", overrides: dict | None = None) -> "Config":
         data = yaml.safe_load((CONFIG_DIR / "default.yaml").read_text())
+        name = robot_name() if calib == "auto" else calib
+        mount_prior = data["camera"].get("mount_priors", {}).get(name)
+        if mount_prior:
+            _deep_update(data["camera"]["mount"], mount_prior)
         local = CONFIG_DIR / "local.yaml"
         if local.exists():
             _deep_update(data, yaml.safe_load(local.read_text()) or {})
         if os.environ.get("DOMINO_BLOCKS"):
             data["block_set"] = os.environ["DOMINO_BLOCKS"].strip()
-        name = None
-        if calib:
-            name = robot_name() if calib == "auto" else calib
+        if name:
             _deep_update(data, cls.read_calibration(name).get("config", {}))
             data["_calibration"] = cls.calibration_status(name)
         if overrides:

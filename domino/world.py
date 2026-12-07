@@ -30,6 +30,7 @@ class _Dist:
         self.table_gid = int(np.where(kind == S.K_TABLE)[0][0])
         self.robot_g = np.array([i for i in range(m.ngeom) if kind[i] in _ROBOT], int)
         self.robot_k = kind[self.robot_g]
+        self.camera_clearance = float(self.cfg["camera"]["bracket"]["clearance"])
         self.block_g = sc.block_gid.copy()
         self.rb = m.geom_rbound
         self.block_kinds = [self.cfg.default_kind] * sc.n_blocks
@@ -59,6 +60,18 @@ class _Dist:
 
     def _dist(self, g1: int, g2: int, dmax: float) -> float:
         return float(self.mj.mj_geomDistance(self.m, self.d, int(g1), int(g2), dmax, None))
+
+    def _part(self, gid):
+        if self.sc.geom_kind[gid] == S.K_CAMERA:
+            return self.m.geom(gid).name.replace("_", " ")
+        return _NAME[self.sc.geom_kind[gid]]
+
+    def _robot_clearance(self, kind, body, finger):
+        if kind == S.K_FINGER:
+            return finger
+        if kind == S.K_CAMERA:
+            return max(self.camera_clearance, body)
+        return body
 
     def _resize_block(self, i: int, kind: str):
         """Slots represent detections; only these kinematic worlds change size after compilation."""
@@ -106,13 +119,14 @@ class PlanningWorld(_Dist):
                 b1, b2 = m.geom_bodyid[g1], m.geom_bodyid[g2]
                 if b1 == b2 or m.body_parentid[b1] == b2 or m.body_parentid[b2] == b1 or (b1, b2) in excl:
                     continue
-                if self.robot_k[a] in (S.K_FINGER, S.K_GRIPPER, S.K_CAMERA) and \
-                   self.robot_k[b] in (S.K_FINGER, S.K_GRIPPER, S.K_CAMERA):
-                    continue                              # all rigidly mounted on the flange
+                if self.robot_k[a] == self.robot_k[b] == S.K_FINGER:
+                    continue                              # opposing jaws close against one another
                 if not _compatible(m, g1, g2):
                     continue
                 pairs.append((g1, g2))
         self.self_pairs = np.array(pairs, int).reshape(-1, 2)
+        camera_pair = (self.sc.geom_kind[self.self_pairs] == S.K_CAMERA).any(axis=1)
+        self.self_clearances = np.where(camera_pair, max(0.002, self.camera_clearance), 0.002)
 
     # ------------------------------------------------------------------ joint limits
     def set_seed(self, seed):
@@ -181,7 +195,7 @@ class PlanningWorld(_Dist):
         clearance         min distance between the arm/gripper body/camera and anything
         finger_clearance  min distance between the fingers and the table / blocks
         held_clearance    min distance between the block in the hand and the scene
-        ignore            block indices the robot is allowed to touch (grasp / push target)
+        ignore            grasp / push targets. The camera and bracket must still clear them.
         held_ignore       block indices the held block may touch (its supports when placing)
         held_support_penetration  permitted depth into those modelled bearings during a monitored contact search
         held_table        whether held block <-> table contact counts
@@ -202,7 +216,7 @@ class PlanningWorld(_Dist):
         self.checks += 1
         X = d.geom_xpos
         rb = self.rb
-        dmax = max(clearance, finger_clearance, held_clearance, 0.002) + 2e-4
+        dmax = max(clearance, finger_clearance, held_clearance, self.camera_clearance, 0.002) + 2e-4
         Xr = X[self.robot_g]
         rr = rb[self.robot_g]
         # --- robot vs table
@@ -210,24 +224,26 @@ class PlanningWorld(_Dist):
         low = np.nonzero(self.robot_table_ok & (self.table_height(Xr) - rr < dmax))[0]
         for a in low:
             k = self.robot_k[a]
-            lim = finger_clearance if k == S.K_FINGER else clearance
+            lim = self._robot_clearance(k, clearance, finger_clearance)
             if k == S.K_FINGER and soft_table:
                 lim = min(lim, soft_clearance)
             if self._dist(self.robot_g[a], self.table_gid, dmax) < lim:
-                return _NAME[k] + " hit the table"
+                return self._part(self.robot_g[a]) + " hit the table"
         # --- robot vs blocks
-        active = [i for i in self.block_T if i not in ignore and i != held_i]
+        active = [i for i in self.block_T if i != held_i]
         if active:
             gb = self.block_g[active]
             D = np.linalg.norm(Xr[:, None, :] - X[gb][None, :, :], axis=2) - rr[:, None] - rb[gb][None, :]
             for a, b in zip(*np.nonzero(D < dmax)):
                 k = self.robot_k[a]
                 bi = active[b]
-                lim = finger_clearance if k == S.K_FINGER else clearance
+                if bi in ignore and k != S.K_CAMERA:
+                    continue
+                lim = self._robot_clearance(k, clearance, finger_clearance)
                 if k == S.K_FINGER and bi in soft:
                     lim = min(lim, soft_clearance)
                 if self._dist(self.robot_g[a], gb[b], dmax) < lim:
-                    return _NAME[k] + f" hit block {bi}"
+                    return self._part(self.robot_g[a]) + f" hit block {bi}"
         # --- held block vs scene / robot
         if held_i >= 0:
             gh = self.block_g[held_i]
@@ -248,17 +264,22 @@ class PlanningWorld(_Dist):
                 elif dist < held_clearance:
                     return f"held block hits block {i}"
             Dh = np.linalg.norm(Xr - xh, axis=1) - rr - rh
-            for a in np.nonzero(Dh < 0.0)[0]:
+            for a in np.nonzero(Dh < self.camera_clearance)[0]:
                 if self.robot_k[a] == S.K_FINGER:
                     continue
-                if self._dist(self.robot_g[a], gh, 0.002) < -0.0005:
-                    return "held block hits the " + _NAME[self.robot_k[a]]
+                limit = self.camera_clearance if self.robot_k[a] == S.K_CAMERA else -0.0005
+                if Dh[a] < limit and self._dist(self.robot_g[a], gh, dmax) < limit:
+                    return "held block hits the " + self._part(self.robot_g[a])
         # --- self collision
         if len(self.self_pairs):
             p1, p2 = self.self_pairs[:, 0], self.self_pairs[:, 1]
             Ds = np.linalg.norm(X[p1] - X[p2], axis=1) - rb[p1] - rb[p2]
-            for k in np.nonzero(Ds < 0.004)[0]:
-                if self._dist(p1[k], p2[k], 0.004) < 0.002:
+            for k in np.nonzero(Ds < self.self_clearances)[0]:
+                limit = self.self_clearances[k]
+                if self._dist(p1[k], p2[k], limit + 2e-4) < limit:
+                    for mount, arm in ((p1[k], p2[k]), (p2[k], p1[k])):
+                        if sc.geom_kind[mount] == S.K_CAMERA:
+                            return f"{self._part(mount)} near {m.body(m.geom_bodyid[arm]).name}"
                     return "self collision"
         return None
 
@@ -280,6 +301,8 @@ class GripperWorld(_Dist):
             self.sc.park_block(self.d, i)
         self.n_active = 0
         self._init_dist()
+        self.camera_g = self.robot_g[self.robot_k == S.K_CAMERA]
+        self.finger_g = self.robot_g[self.robot_k == S.K_FINGER]
 
     def set_blocks(self, poses: list[np.ndarray], kinds: list[str] | None = None, dims=None):
         if (len(poses) > self.n_blocks or kinds is not None and len(kinds) != len(poses)
@@ -305,21 +328,30 @@ class GripperWorld(_Dist):
         sc.set_opening(d, opening)
         self.mj.mj_kinematics(self.m, d)
         X, rb = d.geom_xpos, self.rb
-        dmax = max(clearance, finger_clearance) + 2e-4
+        dmax = max(clearance, finger_clearance, table_clearance, self.camera_clearance) + 2e-4
+        for cam in self.camera_g:
+            distances = np.linalg.norm(X[self.finger_g] - X[cam], axis=1) - rb[self.finger_g] - rb[cam]
+            for finger in self.finger_g[distances < self.camera_clearance]:
+                if self._dist(cam, finger, dmax) < self.camera_clearance:
+                    return self._part(cam) + " near the fingers"
         for a, gr in enumerate(self.robot_g):
             k = self.robot_k[a]
             if self.table_height(X[gr]) - rb[gr] < dmax:
-                if self._dist(gr, self.table_gid, dmax) < (table_clearance if k == S.K_FINGER else clearance):
+                if self._dist(gr, self.table_gid, dmax) < self._robot_clearance(k, clearance, table_clearance):
+                    if k == S.K_CAMERA:
+                        return self._part(gr) + " hit the table"
                     return "table"
             for bi in range(self.n_active):
-                if bi in ignore:
+                if bi in ignore and k != S.K_CAMERA:
                     continue
                 gb = self.block_g[bi]
                 if np.linalg.norm(X[gr] - X[gb]) - rb[gr] - rb[gb] > dmax:
                     continue
-                lim = finger_clearance if k == S.K_FINGER else clearance
+                lim = self._robot_clearance(k, clearance, finger_clearance)
                 if k == S.K_FINGER and bi in soft:
                     lim = table_clearance
                 if self._dist(gr, gb, dmax) < lim:
+                    if k == S.K_CAMERA:
+                        return self._part(gr) + f" hit block {bi}"
                     return f"block {bi}"
         return None

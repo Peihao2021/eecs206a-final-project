@@ -284,6 +284,36 @@ def damaged_prints(palette, mode="printed"):
     return count
 
 
+def sparse_upright_overview():
+    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    centre = np.array(cfg["workspace"]["supply"]["center"])
+    plane = pc.Plane.level(cfg.table_z)
+    camera = g.make_T(np.diag([1, -1, -1]), [*centre, cfg.table_z + .36])
+    yaw = .44
+    for one_sided in (False, True):
+        frame = render(cfg, camera, plane, [(centre, yaw, .050, .025, .010)])
+        points, pixels = pc.deproject(frame.depth, frame.K)
+        world = points @ camera[:3, :3].T + camera[:3, 3]
+        top = plane.height(world) > .035
+        rows, cols = pixels[top].T
+        frame.color[:] = [43, 80, 150]
+        frame.color[rows, cols] = [239, 237, 221]
+        along = (world[top, :2] - centre) @ [np.cos(yaw), np.sin(yaw)]
+        # A white 25 mm face with just a 14 mm depth island. Some captured faces
+        # had returns spread across the outline, others only at one end.
+        missing = (abs(along) > .007) | (np.random.default_rng(601).random(len(along)) < .25)
+        if one_sided:
+            missing = along > 0
+        frame.depth[rows[missing], cols[missing]] = 0
+        dets, _, _, _ = pc.detect_blocks(frame, camera, cfg, roi=cfg.supply_polygon(), stock_overview=True)
+        if one_sided:
+            assert not dets, dets
+        else:
+            assert len(dets) == 1 and (dets[0].kind, dets[0].outline_source) == ("thin", "rgb+depth"), dets
+            assert np.linalg.norm(dets[0].xy - centre) < .002
+            assert abs(g.wrap_pi(2 * (dets[0].yaw - yaw))) < np.radians(10)
+
+
 def skewed_stock_edges():
     """Stereo loses the edges towards one mismatched depth stripe on the measured PLA stock."""
     cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
@@ -567,6 +597,7 @@ if __name__ == "__main__":
         damaged_prints("hue", mode)
     local_floor()
     tilted_colour_outlines()
+    sparse_upright_overview()
     skewed_stock_edges()
     uncertain_flat_stock()
     pregrasp_tracking()

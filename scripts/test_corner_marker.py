@@ -17,12 +17,13 @@ from domino.config import Config
 from domino.executor import Executor
 
 
-def frame_for(cfg, tag, camera, marker_id=23, stamp=10.0, noise=0.00025, size_mm=50):
+def frame_for(cfg, tag, camera, marker_id=23, stamp=10.0, noise=0.00025, size_mm=50,
+              dictionary="DICT_4X4_250"):
     """Project the printed square and intersect optical rays with its physical plane."""
     K = cfg.K
     corners = C._obj(size_mm / 1000) @ tag[:3, :3].T + tag[:3, 3]
     uv = pc.project(corners, camera, K).astype(np.float32)
-    image = cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250), marker_id, 256)
+    image = cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dictionary)), marker_id, 256)
     src = np.array([[0, 0], [255, 0], [255, 255], [0, 255]], np.float32)
     w, h = cfg["camera"]["width"], cfg["camera"]["height"]
     img = cv2.warpPerspective(image, cv2.getPerspectiveTransform(src, uv), (w, h), borderValue=255)
@@ -40,6 +41,23 @@ def rejects(action):
     except C.CalibError:
         return
     raise AssertionError("unreliable corner marker was accepted")
+
+
+def identify_handeye_marker(cfg):
+    camera = g.make_T(np.diag([1, -1, -1]), [0., 0., .4])
+    large = frame_for(cfg, g.make_T(p=[-.07, 0., 0.]), camera, marker_id=6, size_mm=150, dictionary="DICT_6X6_250")
+    small = frame_for(cfg, g.make_T(p=[.10, 0., 0.]), camera, size_mm=47)
+    # A prior corner registration can be absent after a hand-eye retry.
+    large.color = np.minimum(large.color, small.color)
+    for entered in (None, .15):
+        identified = C.observe_tag(large, entered)
+        assert identified is not None and (identified["dict"], identified["id"]) == ("DICT_6X6_250", 6)
+        assert abs(identified["size"] - .15) < .002, identified["size"]
+    small.depth.fill(0.)
+    assert C.observe_tag(small, .15) is None, "a depthless 47 mm marker was assigned a 150 mm pose"
+    large.depth.fill(0.)
+    tracked = C.observe_tag(large, .15, {"dict": "DICT_6X6_250", "id": 6})
+    assert tracked is not None and tracked["depth_corners"] is None
 
 
 def measurements(cfg):
@@ -304,6 +322,7 @@ def check_small_tag_surface_normal(cfg):
 
 if __name__ == "__main__":
     cfg = Config.load(calib=None)
+    identify_handeye_marker(cfg)
     measurements(cfg)
     physical_plate(cfg)
     free_marker(cfg)

@@ -125,27 +125,27 @@ def tag_pose(corners: np.ndarray, size: float, K: np.ndarray, dist=None, normal_
 
 def observe_tag(frame: Frame, size: float | None, want: dict | None = None, exclude: dict | None = None) -> dict | None:
     """Detect the calibration tag in a frame -> {'dict','id','corners','size','T_cam_tag','err'}."""
-    for dictionary in ([want["dict"]] if want else DICTS):
-        for t in find_tags(frame.color, [dictionary]):
-            if want and t["id"] != want["id"]:
-                continue
-            if (exclude and t["id"] == exclude["marker_id"]
-                    and dictionary.rsplit("_", 1)[0] == exclude["dictionary"].rsplit("_", 1)[0]):
-                continue
-            C3, n = tag_plane_from_depth(t["corners"], frame.depth, frame.K)
-            sd = _mean_side(C3)
-            # A second 50 mm plate marker may be in view during the 150 mm
-            # hand-eye procedure. Retain tolerance for real depth-scale errors
-            # and mismeasured print sizes, while rejecting a different scale.
-            if not want and size and sd is not None and not 0.55 <= sd / size <= 1.65:
-                continue
-            s = size or sd
-            if s is None:
-                continue
-            T, err = tag_pose(t["corners"], s, frame.K, frame.dist, n)
-            t.update(size=float(s), T_cam_tag=T, err=err, normal=n, K=frame.K, size_depth=sd, depth_corners=C3,
-                     depth_dist=None if C3 is None else float(np.linalg.norm(C3.mean(0))))
-            return t
+    # During identification both the large print and the plate marker can be
+    # visible. Consider the largest detected square across marker families.
+    for t in find_tags(frame.color, [want["dict"]] if want else DICTS):
+        if want and t["id"] != want["id"]:
+            continue
+        if (exclude and t["id"] == exclude["marker_id"]
+                and t["dict"].rsplit("_", 1)[0] == exclude["dictionary"].rsplit("_", 1)[0]):
+            continue
+        C3, n = tag_plane_from_depth(t["corners"], frame.depth, frame.K)
+        sd = _mean_side(C3)
+        # Establish the identity using a measured size. Once locked onto the
+        # print, RGB-only corners can still contribute when its depth drops out.
+        if not want and (sd is None or (size and not 0.55 <= sd / size <= 1.65)):
+            continue
+        s = size or sd
+        if s is None:
+            continue
+        T, err = tag_pose(t["corners"], s, frame.K, frame.dist, n)
+        t.update(size=float(s), T_cam_tag=T, err=err, normal=n, K=frame.K, size_depth=sd, depth_corners=C3,
+                 depth_dist=None if C3 is None else float(np.linalg.norm(C3.mean(0))))
+        return t
     return None
 
 
@@ -596,6 +596,11 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
     bk.wait(settle)
     bk.annotate("Camera calibration", "identify marker")
     first = observe_tag(bk.capture(), tag_size, exclude=exclude_marker)
+    if first is None:
+        log("could not identify a marker with usable depth; checking one more frame from the same pose")
+        bk.check_stop()
+        bk.wait(settle)
+        first = observe_tag(bk.capture(), tag_size, exclude=exclude_marker)
     if first is None:
         raise CalibError("no ArUco / AprilTag marker with valid depth is visible. Put a tag flat on the table "
                          "under the camera (20-45 cm away) and try again.")

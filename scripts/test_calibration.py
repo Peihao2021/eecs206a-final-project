@@ -310,6 +310,7 @@ def check_table_validation():
     # The long-range case is inside the 36–66 cm interval shown in the lab photo.
     cases = [
         ("clean table", .42, 1., 0., "normal", None),
+        ("depth missing during initial identification", .42, 1., 0., "identify_dropout", None),
         ("small depth bias at long range", .55, 1.011, 0., "normal", None),
         ("148.4 mm print entered as 150 mm", .55, 1.014, 0., "small_print", None),
         ("first independent depth frame missing at long range", .55, 1., 0., "one_empty", None),
@@ -331,6 +332,7 @@ def check_table_validation():
             ex.move_joint(q, "start calibration")
             validating, captures = False, 0
             validation_stamps = []
+            identification_frames = []
             fit_depth, capture = C.fit_depth, sim.capture
 
             def fitted(*args, **kwargs):
@@ -342,6 +344,10 @@ def check_table_validation():
             def capture_with_fault():
                 nonlocal captures
                 f = capture()
+                if sim._sub == "identify marker":
+                    identification_frames.append((f.stamp, f.q.copy()))
+                    if fault == "identify_dropout" and len(identification_frames) == 1:
+                        f.depth.fill(0.)
                 if not validating:
                     return f
                 captures += 1
@@ -392,8 +398,14 @@ def check_table_validation():
                         confirmed, _ = C._confirm_tag_scale(res["X"], res["B"], repeated, np.ones((18, 4), bool),
                                                             tag["size"], res["K"], fitted_tag["size"] / tag["size"])
                         assert not confirmed
-                    if fault in ("normal", "small_print"):
+                    if fault in ("normal", "small_print", "identify_dropout"):
                         assert captures == 1, "a clean independent frame should complete immediately"
+                    if fault == "identify_dropout":
+                        assert len(identification_frames) == 2
+                        (t1, q1), (t2, q2) = identification_frames
+                        assert t2 > t1 and np.max(abs(q2 - q1)) < .002
+                    else:
+                        assert len(identification_frames) == 1
                     if fault == "one_empty":
                         assert captures == 2 and validation_stamps[1] > validation_stamps[0], validation_stamps
                         depth = (g.inv_T(res["table_camera"]) @ res["B"])[2, 3]

@@ -51,6 +51,19 @@ camera:
   mount:
     xyz: [0.0, -0.085, 0.030]
     rpy: [0.0, 0.0, 0.0]
+  # Baymax measured on the Dec 7 lab run. This coarse prior places the mount on the
+  # correct side during first-time hand-eye; a saved calibration or local mount wins.
+  mount_priors:
+    baymax: {xyz: [-0.028, 0.134, 0.021], rpy: [-0.0031, -0.0069, -0.0072]}
+  # Flange-to-outside reach estimated on Baymax. Width, thickness and tip extension
+  # bound the printed support; replace with measured dimensions for a different mount.
+  bracket:
+    outer_radius: 0.150
+    overhang: 0.015
+    width: 0.050
+    thickness: 0.020
+    lens_to_center_allowance: 0.030    # unknown housing / rail midpoint along optical x
+    clearance: 0.010
   depth_min: 0.12
   depth_max: 1.20
 

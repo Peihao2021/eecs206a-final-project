@@ -2499,7 +2499,7 @@ class Executor:
         free.sort(key=lambda p_: float(np.linalg.norm(p_ - goal)))
         return free
 
-    def _evict(self, sb: SupplyBlock) -> bool:
+    def _evict(self, sb: SupplyBlock, *, observed_only: bool = False) -> bool:
         """Remove a misplaced block without changing its orientation. Keep it available for reuse."""
         block_cfg = self.cfg.for_kind(sb.kind)
         fam = {"flat": G.flat_grasps(block_cfg), "side": G.edge_grasps(block_cfg),
@@ -2507,8 +2507,9 @@ class Executor:
         _, yaw, _ = g.classify_block_R(sb.T[:3, :3])
 
         def destinations():
-            for xy in self._free_supply_spots()[:8]:
-                yield xy, yaw, "supply area"
+            if not observed_only:
+                for xy in self._free_supply_spots()[:8]:
+                    yield xy, yaw, "supply area"
             for xy, heading, _ in self._observed_staging_sites(sb.kind, knock=False):
                 yield xy, float(np.arctan2(heading[1], heading[0])), "depth-checked staging area"
 
@@ -2534,19 +2535,29 @@ class Executor:
                         raise
                     sb.T, sb.refined, sb.support_slots = T_to, False, ()
                     if not self.refine(sb):
-                        raise TaskError("could not confirm the relocated block at its new position")
+                        raise UncertainPlacement("could not confirm the relocated block at its new position")
                     return True
         return False
 
-    def _clear_build(self, step: A.Step):
+    def _clear_build(self, step: A.Step, fallen_slot: int | None = None) -> bool:
         """Blocks lying in the build area that the next step cannot use where they are get carried away."""
         poly = self.cfg.build_polygon(0.03)
-        for sb in [s_ for s_ in self.supply if not s_.used and _inside(poly, s_.T[:2, 3])]:
-            if sb.kind == step.kind:
+        top_down_repair = fallen_slot is not None
+        for sb in [s for s in self.supply if not s.used and (_inside(poly, s.T[:2, 3]) or s.idx == fallen_slot)]:
+            # Cover a resumed run as well as a fall witnessed by the placement check.
+            fallen_post = step.orient == "upright" and sb.kind == step.kind and sb.orient in ("side", "flat")
+            if sb.kind == step.kind and not fallen_post:
                 continue
-            if not self._evict(sb):
+            if fallen_post:
+                top_down_repair = True
+                if not self._evict(sb, observed_only=True):
+                    sb.used = True   # retain the measured obstacle for later steps
+                    raise BoundedPlacement(f"could not clear fallen {sb.kind} block from above to a depth-checked "
+                                           "patch; leaving it in place")
+            elif not self._evict(sb):
                 raise TaskError(f"a block lies {sb.orient} in the build area and the arm cannot move it away - "
                                 f"take it out by hand and press Execute again (the build continues where it stopped)")
+        return top_down_repair
 
     def _check_existing_layers(self, structure, boxes, supports, targets, res, frame, Tbc):
         """An unbuilt crown must not hide an occupied beam in the resume depth comparison."""
@@ -2937,6 +2948,8 @@ class Executor:
                 self.emit(type="step", index=k, total=len(steps), block=step.block, orient=step.orient, state="running")
                 # A step that goes wrong does not end the build: look again, put things right, try again.
                 repair_slot = None
+                fallen_slot = None
+                top_down_repair = False
                 searched_for_route = False
                 for attempt in range(tries):
                     final = attempt == tries - 1
@@ -2945,11 +2958,23 @@ class Executor:
                         if self.supply_dirty:
                             self.refresh_supply(steps[k:])
                         if step.block not in self.slot_of:   # a failed camera move can leave a real block in the slot
-                            self._clear_build(step)
-                            if repair_slot is None:
-                                self._do_step(step)
-                            else:
+                            if self._clear_build(step, fallen_slot):
+                                top_down_repair = True
+                            fallen_slot = None
+                            if repair_slot is not None:
                                 self.do_pick_place(step, step.orient, "correcting a shifted block", source_slot=repair_slot)
+                            elif top_down_repair:
+                                try:
+                                    self.do_pick_place(step, "upright", "top-down replacement after a fall")
+                                except NoPickPlan as e:
+                                    if searched_for_route or final:
+                                        raise BoundedPlacement(f"no verified top-down replacement for upright "
+                                                               f"block #{step.block}: {e}") from e
+                                    self._recover(steps[k:], blocked_pose=(step.kind, "upright"))
+                                    searched_for_route = True
+                                    continue
+                            else:
+                                self._do_step(step)
                         slot = self.slot_of[step.block]
                         verify_release = self.verify_each or self.cfg["workspace"].get("corner_marker")
                         occupied = done + [i for i in unavailable if i in self.slot_of] + [step.block]
@@ -3003,6 +3028,9 @@ class Executor:
                         break
                     self.log(f"  block #{step.block} {status} - doing this step again")
                     repair_slot = slot if status.startswith("ended up") else None
+                    fallen_slot = slot if step.orient == "upright" and status.startswith("fell from") else None
+                    if step.orient == "upright":
+                        top_down_repair = True
                     if status.startswith("is missing"):
                         self._recover(steps[k:])
                 self.release_bias.clear()  # a later disturbance needs a new measurement at that site

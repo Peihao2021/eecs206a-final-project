@@ -271,7 +271,7 @@ def _colour_stock(frame, camera, table, roi, shapes, height_image, floor_map, or
         inside = cv2.erode(inside, np.ones((5, 5), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
         heights = height_image[y:y + h, x:x + w][inside]
         valid = heights[np.isfinite(heights)]
-        if len(valid) < max(24, (.60 if overview else .30) * len(heights)):
+        if len(valid) < max(24, (.50 if overview else .30) * len(heights)):
             continue
         # Invalid stereo correspondences at a foreground edge tend towards the
         # lower background. Read the upper supported top and require a spatially
@@ -279,6 +279,12 @@ def _colour_stock(frame, camera, table, roi, shapes, height_image, floor_map, or
         # Upright faces are narrow and can lose stereo returns on one long edge.
         # Flat faces share a footprint, so their depth needs stronger corroboration.
         high_face = np.median(valid) > .035
+        # Narrow upright tops in a wide view can lose nearly half their stereo
+        # samples. Accept sparse coverage only with returns in all four parts
+        # of the top. Flat stock still needs the denser depth to tell its thickness.
+        sparse_overview = overview and len(valid) < .60 * len(heights)
+        if sparse_overview and not high_face:
+            continue
         top = float(np.percentile(valid, 70 if high_face else 90))
         support = abs(valid - top) < .0035
         if np.mean(support) < (.35 if high_face else .50):
@@ -288,7 +294,10 @@ def _colour_stock(frame, camera, table, roi, shapes, height_image, floor_map, or
         quadrants = 2 * (offsets @ (px[1] - px[0]) > 0) + (offsets @ (px[2] - px[1]) > 0)
         counts = np.bincount(quadrants, minlength=4)
         supported = np.bincount(quadrants[abs(heights - top) < .0035], minlength=4)
-        if np.count_nonzero(supported >= np.maximum(3, counts * .10)) < (3 if overview else 2):
+        required_quadrants, min_support = (3 if overview else 2), .10
+        if sparse_overview:
+            required_quadrants, min_support = 4, .25
+        if np.count_nonzero(supported >= np.maximum(3, counts * min_support)) < required_quadrants:
             continue
         corners = origin_cam + ((distances + top / denom)[:, None] * rays)
         feet = corners - top * table.n

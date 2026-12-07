@@ -31,12 +31,11 @@ class Trajectory:
     def duration(self) -> float:
         return float(self.t[-1])
 
-    def sample(self, t: float) -> tuple[np.ndarray, np.ndarray]:
-        t = float(np.clip(t, 0.0, self.t[-1]))
-        i = int(np.searchsorted(self.t, t, side="right") - 1)
-        i = min(max(i, 0), len(self.t) - 2)
-        h = self.t[i + 1] - self.t[i]
-        s = 0.0 if h <= 0 else (t - self.t[i]) / h
+    def sample(self, t: float | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        t = np.clip(t, 0.0, self.t[-1])
+        i = np.clip(np.searchsorted(self.t, t, side="right") - 1, 0, len(self.t) - 2)
+        h = (self.t[i + 1] - self.t[i])[..., None]
+        s = np.divide((t - self.t[i])[..., None], h, out=np.zeros_like(h, dtype=float), where=h > 0.)
         # cubic Hermite between samples
         q0, q1, v0, v1 = self.q[i], self.q[i + 1], self.qd[i], self.qd[i + 1]
         h00, h10 = 2 * s**3 - 3 * s**2 + 1, s**3 - 2 * s**2 + s
@@ -44,6 +43,16 @@ class Trajectory:
         q = h00 * q0 + h10 * h * v0 + h01 * q1 + h11 * h * v1
         qd = (1 - s) * v0 + s * v1
         return q, qd
+
+    def controller_waypoints(self):
+        """Position and velocity knots sent to the ROS trajectory controller, including the planned start."""
+        dt = 0.04
+        times = np.minimum(np.arange(int(np.ceil(self.duration / dt)) + 1) * dt, self.duration)
+        if len(times) > 2 and times[-1] - times[-2] < 0.012:
+            times = np.delete(times, -2)
+        q, qd = self.sample(times)
+        qd[-1] = 0.
+        return Trajectory(times, q, qd, self.label)
 
 
 # ----------------------------------------------------------------------------- joint space
@@ -145,6 +154,7 @@ class JointPath(list):
     """Waypoints of a collision-checked joint path plus the check they passed (``free(q) -> bool``),
     so that later corner rounding can be verified against the same obstacles."""
     free = None
+    round_corners = True
 
 
 def plan_joint(world: PlanningWorld, q0, q1, seed: int = 0, **kw) -> list[np.ndarray]:
@@ -157,7 +167,9 @@ def plan_joint(world: PlanningWorld, q0, q1, seed: int = 0, **kw) -> list[np.nda
     if v:
         raise PlanError(f"goal state in collision ({v})")
     if edge_free(world, q0, q1, **kw):
-        return [q0, q1]
+        out = JointPath([q0, q1])
+        out.free = lambda q: world.free(q, **kw)
+        return out
     rng = np.random.default_rng(seed)
     # Leave a small interpolation margin around obstacles when shortening the RRT path.
     # For a path starting close to a surface, fall back to the caller's original clearance.
@@ -188,7 +200,12 @@ def plan_cartesian(world: PlanningWorld, q0, T_goal: np.ndarray, step: float = 0
     dist = np.linalg.norm(T_goal[:3, 3] - T0[:3, 3])
     ang = g.rot_angle(T0[:3, :3], T_goal[:3, :3])
     n = int(max(np.ceil(dist / step), np.ceil(ang / rot_step), 1))
-    path = [q0]
+    path = JointPath([q0])
+    path.free = lambda q: world.free(q, **kw)
+    path.round_corners = False
+    v = world.violation(q0, **kw)
+    if v:
+        raise PlanError(f"Cartesian start blocked: {v}")
     q = q0
     for i in range(1, n + 1):
         T = g.interp_T(T0, T_goal, i / n)
@@ -198,9 +215,12 @@ def plan_cartesian(world: PlanningWorld, q0, T_goal: np.ndarray, step: float = 0
         qn = sols[0]
         if np.abs(qn - q).max() > max_jump * max(1.0, 3.0 / n):
             raise PlanError("IK branch jump along the Cartesian segment")
-        v = world.violation(qn, **kw)
-        if v:
-            raise PlanError(f"Cartesian segment blocked: {v}")
+        # Even a short TCP move can sweep the wrist a long way near an IK singularity.
+        parts = _steps(q, qn, 0.010)
+        for part in range(1, parts + 1):
+            v = world.violation(q + (qn - q) * (part / parts), **kw)
+            if v:
+                raise PlanError(f"Cartesian segment blocked: {v}")
         path.append(qn)
         q = qn
     return path
@@ -245,11 +265,11 @@ def retime(path, vmax, amax, tcp_vmax=None, fk=None, dt: float = 0.01,
     if len(P) < 2 or np.abs(P[-1] - P[0]).max() < 1e-9 and len(P) <= 2:
         q = np.asarray(path[0], float)
         return Trajectory(np.array([0.0, dt]), np.array([q, q]), np.zeros((2, 6)), label)
-    if smooth and len(path) > 2:
+    free = getattr(path, "free", None)
+    if smooth and free is not None and path.round_corners and len(path) > 2:
         Ps = _smooth_corners(P)
-        free = getattr(path, "free", None)
         # rounding a corner of a planned polyline cuts towards the obstacle it went around: keep it only if still free
-        if free is None or all(free(q) for q in Ps):
+        if all(free(q) for q in Ps):
             P = Ps
     dP = np.diff(P, axis=0)
     ds = np.linalg.norm(dP, axis=1)
@@ -297,7 +317,21 @@ def retime(path, vmax, amax, tcp_vmax=None, fk=None, dt: float = 0.01,
     q = np.column_stack([np.interp(ss, s, P[:, j]) for j in range(P.shape[1])])
     qd = np.gradient(q, tt, axis=0) if len(tt) > 2 else np.zeros_like(q)
     qd[0] = qd[-1] = 0.0
-    return Trajectory(tt, q, qd, label)
+    tr = Trajectory(tt, q, qd, label)
+    if free is not None and len(path) > 2:
+        controller = tr.controller_waypoints()
+        h = np.diff(controller.t)[:, None]
+        # Bound each Hermite cubic's joint speed by its three derivative control points.
+        start, end = controller.qd[:-1] * h, controller.qd[1:] * h
+        middle = 3 * np.diff(controller.q, axis=0) - start - end
+        extent = np.maximum.reduce([abs(start), abs(middle), abs(end)]).max(axis=1)
+        parts = np.maximum(2, np.ceil(extent / 0.010).astype(int))
+        times = np.concatenate([np.linspace(a, b, n + 1)[1:]
+                                for a, b, n in zip(controller.t, controller.t[1:], parts)])
+        points, _ = controller.sample(times)
+        if not all(free(point) for point in points):
+            raise PlanError(f"controller interpolation blocked during {label or 'motion'}")
+    return tr
 
 
 def concat(trajs: list[Trajectory], label: str = "") -> Trajectory:

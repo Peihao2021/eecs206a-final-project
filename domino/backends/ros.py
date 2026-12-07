@@ -291,17 +291,10 @@ class RosRobot(RobotBackend):
                              f"or the last motion did not finish")
         if (np.abs(traj.qd).max(axis=0) > self.vmax).any():
             raise RobotError("planned joint speed exceeds the safety cap - refusing to execute")
-        dt = 0.04
-        n = max(int(np.ceil(traj.duration / dt)), 1)
-        ts = [min((k + 1) * dt, traj.duration) for k in range(n)]
-        if traj.duration - (ts[-2] if n > 1 else 0.0) < 0.012 and n > 1:
-            ts.pop(-2)
-        qs, qds = [], []
-        for t in ts:
-            q, qd = traj.sample(t)
-            qs.append([float(v) for v in q])
-            qds.append([float(v) for v in qd])
-        qds[-1] = [0.0] * 6
+        command = traj.controller_waypoints()
+        ts = command.t[1:].tolist()
+        qs = command.q[1:].tolist()
+        qds = command.qd[1:].tolist()
         done = threading.Event()
         motion_id = uuid.uuid4().hex
 

@@ -20,6 +20,45 @@ from domino.executor import Executor  # noqa: E402
 from domino.world import PlanningWorld  # noqa: E402
 
 
+def test_wrist_sweep_between_cartesian_waypoints():
+    class Wrist:
+        def fk(self, q):
+            return g.make_T(p=[q[-1] / 100, 0., 0.])
+
+        def ik(self, T, seed):
+            q = seed.copy()
+            q[-1] = T[0, 3] * 100
+            return [q]
+
+        def violation(self, q, **kw):
+            return "camera bracket near forearm" if .07 <= q[-1] <= .09 else None
+
+        def free(self, q, **kw):
+            return self.violation(q, **kw) is None
+
+    w = Wrist()
+    a, b = np.zeros(6), np.array([0., 0., 0., 0., 0., .2])
+    assert w.free(a) and w.free(b)
+    try:
+        P.plan_cartesian(w, a, w.fk(b))
+    except P.PlanError as e:
+        assert "camera bracket near forearm" in str(e)
+    else:
+        raise AssertionError("Clear endpoints hid a bracket collision between two IK poses")
+
+    # A later resampling of a clean joint path may still bring its curve into an obstacle.
+    path = P.JointPath([a, b / 2, b])
+    path.round_corners = False
+    path.free = w.free
+    try:
+        P.retime(path, np.ones(6), np.ones(6), label="repair")
+    except P.PlanError as e:
+        assert "controller interpolation blocked during repair" in str(e)
+    else:
+        raise AssertionError("Retiming emitted a blocked trajectory")
+    print("ok   a wrist collision between clear poses blocks the Cartesian plan and the controller trajectory")
+
+
 def test_approach_and_exit_speed():
     cfg = Config.load(calib=None, overrides={"motion": {"speed": 0.30}})
     ex = Executor(cfg, RobotBackend())
@@ -64,6 +103,7 @@ if __name__ == "__main__":
     args = ap.parse_args()
     if args.seeds < 1:
         ap.error("--seeds must be positive")
+    test_wrist_sweep_between_cartesian_waypoints()
     test_approach_and_exit_speed()
     cfg = Config.load(calib=None)
     w = PlanningWorld(cfg, 16)
