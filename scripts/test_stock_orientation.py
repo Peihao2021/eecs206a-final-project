@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from domino import assembly, geometry as g, grasps, simsetup, structure
+from domino import assembly, generator, geometry as g, grasps, simsetup, structure
 from domino.backends.sim import SimRobot
 from domino.config import Config
 from domino.executor import Executor
@@ -157,18 +157,46 @@ def far_upright(cfg, verbose):
                              ("flat", 90, 80, 20), ("upright", 90, 82.5, 7.5),
                              ("flat", 0, -20, 0), ("upright", 90, -20, 0)], cfg,
                             kinds=["thick", "thin", "thick", "thick", "thin", "thin"])
+    worst = upright_field_rollout(cfg, design, stock, plane, .30, verbose)
+    print(f"Six upright field poses, guarded turnovers on table and stack: {worst:.2f} mm worst.")
+
+    # Vary the yaw and centre of the lab stock to reproduce the reported final
+    # side pick. With only three thick posts, the two uprights consume the inner
+    # posts and the crest must be built using the one at the far edge of the tray.
+    plane = Plane(np.array([.00471763, .03181255, .99948272]), .18786037)
+    stock = [("thin", .21839, .80594, -.24763), ("thin", .24879, .69506, 1.28117),
+             ("thin", .34694, .83058, 1.43604), ("thin", .34476, .74757, 2.69148),
+             ("thin", .30794, .77139, 1.08804), ("thin", .29023, .89272, .58743),
+             ("thick", .39015, .70801, 3.03874), ("thick", .41305, .78305, .57633),
+             ("thick", .41989, .91065, .66771)]
+    design = generator.preset("gate", cfg)
+    worst = upright_field_rollout(cfg.copy({"motion": {"guarded_place": False}}), design, stock, plane, .60, verbose)
+    print(f"Four-block Gate with only one outer thick post left for its crest: {worst:.2f} mm worst.")
+
+    # Two near posts are straightforward upright picks. Four other thin posts
+    # sit near the outer edge and have to supply two more uprights and the lintel.
+    stock = [("thin", .245, .687, -2.60344), ("thin", .273, .758, -1.65367),
+             ("thin", .356, .926, 1.89296), ("thin", .420, .928, .51624),
+             ("thin", .453, .869, -2.55016), ("thin", .465, .946, -.42018),
+             ("thick", .220, .835, -.13162), ("thick", .244, .920, -2.13792),
+             ("thick", .368, .755, 1.47389)]
+    worst = upright_field_rollout(cfg, generator.preset("pillars", cfg), stock, plane, .60, verbose)
+    print(f"Seven-block Stonehenge with four thin posts near the tray edge: {worst:.2f} mm worst.")
+
+
+def upright_field_rollout(cfg, design, stock, plane, speed, verbose):
     poses = [g.block_pose_on(plane.frame([x, y], angle), "upright", cfg.dims_for(kind)) for kind, x, y, angle in stock]
     kinds = [r[0] for r in stock]
     sim = SimRobot(cfg, poses, block_kinds=kinds, table_plane=plane)
     try:
         ex = Executor(cfg, sim, log=print if verbose else lambda _: None, verify=True)
-        ex.set_speed(.30)
+        ex.set_speed(speed)
         report = ex.run(design)
         sim.wait(.6)
         truth = assembly.target_poses(design, cfg, simsetup.true_build_frame(cfg, plane))
         errors = simsetup.placement_errors(truth, sim.block_poses(), [b.kind for b in design.blocks], kinds)
         assert report.ok and all(e["ok"] for e in errors), (report.error, errors)
-        print(f"Six upright field poses, guarded turnovers on table and stack: {max(e['pos_mm'] for e in errors):.2f} mm worst.")
+        return max(e["pos_mm"] for e in errors)
     finally:
         sim.close()
 

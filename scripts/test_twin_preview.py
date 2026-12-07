@@ -106,11 +106,19 @@ def main():
             else:
                 assert "wrist depth unavailable" in job.error
                 assert job.result["placement"][0]["status"] == "no_confirmed_placement"
+        # Distinguish missing simulated observations from missing pieces in the Step 7 snapshot.
+        detect = perception.detect_blocks
+        def no_thin(*args, **kw):
+            dets, overlay, table, info = detect(*args, **kw)
+            return [d for d in dets if d.kind != "thin"], overlay, table, info
+        with patch.object(perception, "detect_blocks", side_effect=no_thin):
+            failed, _ = run_twin(st, one, speed, False, Path(tmp), should_succeed=False)
+        assert "simulated wrist did not confirm" in failed["report"]["error"], failed["report"]
         # A quick check must still reject a table with insufficient thin stock and clear the last success.
         st.scan.update(poses=[T.tolist() for T, k in zip(stock, kinds) if k == "thick"], kinds=[k for k in kinds if k == "thick"])
         with patch.object(SimRobot, "gl_renderer_name", return_value=None):
             failed, _ = run_twin(st, design, speed, False, Path(tmp), should_succeed=False)
-        assert "thin" in failed["report"]["error"]
+        assert "thin 0 in the snapshot" in failed["report"]["error"], failed["report"]
         print("PASS: insufficient stock blocked execution after a previous successful twin")
 
 

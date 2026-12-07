@@ -989,7 +989,7 @@ class Executor:
         # The arm is empty and stationary in each of these views. A missing or shifted tag must
         # never move the poses of blocks already present, or retarget a planned placement.
         frozen = None if phase == "preflight" and empty else self.T_base_build.copy()
-        outcome = corner_marker.check(self, ref, frozen_frame=frozen, view=(frame, Tbc))
+        outcome = corner_marker.check(self, ref, frozen_frame=frozen, view=(frame, Tbc), preflight=phase == "preflight")
         entry = {**outcome, "phase": phase, "block": block}
         if outcome["status"] == "corrected" and frozen is None:
             pose = np.asarray(outcome["T_base_build"], dtype=float)

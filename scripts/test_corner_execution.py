@@ -2,12 +2,14 @@
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import numpy as np
 
-from domino import assembly, corner_marker, geometry, simsetup, structure
+from domino import assembly, corner_marker, geometry, perception, server, simsetup, structure
 from domino.backends.sim import SimRobot
 from domino.config import Config
 from domino.executor import Executor
@@ -103,6 +105,30 @@ class CornerExecutionTest(unittest.TestCase):
         self.assertEqual([c["phase"] for c in report.marker_checks], ["preflight", "placement", "placement"])
         self.assertEqual({c["block"] for c in report.marker_checks[1:]}, {0, 1})
         self.assertTrue(all(c["status"] == "aligned" and c["views"] == 1 for c in report.marker_checks))
+
+    def test_scanned_twin_uses_its_rendered_table_for_marker_and_targets(self):
+        support = perception.Plane.level(self.cfg.table_z - .0043)
+        measured = self.cfg.T_base_build.copy()
+        measured[0, 3] += .0034  # a bounded real planar correction must appear in the twin
+        measured[2, 3] -= .009   # independently fitted build surface, different from the supply scan
+        design = structure.make([("upright", 0, 0, 0)], self.cfg, kinds=["thick"])
+        stock = simsetup.random_supply(self.cfg, 1, 3, kinds=["thick"], plane=support)
+        state = server.AppState()
+        state.cfg = self.cfg
+        state.gw = server.GripperWorld(self.cfg, 12)
+        state.scan = {"poses": [stock[0].tolist()], "kinds": ["thick"], "plane": support,
+                      "build_frame": measured.tolist(), "marker_visible": True}
+        with TemporaryDirectory() as output, patch.object(server, "ST", state), patch.object(server, "RUNS_DIR", Path(output)):
+            server.api_sim_start({"structure": design.to_json(), "source": "scan", "record_video": False})
+            job = state.jobs.current
+            job.thread.join(90)
+            self.assertFalse(job.thread.is_alive())
+            self.assertTrue(job.result and job.result["ok"], job.error)
+            checks = job.result["report"]["marker_checks"]
+            self.assertEqual([c["status"] for c in checks], ["corrected", "aligned"])
+            self.assertAlmostEqual(checks[0]["dx_mm"], 3.4, delta=1.)
+            self.assertLess(job.result["placement"][0]["pos_mm"], 2.)
+            self.assertEqual(state.cfg["workspace"]["corner_marker"], self.reference)
 
     def test_slow_image_processing_keeps_shared_marker_frame(self):
         report, error, _ = self.build(slow_inspection=True)

@@ -536,6 +536,7 @@ function setTab(tab) {
   updateView();
   hint();
   if (tab === 'robot') refreshStatus();
+  if (tab === 'sim') showSimulationStock();
 }
 function updateView() {
   const sim = S.tab === 'sim', rob = S.tab === 'robot';
@@ -826,14 +827,17 @@ function renderStatus(st) {
       ((st.warnings || []).length ? `<br><span style="color:var(--warn)">${st.warnings.join('<br>')}</span>` : '');
   }
   if (st.scan) {
-    const summary = st.scan.inventory ? inventoryText(st.scan.inventory) : `${st.scan.count} supply blocks`;
-    $('#scanInfo').textContent = `Twin snapshot · ${summary} · ${st.scan.age.toFixed(0)} s ago`;
+    $('#scanInfo').textContent = `${snapshotText(st.scan)} · ${st.scan.age.toFixed(0)} s ago`;
     $('#twinRow').classList.remove('hidden');
   }
   else {
-    $('#scanInfo').textContent = '';
+    $('#scanInfo').textContent = st.scan_error ? `Last scan stopped. ${st.scan_error}` : '';
     $('#twinRow').classList.add('hidden');
     $('#simTwin').checked = false;
+  }
+  if (st.release_hold) {
+    const info = $('#scanInfo');
+    info.textContent = [`New scan blocked. ${st.release_hold}`, info.textContent].filter(Boolean).join(' · ');
   }
   showSimulationStock();
   $('#realSpeed').max = Math.round((st.max_speed || 0.6) * 100);
@@ -910,6 +914,18 @@ async function packLabData(scope) {
 $('#bundleBtn').addEventListener('click', () => packLabData('latest_job'));
 $('#sessionBundleBtn').addEventListener('click', () => packLabData('session'));
 const workEditor = bindWorkspaceEditor({ api, act, toast, defaultSupplySize: () => CFG.default_supply_size });
+function snapshotText(scan) {
+  if (!scan.counts) return scan.inventory ? `Scan inventory · ${inventoryText(scan.inventory)}` : `Scanned supply · ${scan.count} blocks`;
+  const needed = {};
+  for (const block of S.blocks) {
+    const kind = block.kind || CFG.default_kind;
+    needed[kind] = (needed[kind] || 0) + 1;
+  }
+  const kinds = new Set([...Object.keys(needed), ...Object.keys(scan.counts)]);
+  const totals = [...kinds].map(k => `${k} ${scan.counts[k] || 0} scanned / ${needed[k] || 0} in current design`);
+  if (scan.inventory?.unidentified_supply_regions) totals.push(`${scan.inventory.unidentified_supply_regions} unidentified supply regions`);
+  return `Twin snapshot · ${totals.join(' · ') || 'empty table'}`;
+}
 function showSimulationStock() {
   const scan = S.status?.scan;
   const twin = $('#simTwin').checked && !!scan;
@@ -919,7 +935,7 @@ function showSimulationStock() {
   const summary = $('#simScanSummary');
   summary.classList.toggle('hidden', !twin);
   if (twin) {
-    summary.textContent = scan.inventory ? `Twin snapshot · ${inventoryText(scan.inventory)}` : `Twin snapshot · ${scan.count} supply blocks`;
+    summary.textContent = snapshotText(scan);
   }
 }
 $('#simTwin').onchange = showSimulationStock;
@@ -948,7 +964,8 @@ $('#markerRegister').onclick = async () => {
 };
 $('#scanBtn').addEventListener('click', async () => {
   const params = { speed: +$('#realSpeed').value / 100 };
-  if (S.check?.ok) params.structure = structure();
+  // Step 7 validates the design on the server even if the editor is still checking it.
+  if (S.blocks.length && S.check?.ok !== false) params.structure = structure();
   if (await act('/api/real/scan', params)) pollJob();
 });
 $('#twinBtn').addEventListener('click', () => {

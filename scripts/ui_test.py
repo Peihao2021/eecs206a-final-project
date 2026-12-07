@@ -193,11 +193,13 @@ async def main():
             snapshot = {"by_kind": {"thin": {"available": 5, "poses": {"flat": 1, "upright": 4}, "needed": 5}}}
             current = {"by_kind": {"thin": {"available": 4, "poses": {"upright": 4}, "needed": 5}}}
             observed_states = []
+            scan_status = {"scan": {"count": 5, "counts": {"thin": 5, "thick": 2},
+                                    "age": 132, "detections": [], "inventory": snapshot}}
             async def status(route):
                 res = await route.fetch()
                 st = await res.json()
                 st.update(connected=True, gripper_closed=observed_states[-1] if observed_states else None,
-                          scan={"count": 5, "age": 132, "detections": [], "inventory": snapshot})
+                          **scan_status)
                 await route.fulfill(json=st)
             async def set_grip(route):
                 payload = route.request.post_data_json
@@ -248,7 +250,7 @@ async def main():
             await pg.wait_for_selector('#confirmGripOpen:visible')
             assert await pg.is_disabled('#gripToggle')
             assert 'unknown' == await pg.inner_text('#gripState')
-            assert 'thin 5 available / 5 needed' in await pg.inner_text('#scanInfo')
+            assert 'thin 5 scanned' in await pg.inner_text('#scanInfo')
             assert 'thin 4 available / 5 needed' in await pg.inner_text('#runInventory')
             height = await pg.inner_text('#openingHeight')
             assert 'block #2' in height and 'measured -126.4 mm' in height and 'contact -127.2 mm' in height
@@ -285,6 +287,31 @@ async def main():
             twin = (await simulated.value).post_data_json
             assert twin["speed"] == .25 and twin["structure"] == scan["structure"], twin
             assert twin["source"] == "scan" and twin["record_video"] is False, twin
+            await pg.click('#tabs [data-tab=design]')
+            validation = asyncio.Event()
+            async def delay_validation(route):
+                await validation.wait()
+                await route.continue_()
+            await pg.route('**/api/validate', delay_validation)
+            async with pg.expect_request('**/api/validate') as checking:
+                await pg.get_by_role("button", name="Gate with crest (4)", exact=True).click()
+            gate = (await checking.value).post_data_json["structure"]
+            await pg.click('#tabs [data-tab=robot]')
+            try:
+                async with pg.expect_request('**/api/real/scan') as rescanned:
+                    await pg.click('#scanBtn')
+                assert (await rescanned.value).post_data_json["structure"] == gate
+            finally:
+                validation.set()
+            await pg.click('#tabs [data-tab=sim]')
+            for kind in {b["kind"] for b in gate["blocks"]}:
+                n = sum(b["kind"] == kind for b in gate["blocks"])
+                assert f"{kind} {scan_status['scan']['counts'][kind]} scanned / {n} in current design" in await pg.inner_text('#simScanSummary')
+            reason = "corner-marker measurements from the two wrist headings disagree"
+            scan_status.update(scan=None, scan_error=reason)
+            await pg.reload()
+            await pg.click('#tabs [data-tab=robot]')
+            await pg.wait_for_function("reason => document.querySelector('#scanInfo').textContent.includes(reason)", arg=reason)
             assert not errs, errs
             print("PASS: lab status, wrist measurements, scan and fast digital twin at the selected 25% speed")
             await b.close()

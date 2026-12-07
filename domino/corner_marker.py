@@ -15,6 +15,7 @@ DEFAULT_SIZE_MM = 50.0
 CORNERS = {"+x+y": (1, 1), "+x-y": (1, -1), "-x+y": (-1, 1), "-x-y": (-1, -1)}
 _QUIET_MM = 1.8
 _LIMIT_MM = 5.0
+_EDGE_MARGIN_SIDES = 0.5
 
 
 def validate_size_mm(value):
@@ -49,6 +50,21 @@ def tag_from_reference(reference, *, build_frame=None):
             "xy": tag[:2, 3].tolist(), "yaw": float(np.arctan2(tag[1, 0], tag[0, 0]))}
 
 
+def frame_on_plane(frame, plane):
+    """Keep the planar position and azimuth, using the supplied support height and normal."""
+    xy, heading, normal = frame[:2, 3], frame[:2, 0], plane.n
+    x = np.r_[heading, -(heading @ normal[:2]) / normal[2]]
+    x /= np.linalg.norm(x)
+    return g.make_T(np.column_stack([x, np.cross(normal, x), normal]), [*xy, plane.z_at(xy)])
+
+
+def reference_on_plane(reference, plane):
+    """Project a real registration onto the single physical support surface rendered by the twin."""
+    build, tag = _reference_poses(reference)
+    return {**reference, "T_base_build": frame_on_plane(build, plane).tolist(),
+            "T_base_tag": frame_on_plane(tag, plane).tolist()}
+
+
 def _reference_poses(reference):
     frames = []
     for key in ("T_base_build", "T_base_tag"):
@@ -58,7 +74,7 @@ def _reference_poses(reference):
             raise C.CalibError(f"invalid registered {key}; register the marker again") from None
         if (T.shape != (4, 4) or not np.isfinite(T).all() or not np.allclose(T[3], [0, 0, 0, 1])
                 or not np.allclose(T[:3, :3].T @ T[:3, :3], np.eye(3), atol=1e-5)
-                or np.linalg.det(T[:3, :3]) < 0):
+                or np.linalg.det(T[:3, :3]) < 0 or T[2, 2] <= 1e-6):
             raise C.CalibError(f"invalid registered {key}; register the marker again")
         frames.append(T)
     return frames
@@ -204,10 +220,14 @@ def _quiet(delta):
             and abs(delta["dz_mm"]) <= 2.0 and delta["tilt_deg"] <= 1.5)
 
 
-def _look(ex, xy, yaw, marker_id, after, size_mm):
+def _look(ex, xy, yaw, marker_id, after, size_mm, *, centered=False):
     height = min(ex.cfg["workspace"]["observe_height"], 0.38)
     frame, Tbc = ex.look(xy, height, yaw, "look at the build corner marker")
-    return _measure(frame, Tbc, marker_id, _clock(ex), after, size_mm)
+    framing = {} if centered else None
+    measured = _measure(frame, Tbc, marker_id, _clock(ex), after, size_mm, framing=framing)
+    if centered and framing["edge_margin_sides"] < _EDGE_MARGIN_SIDES:
+        raise C.CalibError("the marker is still near the image edge in the centered view")
+    return measured
 
 
 def _pair(first, second, size, tag_to_build, checks=None, views=(1, 2)):
@@ -267,7 +287,7 @@ def register(ex, corner, marker_id=23, gap_mm=5, size_mm=DEFAULT_SIZE_MM, *, mod
             "build": area}
 
 
-def check(ex, reference, *, frozen_frame=None, view=None):
+def check(ex, reference, *, frozen_frame=None, view=None, preflight=False):
     """Monitor a placement from its fresh camera view; a correction requires two independent headings.
 
     Only an empty, unplanned build can receive a corrected frame. A frozen frame
@@ -289,8 +309,15 @@ def check(ex, reference, *, frozen_frame=None, view=None):
             or not np.array_equal(reference.get("build_size_m"), size)):
         return {**result, "status": "unsafe", "message": "the layout or marker specification changed; register it again"}
     frozen = frozen_frame is not None
-    target = np.asarray(frozen_frame) if frozen else baseline
-    aligned_frame = target if frozen else _on_table(ex, target)
+    if frozen:
+        aligned_frame = np.asarray(frozen_frame)
+        # Stock scans estimate a local contact plane independently of registration.
+        # Compare marker drift on its original reference plane, at the frozen XY
+        # and heading. Keep the measured contact frame for the actual placements.
+        target = frame_on_plane(aligned_frame, pc.Plane.from_frame(baseline))
+    else:
+        target = baseline
+        aligned_frame = _on_table(ex, target)
     tag_to_build = g.inv_T(base_tag) @ baseline
     spot = (target @ g.inv_T(tag_to_build))[:2, 3]
     yaw = float(np.arctan2(target[1, 0], target[0, 0]))
@@ -303,8 +330,8 @@ def check(ex, reference, *, frozen_frame=None, view=None):
             first = _measure(view[0], view[1], marker_id, _clock(ex), after, size_mm, framing=framing)
         except C.CalibError:
             pass
-    overview_delta = (_difference(first[0] @ tag_to_build, target, size)
-                      if first is not None and not frozen and framing["edge_margin_sides"] < 0.5 else None)
+    near_edge = first is not None and framing["edge_margin_sides"] < _EDGE_MARGIN_SIDES
+    overview_delta = _difference(first[0] @ tag_to_build, target, size) if near_edge and (preflight or not frozen) else None
     peripheral = overview_delta is not None and not _quiet(overview_delta)
     if peripheral:
         # A quiet overview needs no movement. A marginal overview can flag drift
@@ -319,21 +346,26 @@ def check(ex, reference, *, frozen_frame=None, view=None):
         ex.log("corner marker is near the edge of the build overview; centering it for a metric check")
         first = None
     first_from_overview = first is not None
+    confirm_frozen = frozen and peripheral
     try:
         if first is None:
-            first = _look(ex, spot, yaw, marker_id, after, size_mm)
+            first = _look(ex, spot, yaw, marker_id, after, size_mm, centered=peripheral)
         ex._corner_marker_last_stamp = first[1]
         delta = _difference(first[0] @ tag_to_build, target, size)
         result.update(delta, stamp=first[1], views=result["views"] + 1)
-        if _quiet(delta):
+        if _quiet(delta) and not confirm_frozen:
             return {**result, "status": "aligned", "T_base_build": aligned_frame.tolist(), "message": "corner marker agrees with the build frame"}
         second = _look(ex, spot, overview_heading if peripheral else first[2] + np.pi / 3,
-                       marker_id, first[1], size_mm)
+                       marker_id, first[1], size_mm, centered=peripheral)
         ex._corner_marker_last_stamp = second[1]
         result.update(stamp=second[1], views=result["views"] + 1)
         try:
             tag = _pair(first, second, size, tag_to_build, result["pair_checks"],
                         views=(result["views"] - 1, result["views"]))
+            if confirm_frozen:
+                second_delta = _difference(second[0] @ tag_to_build, target, size)
+                if not (_quiet(delta) and _quiet(second_delta)):
+                    return {**result, "status": "unsafe", "message": "centered views did not both agree with the frozen build frame"}
         except C.CalibError as exc:
             if frozen or not first_from_overview:
                 return {**result, "status": "unsafe", "message": str(exc)}

@@ -118,6 +118,8 @@ class LabBundleTest(unittest.TestCase):
         files, rows, log = self.entries(response)
         self.assertEqual({r["label"] for r in rows if r["kind"] == "frame"}, {"failed current scan"})
         self.assertEqual([r["state"] for r in rows if r["kind"] == "job_timing"], ["failed"])
+        self.assertEqual(self.app.scan_error, last.error)
+        self.assertEqual(next(r["error"] for r in rows if r["kind"] == "job_timing"), last.error)
         marker, = (r for r in rows if r["kind"] == "build_marker")
         self.assertEqual(marker["job"], last.id)
         self.assertEqual(marker["status"], "unsafe")
@@ -128,6 +130,9 @@ class LabBundleTest(unittest.TestCase):
         self.assertNotIn("touch after both jobs", log)
         self.assertEqual(files["misc/bridge.log"], b"failed current scan\n")
         self.assertEqual([n for n in files if n.startswith("jobs/")], [f"jobs/{last.id}/structure.json"])
+        self.new_job("successful rescan")
+        self.assertIsNone(self.app.scan_error)
+        self.assertIsNone(self.app.last_marker_check)
 
     def test_concurrent_exports_of_a_running_job(self):
         self.app.rec = recorder.Recorder()
