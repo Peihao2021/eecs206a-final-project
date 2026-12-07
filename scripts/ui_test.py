@@ -231,8 +231,21 @@ async def main():
             await pg.click('#realResult summary')
             assert await pg.locator('#realResult li').all_inner_texts() == [
                 "#0 · XY 2.5 mm · yaw 0.6°", "#4 · XY 1.2 mm · yaw 1.8° · top ΔZ -0.4 mm · top tilt 0.7°"]
+            await pg.route('**/api/real/scan', lambda route: route.fulfill(json={"job": "scan-test"}))
+            await pg.route('**/api/sim/start', lambda route: route.fulfill(json={"job": "twin-test"}))
+            await pg.fill('#realSpeed', '25')
+            await pg.wait_for_selector('#verdict.ok', state='attached')
+            async with pg.expect_request('**/api/real/scan') as scanned:
+                await pg.click('#scanBtn')
+            scan = (await scanned.value).post_data_json
+            assert scan["speed"] == .25 and scan["structure"]["blocks"], scan
+            async with pg.expect_request('**/api/sim/start') as simulated:
+                await pg.click('#twinBtn')
+            twin = (await simulated.value).post_data_json
+            assert twin["speed"] == .25 and twin["structure"] == scan["structure"], twin
+            assert twin["source"] == "scan" and twin["record_video"] is False, twin
             assert not errs, errs
-            print("PASS: scanned inventory, observed gripper state, wrist pose measurements and occluded blocks")
+            print("PASS: lab status, wrist measurements, scan and fast digital twin at the selected 25% speed")
             await b.close()
             return
         if "--areas" in sys.argv:

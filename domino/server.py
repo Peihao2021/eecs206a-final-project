@@ -99,6 +99,16 @@ def _bad(msg: str, code: int = 400):
     raise HTTPException(status_code=code, detail=msg)
 
 
+def _real_speed(data: dict, default: float) -> float:
+    try:
+        speed = float(data.get("speed", default))
+    except (TypeError, ValueError):
+        _bad("robot speed must be a finite number")
+    if not np.isfinite(speed):
+        _bad("robot speed must be a finite number")
+    return float(np.clip(speed, 0.05, ST.cfg["real"]["max_speed"]))
+
+
 def _native(o):
     """numpy -> plain Python (for json files)."""
     if isinstance(o, dict):
@@ -1042,6 +1052,7 @@ def api_real_scan(data: dict = Body(default={})):
     robot = _robot()
     if robot.release_hold:
         _bad(str(robot.release_hold), 409)
+    speed = _real_speed(data, ST.cfg["motion"]["speed"])
     design = _structure(data["structure"]) if "structure" in data else None
     if design is not None:
         with ST.lock:
@@ -1054,6 +1065,8 @@ def api_real_scan(data: dict = Body(default={})):
         ST.last_sim_ok = None
         ex = _executor(job.log, _progress_hook(job))
         ex.bk.stop_event = job.stop_event
+        ex.set_speed(speed)
+        job.log(f"scanning the table at {speed * 100:.0f} % speed")
         ex.bk.set_gripper(False)
         dets = ex.scan(need=0, check_build=True)
         ST.plane = ex.table
@@ -1071,8 +1084,8 @@ def api_real_scan(data: dict = Body(default={})):
                    "detections": [d.to_json() for d in dets], "inventory": ex.inventory,
                    "unconfirmed_existing": dict(ex.unconfirmed_existing), "plane": ex.table, "time": time.time()}
         if ST.rec is not None:
-            ST.rec.note("scan", detections=ST.scan["detections"], table={"n": ex.table.n.tolist(), "d": float(ex.table.d)})
-        job.result = {"ok": True, "count": len(dets), "upright": sum(d.orient == "upright" for d in dets),
+            ST.rec.note("scan", speed=speed, detections=ST.scan["detections"], table={"n": ex.table.n.tolist(), "d": float(ex.table.d)})
+        job.result = {"ok": True, "speed": speed, "count": len(dets), "upright": sum(d.orient == "upright" for d in dets),
                       "inventory": ex.inventory, "unconfirmed_existing": dict(ex.unconfirmed_existing)}
 
     try:
@@ -1102,7 +1115,7 @@ def api_real_execute(data: dict = Body(...)):
     fp = _fingerprint(s, cfg, guard)
     if guard and not robot.has_force():
         _bad("set-down by feel needs fresh wrist force feedback; check the sensor before executing", 409)
-    speed = float(np.clip(float(data.get("speed", 0.3)), 0.05, ST.cfg["real"]["max_speed"]))
+    speed = _real_speed(data, 0.3)
 
     def run(job: Job):
         run_dir = RUNS_DIR / job.id

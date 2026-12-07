@@ -898,7 +898,11 @@ $('#markerRegister').onclick = async () => {
   if (!window.confirm(`Observe the ${size_mm} mm marker near ${corner}? ${method} Keep the workspace clear.`)) return;
   if (await act('/api/real/workspace/marker', {action:'register', corner, size_mm, mode})) pollJob();
 };
-$('#scanBtn').addEventListener('click', async () => { if (await act('/api/real/scan', S.check?.ok ? { structure: structure() } : {})) pollJob(); });
+$('#scanBtn').addEventListener('click', async () => {
+  const params = { speed: +$('#realSpeed').value / 100 };
+  if (S.check?.ok) params.structure = structure();
+  if (await act('/api/real/scan', params)) pollJob();
+});
 $('#twinBtn').addEventListener('click', () => {
   if (!S.status || !S.status.scan) { toast('Scan the table first.', true); return; }
   if (!releaseTrimSaved()) return;

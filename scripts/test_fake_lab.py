@@ -178,8 +178,10 @@ def main():
         demo_started = time.monotonic()
         print("[7] scan the table")
         s = saved_design if saved_design is not None else call(f"/api/preset/{target}")
-        call("/api/real/scan", {"structure": s})
+        speed = float(os.environ.get("E2E_SPEED", "0.5"))
+        call("/api/real/scan", {"structure": s, "speed": speed})
         j = wait_job("scan")
+        assert j["result"]["speed"] == speed
         print(f"    {j['result']['count']} blocks found ({j['result']['upright']} upright)")
         assert j["result"]["count"] == len(tr["blocks"])
         from collections import Counter
@@ -200,7 +202,6 @@ def main():
             trims = call("/api/real/status")["release_trim_mm"]
         print(f"[8] digital-twin simulation of '{target}' ({len(s['blocks'])} blocks)")
         guard = os.environ.get("E2E_GUARD") == "1"
-        speed = float(os.environ.get("E2E_SPEED", "0.5"))
         record_video = os.environ.get("E2E_RECORD_VIDEO", "1") != "0"
         call("/api/sim/start", {"structure": s, "source": "scan", "speed": speed, "guard": guard,
                                 "record_video": record_video})
