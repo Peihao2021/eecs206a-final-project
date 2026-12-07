@@ -273,7 +273,7 @@ def _progress_hook(job: Job, feed: LiveFeed | None = None):
             if job.kind in ("real", "scan", "marker") and ST.rec is not None:
                 ST.rec.note("camera_view_time", job=job.id, **{k: v for k, v in e.items() if k != "type"})
         elif t == "trajectory_time":
-            if job.kind in ("real", "scan", "marker") and ST.rec is not None:
+            if job.kind in ("real", "scan", "marker", "calib") and ST.rec is not None:
                 ST.rec.note("trajectory_time", job=job.id, **{k: v for k, v in e.items() if k != "type"})
         elif t == "build_marker":
             check = _native(e["check"])
@@ -783,7 +783,7 @@ def api_calib_handeye(data: dict = Body(default={})):
                                                     "robot": {"seed_q": [float(np.degrees(v)) for v in q]}}, step="observe")
             ST.reload()
             job.log("no observe pose was saved - using the current pose as the observe pose")
-        ex = _executor(job.log)
+        ex = _executor(job.log, _progress_hook(job))
         ex.bk.stop_event = job.stop_event
         ex.set_speed(min(0.35, ST.cfg["real"]["max_speed"]))
         res = C.run_handeye(ex, job.log, tag_size=size, progress=lambda **k: job.set(**k),

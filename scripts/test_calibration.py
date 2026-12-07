@@ -145,11 +145,13 @@ def check_saved_calibration():
                                                   "robot": {"seed_q": np.degrees(q).tolist()}}, step="observe")
             app.robot = sim
             app.reload()
-            with patch.object(server, "ST", app):
+            # Drive the real-backend telemetry path with simulated motion.
+            with patch.object(server, "ST", app), patch.object(sim, "name", "real"):
                 server.api_calib_handeye({"tag_size_mm": 150})
                 job = app.jobs.current
                 job.thread.join(90)
                 assert job.state == "done", job.error
+                first_job_id = job.id
                 first = Config.read_calibration("testbench")
                 assert {"handeye", "table"}.issubset(first["done"])
                 first_report = first["info"]["table"]["check"]
@@ -184,6 +186,12 @@ def check_saved_calibration():
                 events = [json.loads(line) for line in (app.rec.root / "index.jsonl").read_text().splitlines()]
                 observed = [(e["state"], e["table_check"]) for e in events if e["kind"] == "calibration_table_check"]
                 assert observed == [("done", first_report), ("failed", failed_report)], observed
+                for job_id in (first_job_id, job.id):
+                    moves = [e for e in events if e["kind"] == "trajectory_time" and e["job"] == job_id]
+                    assert any(e["label"].startswith("probe ") for e in moves), moves
+                    assert any(e["label"] == "back to start" for e in moves), moves
+                    assert all(e["planned_s"] > 0 and e["wall_s"] > 0 and e["outcome"] == "finished"
+                               for e in moves), moves
                 print("PASS: invalid inputs preserve readiness; accepted and rejected table views reach Lab Data; "
                       "failed recalibration invalidates touch and prior rollout")
                 app.scan, app.last_sim_ok = {"poses": []}, "previous structure"
@@ -209,8 +217,9 @@ def check_table_validation():
         ("clean table", .42, 1., 0., "normal", None),
         ("small depth bias at long range", .55, 1.011, 0., "normal", None),
         ("148.4 mm print entered as 150 mm", .55, 1.014, 0., "small_print", None),
-        ("first independent depth frame missing", .42, 1., 0., "one_empty", None),
-        ("marker hidden after fit", .42, 1., 0., "no_marker", "marker could not be confirmed"),
+        ("first independent depth frame missing at long range", .55, 1., 0., "one_empty", None),
+        ("marker hidden after fit", .42, 1., 0., "no_marker", "marker ID 0 was not detected"),
+        ("visible marker shifted in the image after fit", .42, 1., 0., "shifted_marker", "0/4 corners agree"),
         ("only marker depth survives", .42, 1., 0., "marker_only", "insufficient bare table depth"),
         ("marker 8 mm above table", .42, 1., .008, "normal", "table and tag disagree in height"),
         ("raised marker with one misleading frame", .42, 1., .008, "one_false_height", "table views disagree"),
@@ -226,6 +235,7 @@ def check_table_validation():
             q, _ = ex.look_q(tag["xy"], height)
             ex.move_joint(q, "start calibration")
             validating, captures = False, 0
+            validation_stamps = []
             fit_depth, capture = C.fit_depth, sim.capture
 
             def fitted(*args, **kwargs):
@@ -240,10 +250,13 @@ def check_table_validation():
                 if not validating:
                     return f
                 captures += 1
+                validation_stamps.append(f.stamp)
                 if fault == "one_empty" and captures == 1:
                     f.depth.fill(0.)
                 elif fault == "no_marker":
                     f.color.fill(127)
+                elif fault == "shifted_marker":
+                    f.color = np.roll(f.color, 10, axis=1)
                 elif fault == "marker_only":
                     inside = np.zeros(f.depth.shape, np.uint8)
                     for ob in C.find_tags(f.color, [tag["dictionary"]]):
@@ -254,11 +267,19 @@ def check_table_validation():
                 return f
 
             with patch.object(C, "fit_depth", side_effect=fitted), patch.object(sim, "capture", capture_with_fault):
+                progress = {}
                 try:
-                    res = C.run_handeye(ex, log=lambda _: None, tag_size=tag["size"], spin=False)
+                    res = C.run_handeye(ex, log=lambda _: None, tag_size=tag["size"], spin=False,
+                                        progress=lambda **data: progress.update(data))
                 except C.CalibError as err:
                     if expected_error is None or expected_error not in str(err) or captures == 0:
                         raise AssertionError(f"{name} failed: {err}") from err
+                    if fault == "shifted_marker":
+                        assert "errors:" in str(err) and "within 4 px" in str(err)
+                        attempts = progress["table_check"]["attempts"]
+                        assert all(v["status"] == "marker_pose_mismatch" and v["matching_corners"] == 0
+                                   and len(v["corner_errors_px"]) == 4 and min(v["corner_errors_px"]) > 4
+                                   for v in attempts), attempts
                 else:
                     assert expected_error is None, f"{name} certified the wrong table"
                     report = res["table_check"]
@@ -279,7 +300,9 @@ def check_table_validation():
                     if fault in ("normal", "small_print"):
                         assert captures == 1, "a clean independent frame should complete immediately"
                     if fault == "one_empty":
-                        assert captures >= 2, "a fresh independent depth frame is needed after a dropout"
+                        assert captures == 2 and validation_stamps[1] > validation_stamps[0], validation_stamps
+                        depth = (g.inv_T(res["table_camera"]) @ res["B"])[2, 3]
+                        assert .35 <= depth <= .45, f"expected an independent working-range table view, got {depth} m"
             assert 1 <= captures <= 3, f"{name} used {captures} independent captures"
             assert not sim.raw_depth
             print(f"PASS: {name} ({captures} independent RGB-D frames)")
@@ -339,6 +362,29 @@ def check_table_edge():
     print("PASS: raised 200 mm and A4 sheets with no visible desk depth")
 
 
+def check_print_size_diagnostic():
+    """Project a known square from varied wrist poses and independently change the entered size."""
+    K = np.array([[900., 0., 640.], [0., 900., 360.], [0., 0., 1.]])
+    physical_size = .162
+    samples = []
+    for index in range(24):
+        angle = index * np.pi * (3 - np.sqrt(5))
+        R = g.rotvec_to_R([.32 * np.cos(angle), .30 * np.sin(angle), .20 * np.cos(angle / 2)]) @ np.diag([1, -1, -1])
+        pose = g.make_T(R, [.035 * np.cos(angle), .05 * np.sin(angle), (.33, .54, .62, .43)[index % 4]])
+        pixels = (C._obj(physical_size) @ R.T + pose[:3, 3]) @ K.T
+        samples.append({"T_bf": g.inv_T(pose), "T_cam_tag": pose, "kind": "cap",
+                        "corners": pixels[:, :2] / pixels[:, 2, None]})
+    try:
+        C._fit_views(np.eye(4), np.eye(4), samples, .150, K)
+    except C.CalibError as err:
+        assert "162.0 mm black square" in str(err) and "150.0 mm used" in str(err), err
+    else:
+        raise AssertionError("a provisional size estimate alone certified the inconsistent fit")
+    _, _, rms, mask = C._fit_views(np.eye(4), np.eye(4), samples, physical_size, K)
+    assert rms < 1.e-6 and mask.all(), (rms, mask)
+    print("PASS: wrong entered size gives a measurement hint and rejects the fit, measured size fits all views")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--case", type=int, default=None)
@@ -349,6 +395,7 @@ if __name__ == "__main__":
         check_saved_calibration()
         sys.exit(0)
     if a.table_check:
+        check_print_size_diagnostic()
         check_table_validation()
         sys.exit(0)
     ids = range(len(CASES)) if a.case is None else [a.case]

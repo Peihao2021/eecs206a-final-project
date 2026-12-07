@@ -236,18 +236,38 @@ def _corner_errors(X, B, samples, size, K):
 
 def _fit_views(X, B, samples, size, K):
     """Fit the stationary square across viewpoints, masking independently occluded corner observations."""
+    poses = [s["T_bf"] for s in samples]
+    corners = [s["corners"] for s in samples]
     keep = np.ones((len(samples), 4), bool)
     for ceiling in (float("inf"), 8.0, 5.0, 3.0, 2.5):
         errors = _corner_errors(X, B, samples, size, K)
         typical = np.median(errors)
         deviation = np.median(np.abs(errors - typical))
-        valid = errors <= min(ceiling, max(1.5, typical + 3.0 * 1.4826 * deviation))
+        limit = min(ceiling, max(1.5, typical + 3.0 * 1.4826 * deviation))
+        valid = errors <= limit
         valid[valid.sum(axis=1) < 3] = False
-        if np.count_nonzero(valid.any(axis=1)) < max(8, len(samples) // 2):
-            raise CalibError("too few consistent tag views; clear the marker corners and repeat calibration")
+        count = int(valid.any(axis=1).sum())
+        required = max(8, len(samples) // 2)
+        if count < required:
+            detail = (f"Only {count}/{len(samples)} detected views agree with the wrist poses; "
+                      f"{required} views need at least three corners within {limit:.1f} px. ")
+            # A wrong printed size can cause the fixed-size fit to fail before
+            # the usual size check is reached. Use the independent folds only
+            # to suggest a ruler check; this failed fit cannot authorize motion.
+            all_corners = np.ones_like(valid)
+            try:
+                fixed_X, fixed_B, fixed_rms, _, _ = refine_handeye(X, B, poses, corners, size, K)
+                _, _, free_rms, scale, sigma = refine_handeye(fixed_X, fixed_B, poses, corners, size, K, True)
+                if (abs(scale - 1) > max(.02, 4 * sigma) and free_rms < .85 * fixed_rms
+                        and _confirm_tag_scale(fixed_X, fixed_B, samples, all_corners, size, K, scale)[0]):
+                    detail += (f"The wrist motion suggests a {1000 * size * scale:.1f} mm black square "
+                               f"with {1000 * size:.1f} mm used in this fit. Measure this print with a ruler. ")
+            except (ValueError, np.linalg.LinAlgError, FloatingPointError):
+                pass
+            raise CalibError(detail + "Check that the print and camera mount stay fixed and the four corners "
+                             "stay visible as the wrist turns.")
         keep = valid
-        X, B, rms, _, _ = refine_handeye(X, B, [s["T_bf"] for s in samples], [s["corners"] for s in samples],
-                                         size, K, corner_mask=keep)
+        X, B, rms, _, _ = refine_handeye(X, B, poses, corners, size, K, corner_mask=keep)
     return X, B, rms, keep
 
 
@@ -483,15 +503,19 @@ def _table_view(frame, camera, B, size, dfit=None, want=None):
     if want is not None:
         tags = find_tags(frame.color, [want["dict"]])
         tag = next((t for t in tags if t["id"] == want["id"]), None)
+        if tag is None:
+            info["status"] = "marker_unavailable"
+            return None, info
         square = np.column_stack([_obj(size), np.ones(4)])
         optical = (g.inv_T(camera) @ B @ square.T).T[:, :3]
-        if tag is None or np.any(optical[:, 2] <= 0):
-            info["status"] = "marker_unavailable"
+        if np.any(optical[:, 2] <= 0):
+            info["status"] = "marker_pose_mismatch"
             return None, info
         pixels = optical @ frame.K.T
         error = np.linalg.norm(pixels[:, :2] / pixels[:, 2, None] - tag["corners"], axis=1)
-        if np.count_nonzero(error <= 4.0) < 3:
-            info["status"] = "marker_unavailable"
+        info.update(matching_corners=int(np.count_nonzero(error <= 4.0)), corner_errors_px=error.tolist())
+        if info["matching_corners"] < 3:
+            info["status"] = "marker_pose_mismatch"
             return None, info
 
     depth = frame.depth
@@ -762,8 +786,9 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
             else:
                 log(f"WARNING: spin check wants an implausible correction ({sh:.0f} mm / {tilt:.1f} deg) - ignored")
         else:
-            log("spin check skipped (the arm could not reach enough headings above the tag) - the result is still "
-                "usable; for the best accuracy put the tag where the arm can turn above it and calibrate again")
+            log(f"spin check skipped: {len(samples) - n0}/6 tag views captured, {len(sp)} agreed with the fitted "
+                f"corners across {len(heads)} headings. At least 3 consistent views across 2 headings are needed "
+                "for this optional refinement.")
 
     # --- depth vs. tag geometry
     pairs = np.asarray(depth_pairs).reshape(-1, 2)
@@ -798,13 +823,27 @@ def _verify_table(ex, X, B, size, dfit, want, good, q0, settle, log, progress, t
         ex.move_joint(q0, "back to start", **clear)
     except P.PlanError as e:
         log(f"could not return to the start for the table check ({e}); using the current view")
-    # Prefer a reachable view previously showing a large border around all four
-    # corners. A replayed joint pose still gets a new collision-checked transfer
-    # and an independent RGB-D capture. Try at most two alternatives.
-    def border(sample):
+    # Leave space beyond the printed square for the tabletop sectors. With
+    # adequate border, prefer the working depth to distant wrist-probe views.
+    def view_priority(sample):
         corners = sample["corners"]
-        return float(np.min([corners[:, 0].min() / w, 1 - corners[:, 0].max() / w,
-                             corners[:, 1].min() / h, 1 - corners[:, 1].max() / h]))
+        margin = min(corners[:, 0].min(), w - 1 - corners[:, 0].max(),
+                     corners[:, 1].min(), h - 1 - corners[:, 1].max())
+        side = np.linalg.norm(corners - np.roll(corners, 1, axis=0), axis=1).max()
+        # The sectors start 0.22 sides past the black edge and need at
+        # least another 0.10 sides of supported table depth.
+        relative_margin = margin / max(float(side), 1.)
+        enough_border = relative_margin >= .35
+        depth = sample["T_cam_tag"][2, 3]
+        range_error = max(.35 - depth, depth - .45, 0.)
+        return enough_border, -range_error if enough_border else 0., relative_margin
+
+    def marker_mismatch(view):
+        if "corner_errors_px" not in view:
+            return f"marker ID {want['id']} was detected but its fitted corners do not all project in front of the camera"
+        errors = ", ".join(f"{error:.1f}" for error in view["corner_errors_px"])
+        return (f"marker ID {want['id']} was detected; {view['matching_corners']}/4 corners agree with the fitted pose "
+                f"(errors: {errors} px; at least 3 corners must be within 4 px)")
 
     result = None
     report = {"attempts": [], "accepted_view": None}
@@ -815,7 +854,9 @@ def _verify_table(ex, X, B, size, dfit, want, good, q0, settle, log, progress, t
             eligible = [s for s in good if all(np.max(abs(s["q"] - q)) >= .12 for q in attempted_poses)]
             if not eligible:
                 break
-            q = max(eligible, key=border)["q"]
+            selected = max(eligible, key=view_priority)
+            q = selected["q"]
+            log(f"{label}: revisiting a pose that saw the marker at {100 * selected['T_cam_tag'][2, 3]:.0f} cm")
             attempted_poses.append(q)
             try:
                 ex.move_joint(q, label, **clear)
@@ -831,8 +872,13 @@ def _verify_table(ex, X, B, size, dfit, want, good, q0, settle, log, progress, t
         plane, observed = _table_view(frame, camera, B, size, dfit, want)
         observed["view"] = label
         report["attempts"].append(observed)
-        signed = "" if "delta_mm" not in observed else f", table minus marker {observed['delta_mm']:+.1f} mm (limit ±4 mm)"
-        log(f"{label}: {observed['status']}; {observed['sides']}/4 sides with bare table depth{signed}")
+        if observed["status"] == "marker_pose_mismatch":
+            log(f"{label}: {marker_mismatch(observed)}")
+        elif observed["status"] == "marker_unavailable":
+            log(f"{label}: marker ID {want['id']} was not detected")
+        else:
+            signed = "" if "delta_mm" not in observed else f", table minus marker {observed['delta_mm']:+.1f} mm (limit ±4 mm)"
+            log(f"{label}: {observed['status']}; {observed['sides']}/4 sides with bare table depth{signed}")
         mismatch = any(v["status"] == "height_mismatch" for v in report["attempts"])
         if observed["status"] == "ok" and not mismatch:
             report["accepted_view"] = len(report["attempts"])
@@ -859,9 +905,13 @@ def _verify_table(ex, X, B, size, dfit, want, good, q0, settle, log, progress, t
                              "around the print before repeating calibration.")
         raise CalibError(f"the observed table and tag disagree in height (table minus marker: {diff} mm; limit ±4 mm). "
                          "Place the marker flat directly on the support surface and clear its surroundings.")
+    pose_mismatch = next((v for v in reversed(report["attempts"]) if v["status"] == "marker_pose_mismatch"), None)
+    if pose_mismatch is not None:
+        raise CalibError(f"{pose_mismatch['view']}: {marker_mismatch(pose_mismatch)}. Keep the print and wrist "
+                         "camera fixed, centre the full black square and repeat calibration.")
     if all(v["status"] == "marker_unavailable" for v in report["attempts"]):
-        raise CalibError("the calibration marker could not be confirmed at its fitted position in the independent "
-                         "views. Centre the entire black square, uncover its corners and keep it fixed.")
+        raise CalibError(f"marker ID {want['id']} was not detected in the independent views. "
+                         "Centre the entire black square and uncover its corners.")
     raise CalibError("insufficient bare table depth around the calibration marker. Move the print away from "
                      "the bench edge and expose the support surface beyond the paper on at least three sides.")
 
