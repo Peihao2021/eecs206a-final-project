@@ -31,11 +31,12 @@ class Detection:
     score: float
     T: np.ndarray = field(default_factory=lambda: np.eye(4))   # block pose in base_link
     kind: str | None = None        # selected physical stock type (thin / thick)
+    outline_source: str = "depth"
 
     def to_json(self) -> dict:
-        return {"orient": self.orient, "kind": self.kind, "x": float(self.xy[0]), "y": float(self.xy[1]), "yaw": float(self.yaw),
-                "height": float(self.height), "size": [float(self.size[0]), float(self.size[1])],
-                "score": float(self.score)}
+        return {"orient": self.orient, "kind": self.kind, "x": float(self.xy[0]), "y": float(self.xy[1]),
+                "yaw": float(self.yaw), "height": float(self.height), "size": [float(self.size[0]), float(self.size[1])],
+                "score": float(self.score), "outline_source": self.outline_source}
 
 
 @dataclass
@@ -189,9 +190,120 @@ def _stock_components(mask, flat_areas, min_fill, heights, ix, iy, local_floor):
     return cv2.connectedComponentsWithStats(mask, connectivity=8) if split else components
 
 
+def _colour_stock(frame, camera, table, roi, shapes, height_image, floor_map, origin, cell, known):
+    """Recover a closed top outline in aligned RGB. Raw depth must support its height and exterior."""
+    colour = frame.color
+    if colour.shape[:2] != frame.depth.shape or colour.ndim != 3 or colour.shape[2] != 3:
+        return []
+    origin_cam = camera[:3, 3]
+    # Local contrast works for differently coloured prints, including equally bright hues.
+    blur = cv2.GaussianBlur(colour, (3, 3), 0)
+    noise = float(np.median(cv2.absdiff(colour, blur)[::4, ::4]))
+    low = max(8., 5 * noise)
+    edges = cv2.Canny(blur, low, 2.5 * low, L2gradient=True)
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    possible = []
+    roi_cv = roi.astype(np.float32)
+    channels = frame.K.diagonal()[:2]
+    principal = frame.K[:2, 2]
+    for contour in contours:
+        if cv2.contourArea(contour) < 36:
+            continue
+        quad = cv2.approxPolyDP(contour, 0.025 * cv2.arcLength(contour, True), True)
+        if len(quad) != 4 or not cv2.isContourConvex(quad):
+            continue
+        x, y, w, h = cv2.boundingRect(quad)
+        if x < 2 or y < 2 or x + w >= edges.shape[1] - 2 or y + h >= edges.shape[0] - 2:
+            continue
+        px = quad[:, 0, :].astype(float)
+        rays = np.column_stack(((px - principal) / channels, np.ones(4))) @ camera[:3, :3].T
+        denom = rays @ table.n
+        if np.any(denom >= -0.1):
+            continue
+        distances = -(origin_cam @ table.n + table.d) / denom
+        # Restrict the colour search to the imaged supply, including parallax at the upright top.
+        approx_xy = (origin_cam + distances[:, None] * rays).mean(axis=0)[:2]
+        if cv2.pointPolygonTest(roi_cv, tuple(approx_xy), True) < -0.035:
+            continue
+        inside = np.zeros((h, w), np.uint8)
+        cv2.fillConvexPoly(inside, quad[:, 0] - [x, y], 1)
+        inside = cv2.erode(inside, np.ones((3, 3), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+        heights = height_image[y:y + h, x:x + w][inside]
+        valid = heights[np.isfinite(heights)]
+        if len(valid) < max(24, 0.30 * len(heights)):
+            continue
+        top = float(np.median(valid))
+        if np.mean(abs(valid - top) < 0.0035) < 0.85:
+            continue
+        corners = origin_cam + ((distances + top / denom)[:, None] * rays)
+        feet = corners - top * table.n
+        xy = feet.mean(axis=0)[:2]
+        if cv2.pointPolygonTest(roi_cv, tuple(xy), False) < 0 or any(np.linalg.norm(d.xy - xy) < 0.015 for d in known):
+            continue
+        ix, iy = ((xy - origin) / cell).astype(int)
+        local = float(floor_map[iy, ix])
+        sides = np.roll(corners, -1, axis=0) - corners
+        lengths = np.linalg.norm(sides, axis=1)
+        if np.min(lengths) < 0.005:
+            continue
+        directions = sides / lengths[:, None]
+        if np.max(abs(np.sum(directions * np.roll(directions, -1, axis=0), axis=1))) > 0.18:
+            continue
+        # Each of the four observed edges must agree with one physical face. Missing depth
+        # on half a thick top cannot turn its full-colour outline into a 10 mm jaw opening.
+        first = int(np.mean(lengths[1::2]) > np.mean(lengths[::2]))
+        ordered = np.roll(lengths, -first)
+        fits = []
+        for (kind, orient), dims in shapes.items():
+            long, short = g.block_footprint(orient, dims)
+            size_error = np.max(abs(ordered - [long, short, long, short]))
+            height_error = abs(top - local - g.block_height(orient, dims))
+            if size_error <= 0.0028 and height_error <= 0.0035:
+                fits.append((kind, orient, dims, size_error + height_error))
+        if len(fits) != 1:
+            continue
+        # Require lower measured surfaces outside all four edges. Reject interior paint
+        # edges on a larger face, and contours with no depth on one side.
+        centre = corners.mean(axis=0)
+        for index, edge in enumerate(sides):
+            outward = corners[index] + edge / 2 - centre
+            outward /= np.linalg.norm(outward)
+            along = corners[index] + np.linspace(0.2, 0.8, 7)[:, None] * edge
+            probes = (along[None, :, :] + np.array([0.004, 0.007, 0.010])[:, None, None] * outward).reshape(-1, 3)
+            uv = np.rint(project(probes, camera, frame.K)).astype(int)
+            in_image = np.all((uv >= 0) & (uv < [edges.shape[1], edges.shape[0]]), axis=1)
+            samples = frame.depth[uv[in_image, 1], uv[in_image, 0]]
+            dz = samples - (probes[in_image] - origin_cam) @ camera[:3, 2]
+            # One complete row can be all that survives the stereo shadow beside an
+            # upright block. Require a measured drop across the edge, not a pile
+            # of returns concentrated at one corner.
+            below = np.zeros(len(probes), bool)
+            below[in_image] = dz > 0.004
+            if below.reshape(3, 7).any(axis=0).sum() < 5 or np.count_nonzero(abs(dz) < 0.0025) > 0.40 * len(probes):
+                break
+        else:
+            kind, orient, dims, error = fits[0]
+            axis = directions[first] - directions[first + 2]
+            yaw = float(np.arctan2(axis[1], axis[0]))
+            F = table.frame(xy, yaw)
+            F[:3, 3] += local * table.n
+            size = (float(ordered[::2].mean()), float(ordered[1::2].mean()))
+            det = Detection(orient, xy, yaw, top - local, size, 1.0 - error / 0.01,
+                            g.block_pose_on(F, orient, dims), kind, "rgb+depth")
+            possible.append(det)
+    # Canny may return both the inside and outside contours of the same 1 px edge.
+    recovered = []
+    for det in sorted(possible, key=lambda d: -d.score):
+        near = [d for d in possible if np.linalg.norm(d.xy - det.xy) < 0.015]
+        if all((d.kind, d.orient) == (det.kind, det.orient) and np.linalg.norm(d.xy - det.xy) < 0.003 for d in near):
+            if all(np.linalg.norm(d.xy - det.xy) >= 0.015 for d in recovered):
+                recovered.append(det)
+    return recovered
+
+
 def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | None = None,
-                  orients=("upright", "side", "flat"), table: Plane | None = None,
-                  ) -> tuple[list[Detection], np.ndarray, Plane | None, dict]:
+                  orients=("upright", "side", "flat"), table: Plane | None = None, *, colour_edges=False,
+                  target=None) -> tuple[list[Detection], np.ndarray, Plane | None, dict]:
     """Returns (detections, debug RGB image, table plane, info)."""
     pc = cfg["perception"]
     shapes = {(kind, orient): cfg.dims_for(kind)
@@ -201,7 +313,7 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
     debug = frame.color.copy()
     if not shapes:
         return [], debug, table, info
-    Pc, _ = deproject(frame.depth, frame.K)
+    Pc, pixels = deproject(frame.depth, frame.K)
     if len(Pc) < 1000:
         info["warnings"].append("almost no valid depth pixels")
         return [], debug, table, info
@@ -370,7 +482,9 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                     # fitting a smaller rim makes its contour residual look competitive.
                     partial_flat = orient == "flat" and (min(span_err) < -0.007 or abs(np.diff(span_err)[0]) > 0.007)
                     narrow_face = le > 1.65 * se and se < short_e - 0.0075
-                    if partial_flat or narrow_face:
+                    # A truncated upright top can be nearly square. Its PCA heading
+                    # then points across a corner and can produce a grasp 90 degrees off.
+                    if span_err[0] < -0.007 or partial_flat or narrow_face:
                         if first is None or first[1] == "height":
                             first = (orient, "partial top", None)
                         continue
@@ -427,6 +541,15 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
             grow = max(int(round(0.005 / cell)), 1)
             taken |= cv2.dilate(comp.astype(np.uint8), np.ones((2 * grow + 1, 2 * grow + 1), np.uint8))
 
+    # During normal pre-grasp refinement a clean depth outline already supplies the pose.
+    # Sector re-observation looks for all omitted blocks, including previously unseen ones.
+    have_target = target is not None and any((d.kind, d.orient) == target[:2] and
+                                              np.linalg.norm(d.xy - target[2]) < 0.03 for d in dets)
+    if colour_edges and not have_target:
+        height_image = np.full(frame.depth.shape, np.nan, np.float32)
+        height_image[pixels[:, 0], pixels[:, 1]] = h
+        dets.extend(_colour_stock(frame, T_base_cam, table, roi, shapes, height_image, local_floor,
+                                  np.array([x0, y0]), cell, dets))
     info["rejected"] = [r for r in rejected]
     info["rim_mm"] = float(np.median(rims) * 1000) if rims else None
     info["valid_depth"] = float((frame.depth > 0).mean())

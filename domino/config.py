@@ -19,6 +19,14 @@ CALIB_DIR = ROOT / "calibration"
 RUNS_DIR = ROOT / "runs"
 ASSETS_DIR = ROOT / "assets"
 WEB_DIR = ROOT / "web"
+RELEASE_TRIM_LIMIT_MM = {"table": 3.0, "stack": 2.0}
+
+
+def checked_release_trim_mm(surface: str, value: float) -> float:
+    limit = RELEASE_TRIM_LIMIT_MM[surface]
+    if isinstance(value, bool) or not isinstance(value, (float, int)) or not -limit <= value <= limit:
+        raise ValueError(f"{surface} release adjustment must be a finite number between {-limit:g} and {limit:g} mm")
+    return float(value)
 
 
 # Version of the calibration procedure / gripper model.  A calibration file written by an older
@@ -261,6 +269,11 @@ class Config:
         R = g.rot_z(np.radians(b["yaw_deg"]))[:2, :2]
         return np.array([c + R @ np.array(v) for v in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))])
 
+    @property
+    def release_trim_mm(self) -> dict:
+        return {site: checked_release_trim_mm(site, self.d["motion"].get(f"release_trim_{site}", 0.0) * 1000)
+                for site in RELEASE_TRIM_LIMIT_MM}
+
     def public(self) -> dict:
         """What the web UI needs to know."""
         d = self.d
@@ -278,7 +291,8 @@ class Config:
             "build_size_mm": [round(v * 1000) for v in d["workspace"]["build"]["size"]],
             "gripper": d["gripper"],
             "workspace": d["workspace"],
-            "motion": {"speed": d["motion"]["speed"], "guarded_place": d["motion"]["guarded_place"]},
+            "motion": {"speed": d["motion"]["speed"], "guarded_place": d["motion"]["guarded_place"],
+                       "release_trim_mm": self.release_trim_mm, "release_trim_limit_mm": RELEASE_TRIM_LIMIT_MM},
             "real": {"max_speed": d["real"]["max_speed"]},
             "calibration": d.get("_calibration", {}),
             "robot": self.calib_name,

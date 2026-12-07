@@ -173,10 +173,33 @@ async def main():
             job = {
                 "id": "lab-run", "title": "real robot execution", "kind": "real", "state": "failed", "log": [],
                 "log_next": 0, "error": "only 4 usable thin blocks", "result": {"ok": False},
-                "progress": {"inventory": current}}
+                "progress": {"inventory": current, "release_height": {
+                    "release_site": 2, "expected_open_z_mm": -126.5, "measured_z_mm": -126.4, "contact_z_mm": -127.2}}}
             await pg.route('**/api/job?*', lambda route: route.fulfill(json=job))
         await pg.goto(URL)
         await pg.wait_for_timeout(1800)
+        if "--release-height" in sys.argv:
+            await pg.click('#tabs [data-tab=robot]')
+            await pg.click('#releaseControls summary')
+            await pg.fill('#trimTable', '-1.5')
+            await pg.fill('#trimStack', '0.5')
+            await pg.click('#saveReleaseTrim')
+            await pg.wait_for_function("document.querySelector('#releaseTrimNote').textContent.includes('Run the simulation')")
+            await pg.reload()
+            await pg.click('#tabs [data-tab=robot]')
+            await pg.click('#releaseControls summary')
+            assert await pg.input_value('#trimTable') == '-1.5'
+            assert await pg.input_value('#trimStack') == '0.5'
+            await pg.fill('#trimTable', '-10')
+            assert not await pg.locator('#trimTable').evaluate('e => e.checkValidity()')
+            await pg.fill('#trimTable', '0')
+            await pg.fill('#trimStack', '0')
+            await pg.click('#saveReleaseTrim')
+            await pg.wait_for_function("document.querySelector('#releaseTrimNote').textContent.includes('Run the simulation')")
+            assert not errs, errs
+            print("PASS: release adjustments saved, restored, bounded and reset")
+            await b.close()
+            return
         if "--lab-status" in sys.argv:
             await pg.click('#tabs [data-tab=robot]')
             await pg.wait_for_selector('#confirmGripOpen:visible')
@@ -184,6 +207,8 @@ async def main():
             assert 'unknown' == await pg.inner_text('#gripState')
             assert 'thin 5 available / 5 needed' in await pg.inner_text('#scanInfo')
             assert 'thin 4 available / 5 needed' in await pg.inner_text('#runInventory')
+            height = await pg.inner_text('#openingHeight')
+            assert 'block #2' in height and 'measured -126.4 mm' in height and 'contact -127.2 mm' in height
             await pg.click('#confirmGripOpen')
             await pg.wait_for_function("document.querySelector('#gripState').textContent === 'open'")
             assert observed_states == [False], observed_states

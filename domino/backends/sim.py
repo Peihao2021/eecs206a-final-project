@@ -99,6 +99,7 @@ class SimRobot(RobotBackend):
         return self.sc.get_arm(self.d) - self.q_offset
 
     def execute(self, traj) -> None:
+        self.check_release_hold()
         n = int(np.ceil(traj.duration / self.dt))
         for k in range(n + 1):
             if (k & 31) == 0:
@@ -144,6 +145,7 @@ class SimRobot(RobotBackend):
         return float(np.linalg.norm(self.tool_force_vec()))
 
     def execute_guarded(self, traj, force: float = 8.0) -> np.ndarray | None:
+        self.check_release_hold()
         n = int(np.ceil(traj.duration / self.dt))
         f0 = self.tool_force_vec()
         hit, over = None, 0
@@ -171,6 +173,7 @@ class SimRobot(RobotBackend):
         return bool(self.gripper_closed and self.opening() > 0.003)
 
     def set_gripper(self, closed: bool) -> None:
+        self.check_release_hold()
         self.d.ctrl[self.sc.act_grip] = self.sc.stroke if closed else 0.0
         self.gripper_closed = closed
         self.wait(0.45)

@@ -557,6 +557,7 @@ $('#toRobotBtn').addEventListener('click', () => setTab('robot'));
 $('#simSpeed').addEventListener('input', () => { $('#simSpeedLbl').textContent = `${$('#simSpeed').value}%`; });
 async function startSim(twin = false) {
   if (!S.check || !S.check.ok) { toast('The structure is not buildable.', true); setTab('design'); return; }
+  if (twin && !releaseTrimSaved()) return;
   try {
     S.simVideo = null;
     $('#simResult').innerHTML = ''; $('#simSteps').innerHTML = ''; $('#toRobotBtn').classList.add('hidden');
@@ -668,6 +669,30 @@ async function refreshStatus() {
   try { renderStatus(await api('/api/real/status')); } catch (e) { /* server down */ }
 }
 function tick(id, state) { const t = $(`#tk-${id}`); if (t) t.className = 'tick' + (state ? ` ${state}` : ''); }
+const trimInputs = { table: $('#trimTable'), stack: $('#trimStack') };
+function showReleaseTrim(values) {
+  if (!values || (S.savedTrim?.table === values.table && S.savedTrim?.stack === values.stack)) return;
+  S.savedTrim = values;
+  for (const [site, input] of Object.entries(trimInputs)) input.value = values[site];
+}
+function releaseTrimSaved() {
+  const saved = Object.entries(trimInputs).every(([site, input]) => input.valueAsNumber === S.savedTrim?.[site]);
+  if (!saved) toast('Save the release height adjustment before simulating or executing.', true);
+  return saved;
+}
+$('#saveReleaseTrim').onclick = async () => {
+  const values = {};
+  for (const [site, input] of Object.entries(trimInputs)) {
+    if (!input.reportValidity()) return;
+    values[site] = input.valueAsNumber;
+  }
+  const res = await act('/api/real/release-trim', values);
+  if (res) {
+    showReleaseTrim(res.release_trim_mm);
+    $('#releaseTrimNote').textContent = res.changed ? 'Saved. Run the simulation with this height.' : 'Saved.';
+    refreshStatus();
+  }
+};
 function markerText(check) {
   const stage = check.block == null ? check.phase : `block #${check.block}`;
   const delta = Number.isFinite(check.translation_mm) && Number.isFinite(check.yaw_deg)
@@ -678,6 +703,11 @@ function renderStatus(st) {
   S.status = st;
   S.connected = !!st.connected;
   const busy = S.jobState === 'running';
+  showReleaseTrim(st.release_trim_mm);
+  $('#saveReleaseTrim').disabled = busy;
+  $('#releaseHold').textContent = st.release_hold || '';
+  $('#execBtn').disabled = busy || !!st.release_hold;
+  $('#scanBtn').disabled = busy || !!st.release_hold;
   const done = (st.calibration && st.calibration.done) || {};
   const info = (st.calibration && st.calibration.info) || {};
   const b = st.bridge || {};
@@ -718,7 +748,8 @@ function renderStatus(st) {
   pill.textContent = gripKnown ? (st.gripper_closed ? 'closed' : 'open') : 'unknown';
   pill.disabled = busy || !st.connected || !gripKnown;
   $('#gripToggle').disabled = pill.disabled;
-  $('#confirmGrip').classList.toggle('hidden', busy || !st.connected || gripKnown);
+  if (st.release_hold) pill.disabled = true;
+  $('#confirmGrip').classList.toggle('hidden', busy || !st.connected || (gripKnown && !st.release_hold));
   pill.classList.toggle('closed', !!st.gripper_closed);
   if (!S.geomFilled && st.gripper) {
     $('#g_open').value = (st.gripper.open_width * 1000).toFixed(1);
@@ -753,15 +784,17 @@ function renderStatus(st) {
   $('#markerClear').disabled = busy || !st.connected || !ws?.corner_marker;
   // Status is polled repeatedly. Restore the saved values only when registration changes.
   const marker = ws?.corner_marker;
-  const markerKey = marker ? JSON.stringify([marker.stamp, marker.corner, marker.size_mm]) : null;
+  const markerKey = marker ? JSON.stringify([marker.stamp, marker.corner, marker.size_mm, marker.mode]) : null;
   if (marker && markerKey !== S.markerKey) {
     $('#markerSize').value = marker.size_mm;
     $('#markerCorner').value = marker.corner;
+    $('#markerMode').value = marker.mode || 'printed_corner';
+    showMarkerMethod();
   }
   S.markerKey = markerKey;
   if (busy || !st.connected) workEditor.close();
   if (!busy) $('#markerInfo').textContent = ws?.corner_marker
-    ? `Registered · ID ${marker.marker_id} · ${marker.size_mm} mm · corner ${marker.corner}` + (st.last_marker_check ? ` · ${markerText(st.last_marker_check)}` : '')
+    ? `Registered · ID ${marker.marker_id} · ${marker.size_mm} mm · ${marker.mode === 'saved_area' ? 'tracking saved build area' : 'aligned corner ' + marker.corner}` + (st.last_marker_check ? ` · ${markerText(st.last_marker_check)}` : '')
     : 'No corner marker registered.';
   if (ws) {
     const f = (c) => `(${c[0].toFixed(3)}, ${c[1].toFixed(3)})`;
@@ -789,7 +822,10 @@ $('#connectBtn').addEventListener('click', async () => {
   if (r) { $('#camStream').src = `/api/stream/camera?t=${Date.now()}`; if (r.fk_check_mm !== null && r.fk_check_mm !== undefined) { logLine(`kinematics check vs TF (base_link → wrist_3_link): ${r.fk_check_mm.toFixed(2)} mm`, r.fk_check_mm < 3 ? 'g' : 'e'); logLine(`gripper feedback (is something between the fingers?): ${r.gripper_feedback ? 'available' : 'not available - the camera check after every placement is used instead'}`); if (r.fk_check_mm > 6) toast(`Kinematic model is off by ${r.fk_check_mm.toFixed(1)} mm vs the robot TF — motions are blocked. See README.`, true, 12000); } else logLine('kinematics check skipped (TF base_link → wrist_3_link not available)'); }
   b.disabled = false; refreshStatus();
 });
-$('#gripToggle').addEventListener('click', () => act('/api/real/gripper', { action: 'toggle' }));
+$('#gripToggle').addEventListener('click', () => {
+  if (S.status?.release_hold && !window.confirm('Support the held block and clear the workspace before opening the gripper. Ready to open?')) return;
+  act('/api/real/gripper', { action: 'toggle' });
+});
 $('#gripState').addEventListener('click', () => act('/api/real/gripper', { action: 'set', closed: !(S.status && S.status.gripper_closed) }));
 $('#confirmGripOpen').addEventListener('click', () => act('/api/real/gripper', { action: 'set', closed: false }));
 $('#confirmGripClosed').addEventListener('click', () => act('/api/real/gripper', { action: 'set', closed: true }));
@@ -831,6 +867,14 @@ $('#bundleBtn').addEventListener('click', async () => {
 const workEditor = bindWorkspaceEditor({ api, act, toast, defaultSupplySize: () => CFG.default_supply_size });
 $('#simTwin').onchange = () => { $('#simStockPose').disabled = $('#simTwin').checked; };
 $('#markerClear').onclick = () => act('/api/real/workspace/marker', { action: 'clear' }, 'Corner marker disabled.');
+function showMarkerMethod() {
+  const saved = $('#markerMode').value === 'saved_area';
+  $('#markerSetupHint').textContent = saved
+    ? 'Save the build area first. Fix the marker flat near the selected corner, with the whole square visible. The wrist measures its offset and angle. Keep it fixed relative to the build area.'
+    : 'Place the marker flat outside the selected corner. Align printed +X/+Y with the design axes and leave 5 mm from each black edge to the adjacent plate edge. Registration sets the build area from this fixture.';
+  $('#markerRegister').textContent = saved ? 'Register marker for saved area' : 'Locate plate from marker';
+}
+$('#markerMode').onchange = showMarkerMethod;
 $('#markerRegister').onclick = async () => {
   if (workEditor.active) { toast('Save or cancel the area preview first.', true); return; }
   const input = $('#markerSize'), size_mm = input.valueAsNumber, corner = $('#markerCorner').value;
@@ -839,17 +883,22 @@ $('#markerRegister').onclick = async () => {
     input.focus();
     return;
   }
-  if (!window.confirm(`The wrist will move to observe the ${size_mm} mm marker at ${corner}. This sets the build plate position and heading from the printed axes. Keep the workspace clear. Start?`)) return;
-  if (await act('/api/real/workspace/marker', {action:'register', corner, size_mm})) pollJob();
+  const mode = $('#markerMode').value;
+  const method = mode === 'saved_area' ? 'The wrist will measure the marker relative to your saved build area.'
+    : 'The printed axes and the 5 mm corner gap will set the build area position and heading.';
+  if (!window.confirm(`Observe the ${size_mm} mm marker near ${corner}? ${method} Keep the workspace clear.`)) return;
+  if (await act('/api/real/workspace/marker', {action:'register', corner, size_mm, mode})) pollJob();
 };
 $('#scanBtn').addEventListener('click', async () => { if (await act('/api/real/scan', S.check?.ok ? { structure: structure() } : {})) pollJob(); });
 $('#twinBtn').addEventListener('click', () => {
   if (!S.status || !S.status.scan) { toast('Scan the table first.', true); return; }
+  if (!releaseTrimSaved()) return;
   $('#simTwin').checked = true; $('#simGuard').checked = $('#realGuard').checked; setTab('sim'); startSim(true);
 });
 $('#realSpeed').addEventListener('input', () => { $('#realSpeedLbl').textContent = `${$('#realSpeed').value}%`; });
 $('#execBtn').addEventListener('click', async () => {
   if (!S.check || !S.check.ok) { toast('The structure is not buildable.', true); return; }
+  if (!releaseTrimSaved()) return;
   if (!window.confirm('The real robot will start moving.\n\n• table matches the scan, including any blocks already placed\n• nobody inside the workspace\n• one hand on the E-stop\n\nStart?')) return;
   $('#realResult').innerHTML = '';
   $('#runInventory').textContent = '';
@@ -886,6 +935,10 @@ function wristMeasurements(block) {
 function updateReal(j) {
   const stock = j.progress?.inventory || j.result?.report?.inventory;
   $('#runInventory').textContent = stock ? `Execution scan · ${inventoryText(stock)}` : '';
+  const z = j.progress?.release_height;
+  const where = z?.release_site != null ? `block #${z.release_site}` : 'staging';
+  $('#openingHeight').textContent = z ? `Last release · ${where} · fingertip Z in base frame · expected ${z.expected_open_z_mm.toFixed(1)} mm · measured ${z.measured_z_mm.toFixed(1)} mm` +
+    (Number.isFinite(z.contact_z_mm) ? ` · contact ${z.contact_z_mm.toFixed(1)} mm` : '') : '';
   const check = j.progress?.placement_check;
   $('#placementCheck').textContent = check ? `Block #${check.block} · ${check.decision} · ` +
     check.views.map((v, i) => {
@@ -986,6 +1039,11 @@ setInterval(() => { if (S.tab === 'robot' && S.connected && S.jobState !== 'runn
   $('#simBlocks').value = CFG.max_blocks;
   $('#simGuard').checked = CFG.motion.guarded_place;
   $('#realGuard').checked = CFG.motion.guarded_place;
+  for (const [site, input] of Object.entries(trimInputs)) {
+    input.min = -CFG.motion.release_trim_limit_mm[site];
+    input.max = CFG.motion.release_trim_limit_mm[site];
+  }
+  showReleaseTrim(CFG.motion.release_trim_mm);
   $('#randN').replaceChildren(new Option('auto size', ''));
   for (let n = 1; n <= CFG.max_blocks; n++) $('#randN').add(new Option(n, n));
   logLine(`ready · software ${CFG.software_revision || '?'} · OpenGL backend: ${CFG.gl || 'n/a'} · ROS 2: ${CFG.ros ? 'found' : 'not found (simulation only)'} · robot: ${CFG.robot_name}`);

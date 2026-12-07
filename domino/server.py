@@ -32,7 +32,7 @@ from . import simsetup  # noqa: E402
 from .backends.base import RobotError, Stopped  # noqa: E402
 from .backends.ros import BridgeProcess, RosRobot, ros_available  # noqa: E402
 from .backends.sim import SimRobot  # noqa: E402
-from .config import RUNS_DIR, WEB_DIR, Config, robot_name  # noqa: E402
+from .config import RELEASE_TRIM_LIMIT_MM, RUNS_DIR, WEB_DIR, Config, checked_release_trim_mm, robot_name  # noqa: E402
 from .executor import Action, Executor, TaskError  # noqa: E402
 from .jobs import Job, Jobs  # noqa: E402
 from .kinematics import UR  # noqa: E402
@@ -64,7 +64,7 @@ class AppState:
         self.last_sim_ok: str | None = None    # structure fingerprint of the last successful sim rollout
         self.fk_err_mm: float | None = None    # |our FK - TF(base_link -> wrist_3_link)| measured at connect
 
-    def reload(self):
+    def reload(self, *, keep_scan=False):
         with self.lock:
             self.cfg = Config.load()
             self.gw = GripperWorld(self.cfg, max(12, sum(self.cfg.inventory.values())))
@@ -73,8 +73,9 @@ class AppState:
                 self.robot.depth_fit = self.cfg.depth_fit
             self.bridge.cfg = self.cfg
             self.last_sim_ok = None
-            self.scan = None
-            self.last_marker_check = None
+            if not keep_scan:
+                self.scan = None
+                self.last_marker_check = None
 
     def table_plane(self) -> pc.Plane:
         if self.plane is not None:
@@ -128,8 +129,9 @@ def _structure(data: dict) -> Structure:
         _bad(f"bad structure: {e}")
 
 
-def _fingerprint(s: Structure, cfg: Config) -> str:
-    return json.dumps([[b.kind or cfg.default_kind, b.orient, b.yaw, b.x, b.y, b.z] for b in s.blocks])
+def _fingerprint(s: Structure, cfg: Config, guarded: bool) -> str:
+    blocks = [[b.kind or cfg.default_kind, b.orient, b.yaw, b.x, b.y, b.z] for b in s.blocks]
+    return json.dumps([blocks, cfg.release_trim_mm, guarded], sort_keys=True)
 
 
 # ============================================================================= design
@@ -261,6 +263,12 @@ def _progress_hook(job: Job, feed: LiveFeed | None = None):
             job.set(placement_check=check)
             if job.kind == "real" and ST.rec is not None:
                 ST.rec.note("placement_check", job=job.id, **check)
+        elif t == "release_height":
+            check = {k: e[k] for k in ("planned_z_mm", "expected_open_z_mm", "measured_z_mm", "contact_z_mm")}
+            check["release_site"] = e.get("release_site")
+            job.set(release_height=check)
+            if job.kind == "real" and ST.rec is not None:
+                ST.rec.note("release_height", job=job.id, **check)
         elif t == "detect":
             job.set(detections=e.get("detections", []), warnings=e.get("warnings", []))
             if feed is not None and e.get("image") is not None:
@@ -297,13 +305,21 @@ def api_sim_start(data: dict = Body(...)):
             _bad(str(e))
     else:
         kinds = scan["kinds"]
-    fp = _fingerprint(s, cfg)
+    guard = cfg["motion"]["guarded_place"] if data.get("guard") is None else bool(data["guard"])
+    fp = _fingerprint(s, cfg, guard)
 
     def run(job: Job):
         ST.last_sim_ok = None
         run_dir = RUNS_DIR / job.id
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "structure.json").write_text(json.dumps(s.to_json(), indent=1))
+        from . import corner_marker as M
+        reference = cfg["workspace"].get("corner_marker")
+        plane = scan["plane"] if scan else None
+        if reference and scan is None:
+            # The stored marker and build area were observed on this surface. Put
+            # generated stock and the simulated print on the same physical plane.
+            plane = pc.Plane.from_frame(np.asarray(reference["T_base_build"]))
         if scan is not None:
             supply = [np.array(T) for T in scan["poses"]]
             job.log(f"digital twin: {len(supply)} blocks at the poses scanned on the real table")
@@ -311,7 +327,7 @@ def api_sim_start(data: dict = Body(...)):
             if unknown:
                 job.log(f"  twin includes confirmed blocks only; real planning also avoids {unknown} unidentified supply regions")
         else:
-            supply = simsetup.random_supply(cfg, n_supply, seed, kinds=kinds, orients=orients)
+            supply = simsetup.random_supply(cfg, n_supply, seed, kinds=kinds, orients=orients, plane=plane)
             job.log(f"supply (seed {seed}): " + ", ".join(f"{orients.count(o)} {o}" for o in g.ORIENTS))
         ST.sim_feed.clear()
         has_gl = S.gl_available()
@@ -319,9 +335,6 @@ def api_sim_start(data: dict = Body(...)):
         if not has_gl:
             job.log("no OpenGL backend: running the physics without video / simulated camera is impossible")
             raise RuntimeError("MuJoCo could not create an offscreen OpenGL context (tried egl, glfw, osmesa)")
-        plane = scan["plane"] if scan else None
-        from . import corner_marker as M
-        reference = cfg["workspace"].get("corner_marker")
         target_frame = simsetup.true_build_frame(cfg, plane)
         corner_tag = M.tag_from_reference(reference) if reference else None
         if reference and scan and "build_frame" in scan:
@@ -333,8 +346,7 @@ def api_sim_start(data: dict = Body(...)):
         try:
             ex = Executor(cfg, sim, log=job.log, on_event=_progress_hook(job))
             ex.set_speed(speed)
-            if data.get("guard") is not None:                 # set blocks down by feel (wrist force)?
-                ex.mo = dict(ex.mo, guarded_place=bool(data["guard"]))
+            ex.mo = dict(ex.mo, guarded_place=guard)
             ex.verify_each = bool(data.get("verify", True))
             rep = ex.run(s)
             targets = A.target_poses(s, cfg, target_frame)
@@ -349,7 +361,7 @@ def api_sim_start(data: dict = Body(...)):
             rep.error = f"blocks {bad} did not end up at their target pose in the physics simulation"
         job.result = {"ok": ok, "report": rep.to_json(), "placement": errs,
                       "video": f"/runs/{job.id}/rollout.mp4" if video and video.frames else None,
-                      "twin": scan is not None}
+                      "twin": scan is not None, "release_trim_mm": cfg.release_trim_mm, "guarded": guard}
         (run_dir / "result.json").write_text(json.dumps(job.result, indent=1, default=float))
         if ok:
             if cfg is ST.cfg:
@@ -484,6 +496,7 @@ def _status() -> dict:
             "inventory": ST.scan.get("inventory")},
            "sim_ok": ST.last_sim_ok is not None, "max_speed": cfg["real"]["max_speed"],
            "depth_fit": cfg.depth_fit, "touch_ready": ST.touch_ref is not None, "force": False,
+           "release_trim_mm": cfg.release_trim_mm, "release_hold": getattr(ST.robot, "release_hold", None),
            "session": None if ST.rec is None else ST.rec.root.name}
     r = ST.robot
     if r is not None:
@@ -503,15 +516,37 @@ def api_real_status():
     return _status()
 
 
+@app.post("/api/real/release-trim")
+def api_release_trim(data: dict = Body(...)):
+    """Save signed station-specific release adjustments without invalidating measured stock."""
+    try:
+        values = {surface: checked_release_trim_mm(surface, data.get(surface)) for surface in RELEASE_TRIM_LIMIT_MM}
+    except ValueError as e:
+        _bad(str(e))
+    with ST.lock:
+        _idle()
+        changed = values != ST.cfg.release_trim_mm
+        if changed:
+            motion = {f"release_trim_{surface}": mm / 1000 for surface, mm in values.items()}
+            Config.write_calibration(robot_name(), {"motion": motion})
+            ST.reload(keep_scan=True)
+            _rlog(f"[placement] release adjustment: table {values['table']:+g} mm, stack {values['stack']:+g} mm")
+    return {"release_trim_mm": values, "changed": changed}
+
+
 @app.post("/api/real/connect")
 def api_real_connect():
+    _idle()
     try:
         ST.bridge.ensure(log=print)
     except RobotError as e:
         _bad(str(e), 503)
-    was_closed = ST.robot.gripper_closed if ST.robot is not None else False
+    hold = (getattr(ST.robot, "release_hold", None) or
+            Config.read_calibration(robot_name()).get("info", {}).get("release_hold"))
+    was_closed = ST.robot.gripper_closed if ST.robot is not None else (None if hold else False)
     ST.robot = RosRobot(ST.cfg, ST.bridge.port)
     ST.robot.gripper_closed = was_closed               # a reconnect does not change what the gripper is doing
+    ST.robot.release_hold = hold
     ST.robot.depth_fit = ST.cfg.depth_fit
     if ST.rec is None:
         ST.rec = Recorder()
@@ -545,6 +580,7 @@ def api_real_connect():
 @app.post("/api/real/gripper")
 def api_real_gripper(data: dict = Body(...)):
     r = _robot()
+    previous_hold = r.release_hold
     act = data.get("action")
     try:
         if act == "toggle":
@@ -557,6 +593,7 @@ def api_real_gripper(data: dict = Body(...)):
                 _bad("select the observed gripper state: open or closed")
             r.confirm_gripper_state(data["closed"])
         elif act == "geometry":
+            _idle()
             patch = {}
             for k in ("open_width", "closed_width", "finger_thickness", "finger_width", "finger_length", "body_length"):
                 if data.get(k + "_mm") is not None:
@@ -565,7 +602,14 @@ def api_real_gripper(data: dict = Body(...)):
                 patch["closing_axis_deg"] = float(data["closing_axis_deg"])
             if patch.get("open_width", 1) < ST.cfg.dims[1] + 0.006:
                 _bad("the open width must be larger than the 25 mm block width plus clearance")
-            Config.write_calibration(robot_name(), {"gripper": patch}, step="gripper")
+            update = {"gripper": patch}
+            if any(k in patch and not np.isclose(patch[k], ST.cfg["gripper"][k]) for k in ("finger_length", "body_length")):
+                Config.unset_done(robot_name(), ["touch"])
+                ST.touch_ref = None
+                patch["tcp_z_trim"] = 0.0
+                update["motion"] = {f"release_trim_{site}": 0.0 for site in RELEASE_TRIM_LIMIT_MM}
+                _rlog("[gripper] fingertip length changed; repeat Step 5 fingertip touch-off before building")
+            Config.write_calibration(robot_name(), update, step="gripper")
             ST.reload()
         elif act == "direction":
             # No motion: the user looks at the gripper (pointing down, e.g. at the observe pose) and says how
@@ -623,6 +667,8 @@ def api_real_gripper(data: dict = Body(...)):
         _bad(str(e), 500)
     except Stopped:
         _bad("stopped", 409)
+    if previous_hold and not r.release_hold:
+        Config.write_calibration(robot_name(), {}, info={"release_hold": None})
     return _status()
 
 
@@ -728,7 +774,8 @@ def _save_touch(ex: Executor, res: dict, how: str) -> dict:
     if not (-0.04 < trim < 0.06):
         _bad(f"measured gripper length {res['length'] * 1000:.0f} mm looks wrong (expected about "
              f"{res['nominal'] * 1000:.0f} mm) - nothing was saved. Are the fingertips really touching the table?")
-    Config.write_calibration(robot_name(), {"gripper": {"tcp_z_trim": trim}}, step="touch",
+    Config.write_calibration(robot_name(), {"gripper": {"tcp_z_trim": trim},
+                                            "motion": {f"release_trim_{s}": 0.0 for s in RELEASE_TRIM_LIMIT_MM}}, step="touch",
                              info={"touch": {"gripper_length_mm": res["length"] * 1000, "trim_mm": trim * 1000, "how": how,
                                              "surface_z_mm": ST.touch_ref["z_surf"] * 1000 if ST.touch_ref else None,
                                              "xy": ST.touch_ref["xy"] if ST.touch_ref else None}})
@@ -917,6 +964,10 @@ def api_workspace_marker(data: dict = Body(...)):
     if data.get("action") != "register" or corner not in ("+x+y", "+x-y", "-x+y", "-x-y"):
         _bad("select a build plate corner")
     from . import corner_marker as M
+    # Older clients used this endpoint to locate the plate from an aligned print.
+    mode = data.get("mode", "printed_corner")
+    if mode not in ("saved_area", "printed_corner"):
+        _bad("select a build marker registration method")
     try:
         size_mm = M.validate_size_mm(data.get("size_mm", M.DEFAULT_SIZE_MM))
     except C.CalibError as exc:
@@ -933,14 +984,15 @@ def api_workspace_marker(data: dict = Body(...)):
         ex.bk.stop_event = job.stop_event
         ex.set_speed(min(0.3, ST.cfg["real"]["max_speed"]))
         ex.table = ST.table_plane()
-        job.log(f"looking for a {size_mm:g} mm black square at build corner {corner}")
-        reference = M.register(ex, corner, size_mm=size_mm)
+        job.log(f"looking near {corner} for the {size_mm:g} mm marker")
+        reference = M.register(ex, corner, size_mm=size_mm, mode=mode)
         updated = dict(ST.cfg["workspace"]["build"], **reference["build"])
         Config.write_calibration(robot_name(), {"workspace": {"build": updated, "corner_marker": _native(reference)}},
                                  step="workspace")
         ST.reload()
-        job.log(f"registered marker {reference['marker_id']} ({size_mm:g} mm) at build corner {corner}")
-        job.result = {"ok": True, "build": updated, "corner": corner, "size_mm": size_mm}
+        job.log("registered the fixed marker relative to the saved build area" if mode == "saved_area"
+                else f"located the build plate from the marker at corner {corner}")
+        job.result = {"ok": True, "build": updated, "corner": corner, "size_mm": size_mm, "mode": mode}
 
     try:
         job = ST.jobs.start("marker", run, "register build plate corner", sink=_sink())
@@ -951,7 +1003,9 @@ def api_workspace_marker(data: dict = Body(...)):
 
 @app.post("/api/real/scan")
 def api_real_scan(data: dict = Body(default={})):
-    _robot()
+    robot = _robot()
+    if robot.release_hold:
+        _bad(str(robot.release_hold), 409)
     design = _structure(data["structure"]) if "structure" in data else None
     if design is not None:
         with ST.lock:
@@ -994,10 +1048,13 @@ def api_real_scan(data: dict = Body(default={})):
 
 @app.post("/api/real/execute")
 def api_real_execute(data: dict = Body(...)):
-    _robot()
+    robot = _robot()
+    if getattr(robot, "release_hold", None):
+        _bad(str(robot.release_hold), 409)
     s = _structure(data["structure"])
     with ST.lock:
-        verdict = Gn.check(s, ST.cfg, ST.gw)
+        cfg = ST.cfg
+        verdict = Gn.check(s, cfg, ST.gw)
     if not verdict["ok"]:
         _bad(verdict["errors"][0]["msg"])
     done = Config.calibration_status(robot_name())["done"]
@@ -1005,8 +1062,10 @@ def api_real_execute(data: dict = Body(...)):
     missing = [v for k, v in names.items() if k not in done]
     if missing and not data.get("force"):
         _bad("not ready yet - still to do: " + "; ".join(missing))
-    if ST.last_sim_ok != _fingerprint(s, ST.cfg) and not data.get("force"):
-        _bad("run the simulation for this exact structure first (it must succeed before the real robot moves)")
+    guard = cfg["motion"]["guarded_place"] if data.get("guard") is None else bool(data["guard"])
+    fp = _fingerprint(s, cfg, guard)
+    if guard and not robot.has_force():
+        _bad("set-down by feel needs fresh wrist force feedback; check the sensor before executing", 409)
     speed = float(np.clip(float(data.get("speed", 0.3)), 0.05, ST.cfg["real"]["max_speed"]))
 
     def run(job: Job):
@@ -1014,23 +1073,30 @@ def api_real_execute(data: dict = Body(...)):
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "structure.json").write_text(json.dumps(s.to_json(), indent=1))
         if ST.rec is not None:
-            ST.rec.note("execute", job=job.id, structure=s.to_json(), speed=speed)
+            ST.rec.note("execute", job=job.id, structure=s.to_json(), speed=speed,
+                        release_trim_mm=cfg.release_trim_mm, guarded=guard)
         ex = _executor(job.log, _progress_hook(job))
         ex.bk.stop_event = job.stop_event
         ex.set_speed(speed)
         ex.verify_each = bool(data.get("verify", True))          # look at every block after placing it, put it right
-        if data.get("guard") is not None:                     # set blocks down by feel (wrist force)?
-            ex.mo = dict(ex.mo, guarded_place=bool(data["guard"]))
+        ex.mo = dict(ex.mo, guarded_place=guard)
         job.log(f"executing on the real robot at {speed * 100:.0f} % speed - keep a hand on the E-stop")
-        rep = ex.run(s)
-        job.result = {"ok": rep.ok, "report": rep.to_json()}
+        try:
+            rep = ex.run(s)
+        finally:
+            if ex.bk.release_hold:
+                Config.write_calibration(robot_name(), {}, info={"release_hold": ex.bk.release_hold})
+        job.result = {"ok": rep.ok, "report": rep.to_json(), "release_trim_mm": cfg.release_trim_mm, "guarded": guard}
         (run_dir / "result.json").write_text(json.dumps(job.result, indent=1, default=float))
         if not rep.ok:
             job.state = "stopped" if job.stop_event.is_set() else "failed"
             job.error = rep.error
 
     try:
-        job = ST.jobs.start("real", run, "real robot execution", sink=_sink())
+        with ST.lock:
+            if cfg is not ST.cfg or (ST.last_sim_ok != fp and not data.get("force")):
+                _bad("simulate this structure with the current release adjustment and contact setting first", 409)
+            job = ST.jobs.start("real", run, "real robot execution", sink=_sink())
     except RuntimeError as e:
         _bad(str(e), 409)
     return {"job": job.id}

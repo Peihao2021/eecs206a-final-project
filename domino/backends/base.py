@@ -33,6 +33,7 @@ class RobotBackend:
     def __init__(self):
         self.stop_event = threading.Event()
         self.gripper_closed = False
+        self.release_hold: str | None = None    # a failed placement still has a block in the jaws
         self.speed_scale = 1.0
         self.depth_fit: tuple | None = None    # (k1, k2): true z = k1 z + k2 z^2 (found by the calibration)
         self.raw_depth = False                 # True while calibrating: hand out the uncorrected depth
@@ -85,6 +86,10 @@ class RobotBackend:
     def check_stop(self):
         if self.stop_event.is_set():
             raise Stopped()
+
+    def check_release_hold(self):
+        if self.release_hold:
+            raise RobotError(self.release_hold)
 
     def annotate(self, text: str, sub: str | None = None) -> None:
         """Status text for the video / UI."""

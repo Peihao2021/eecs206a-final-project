@@ -28,7 +28,9 @@ def run(port):
         app = server.AppState()
         cfg = app.cfg
         app.plane = simsetup.tilted_table(cfg, 1.2, .6)
-        wrist = BenchWrist(cfg, [], table_plane=app.plane)
+        physical_marker = {"id": 23, "dictionary": "DICT_4X4_250", "size": 0.047,
+                           "xy": [0.53, 0.34], "yaw": np.radians(-42)}
+        wrist = BenchWrist(cfg, [], table_plane=app.plane, corner_tag=physical_marker)
         app.robot = wrist
         try:
             ex = Executor(cfg, wrist)
@@ -70,6 +72,34 @@ def run(port):
                     assert e.status_code == 409
                 new = server.api_real_workspace({"action":"set","build":{"yaw_deg":35}})
                 assert new["workspace"]["corner_marker"] is None and new["workspace"]["build"]["yaw_deg"]==35
+                area = new["workspace"]["build"]
+                register = {"action": "register", "mode": "saved_area", "corner": "+x+y", "size_mm": 47}
+                wrist.close()   # let the job thread own a fresh simulated-camera GL context
+                server.api_workspace_marker(register)
+                app.jobs.current.thread.join(30)
+                assert app.jobs.current.state == "done", app.jobs.current.error
+                app.reload()
+                reference = app.cfg["workspace"]["corner_marker"]
+                assert reference["mode"] == "saved_area" and reference["size_mm"] == 47
+                assert app.cfg["workspace"]["build"] == area
+                np.testing.assert_allclose(np.array(reference["T_base_tag"])[:2, 3], physical_marker["xy"], atol=0.001)
+                material = app.cfg.default_kind
+                design = {"blocks": [{"kind": material, "orient": "flat", "yaw": 0, "x": 0, "y": 0,
+                                      "z": app.cfg.dims_for(material)[2] * 500}]}
+                app.cfg["sim"].update(video_size=[320, 180], video_speedup=15)
+                with patch.object(server, "RUNS_DIR", Path(tmp)):
+                    server.api_sim_start({"structure": design, "stock_pose": "flat", "blocks": 1})
+                    app.jobs.current.thread.join(40)
+                    sim_job = app.jobs.current
+                    assert sim_job.state == "done", sim_job.error
+                    assert sim_job.result["placement"][0]["ok"]
+                    assert all(c["status"] == "aligned" for c in sim_job.result["report"]["marker_checks"])
+                # A moved or swapped print must not silently revive an old reference on a failed registration.
+                server.api_workspace_marker({**register, "size_mm": 39})
+                app.jobs.current.thread.join(30)
+                assert app.jobs.current.state == "failed" and "observed sides" in app.jobs.current.error
+                app.reload()
+                assert app.cfg["workspace"]["corner_marker"] is None and app.cfg["workspace"]["build"] == area
                 try:
                     server.api_real_workspace({"action":"set","supply":{"center":[float('nan'),0]}})
                     raise AssertionError("nonfinite position saved")

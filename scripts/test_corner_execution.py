@@ -18,11 +18,13 @@ class CornerExecutionTest(unittest.TestCase):
     def setUpClass(cls):
         cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
         cls.tag = corner_marker.tag_spec(cfg.T_base_build, cfg["workspace"]["build"]["size"], "+x+y")
+        cls.tag["xy"][0] += 0.024
+        cls.tag["yaw"] += np.radians(34)
         cls.kinds = ["thick", "thin"]
         cls.stock = simsetup.random_supply(cfg, 2, 3, kinds=cls.kinds)
         sim = SimRobot(cfg, cls.stock, tag=cls.tag, block_kinds=cls.kinds)
         try:
-            cls.reference = corner_marker.register(Executor(cfg, sim, log=lambda _: None), "+x+y")
+            cls.reference = corner_marker.register(Executor(cfg, sim, log=lambda _: None), "+x+y", mode="saved_area")
         finally:
             sim.close()
         cls.cfg = cfg.copy({"workspace": {"build": cls.reference["build"], "corner_marker": cls.reference}})

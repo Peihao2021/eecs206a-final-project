@@ -95,12 +95,14 @@ motion:
   side_heights: [0.034, 0.030, 0.038]
   flat_tip_clearance: 0.0025   # fingertip height above the surface when pinching a flat block
   place_drop: 0.0010           # release height above the support when contact-guided placement is inactive [m]
+  release_trim_table: 0.0      # final build-table placement only, base Z [m], negative lowers; +/-3 mm
+  release_trim_stack: 0.0      # final placement on other blocks, base Z [m], negative lowers; +/-2 mm
   upper_upright_drop: 0.0030   # open-loop standoff for a slender post on a fully supporting upper storey [m]
   guarded_place: false         # true: with a wrist force signal, lower the block until the support is FELT, then let go
   place_search: 0.004          # ... feeling for it from this far above to this far below the expected height
   place_force: 6.0             # N, contact threshold during the slow search (8 mm/s)
   place_backoff: 0.0007        # after the contact: lift this much, so nothing is pressed while the fingers open
-  place_force_fast: 15.0       # N, anything felt earlier on the way down: stop and let go right there
+  place_force_fast: 15.0       # N, unexpected contact during the faster approach stops motion with jaws closed
   touch_speed: 0.008           # m/s during the search
   touch_gap: 0.0020            # gap left to a neighbour the design says is touching (absorbs placement error)
   slide_height: 0.0025         # slide towards a touching neighbour this far above the support, then lower

@@ -202,12 +202,16 @@
         <div id="workInfo" class="muted small"></div>
         <details id="markerControls">
           <summary>Build plate corner marker (optional)</summary>
-          <p class="muted small">Measure the printed black square without the white margin. Align +X and +Y with the design axes and leave a 5 mm gap to each board edge. Keep the marker fixed during the build.</p>
+          <label>Use the marker to <select id="markerMode">
+            <option value="saved_area">Track the saved build area</option>
+            <option value="printed_corner">Locate a plate from an aligned corner</option>
+          </select></label>
+          <p id="markerSetupHint" class="muted small">Save the build area first. Fix the marker flat near the selected corner, with the whole square visible. The wrist measures its offset and angle. Keep it fixed relative to the build area.</p>
           <p><a href="/corner-marker-23.pdf" target="_blank" rel="noopener">Print ID 23 · 50 mm at 100% scale</a></p>
           <label class="inl">Black square side [mm] <input id="markerSize" type="number" step="any" min="0" required value="50"></label>
-          <p class="muted small">Enter the measured side (e.g. 47). Click Locate plate from marker to apply changes.</p>
-          <label>Plate corner <select id="markerCorner"><option>+x+y</option><option>+x-y</option><option>-x+y</option><option>-x-y</option></select></label>
-          <div class="row"><button id="markerRegister">Locate plate from marker</button><button id="markerClear">Disable marker</button></div>
+          <p class="muted small">Measure the black square without its white margin. Enter the measured side, then register.</p>
+          <label>Look near corner <select id="markerCorner"><option>+x+y</option><option>+x-y</option><option>-x+y</option><option>-x-y</option></select></label>
+          <div class="row"><button id="markerRegister">Register marker for saved area</button><button id="markerClear">Disable marker</button></div>
           <div id="markerInfo" class="muted small" aria-live="polite"></div>
         </details>
       </div>
@@ -219,10 +223,21 @@
         <div class="row"><button id="twinBtn">② Simulate with the scanned blocks</button></div>
         <label>Robot speed <span id="realSpeedLbl">30%</span><input type="range" id="realSpeed" min="10" max="60" step="5" value="30"></label>
         <label class="check" title="After every block the camera looks at the build area. The log says how far the block is from its target; a block that moved, fell over or is missing is picked up and placed again."><input type="checkbox" id="realVerify" checked> check every block after placing it and put it right if needed</label>
-        <label class="check" title="Lowers each block slowly until the wrist force sensor feels the support, lifts 0.7 mm and lets go. Unchecked: lets go 1 mm above the expected height."><input type="checkbox" id="realGuard"> set blocks down by feel (wrist force sensor) — use it once ② Auto touch has worked</label>
+        <label class="check"><input type="checkbox" id="realGuard"> set blocks down by feel (wrist force sensor) — use it once ② Auto touch has worked</label>
+        <details id="releaseControls">
+          <summary>Adjust release height (mm)</summary>
+          <p class="muted small">Negative lowers, positive raises. With wrist force, this adjusts where to probe for support. With force off, it adjusts the opening height down to the predicted surface. For a 10–20 mm drop, repeat Step 5 fingertip touch-off.</p>
+          <div class="grid2">
+            <label>On the table (mm)<input type="number" id="trimTable" required step="any" value="0"></label>
+            <label>On blocks (mm)<input type="number" id="trimStack" required step="any" value="0"></label>
+          </div>
+          <button id="saveReleaseTrim">Save release height</button><span id="releaseTrimNote" class="small muted" aria-live="polite"></span>
+        </details>
+        <div id="releaseHold" class="verdict bad" role="alert"></div>
         <button id="execBtn" class="go big">③ EXECUTE ON THE ROBOT</button>
         <div id="runInventory" class="muted small" aria-live="polite"></div>
         <ol id="realSteps" class="plan"></ol>
+        <div id="openingHeight" class="muted small" aria-live="polite"></div>
         <div id="placementCheck" class="muted small" aria-live="polite"></div>
         <div id="realResult"></div>
       </div>

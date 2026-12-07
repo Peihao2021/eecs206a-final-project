@@ -268,6 +268,7 @@ class RosRobot(RobotBackend):
                 raise
 
     def _execute_locked(self, traj, guard):
+        self.check_release_hold()
         self.check_stop()
         q_now = self.get_q()
         err = float(np.abs(q_now - traj.q[0]).max())
@@ -375,6 +376,8 @@ class RosRobot(RobotBackend):
         self.check_stop()
         with self._grip_lock:
             self._toggle()
+            if self.gripper_closed is False:
+                self.release_hold = None
         self.wait(self.cfg["gripper"]["toggle_time"])
 
     def _toggle(self):
@@ -401,9 +404,12 @@ class RosRobot(RobotBackend):
         with self._grip_lock:
             self.req("gripper_state")
             self.gripper_closed = closed
+            if not closed:
+                self.release_hold = None
 
     def set_gripper(self, closed: bool) -> None:
         with self._grip_lock:
+            self.check_release_hold()
             if closed == self.gripper_closed:
                 return
             self._toggle()

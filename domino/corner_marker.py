@@ -41,9 +41,27 @@ def tag_spec(T_base_build, build_size_m, corner, marker_id=23, gap_mm=5, size_mm
 
 
 def tag_from_reference(reference, *, build_frame=None):
-    return tag_spec(reference["T_base_build"] if build_frame is None else build_frame,
-                    reference["build_size_m"], reference["corner"], reference["marker_id"],
-                    reference["gap_mm"], reference["size_mm"])
+    """Recreate the measured print on the registered plate or on a scanned twin plate."""
+    base_build, base_tag = _reference_poses(reference)
+    tag = base_tag if build_frame is None else np.asarray(build_frame) @ g.inv_T(base_build) @ base_tag
+    return {"id": reference["marker_id"], "dictionary": DICTIONARY,
+            "size": validate_size_mm(reference["size_mm"]) / 1000,
+            "xy": tag[:2, 3].tolist(), "yaw": float(np.arctan2(tag[1, 0], tag[0, 0]))}
+
+
+def _reference_poses(reference):
+    frames = []
+    for key in ("T_base_build", "T_base_tag"):
+        try:
+            T = np.asarray(reference.get(key), dtype=float)
+        except (ValueError, TypeError):
+            raise C.CalibError(f"invalid registered {key}; register the marker again") from None
+        if (T.shape != (4, 4) or not np.isfinite(T).all() or not np.allclose(T[3], [0, 0, 0, 1])
+                or not np.allclose(T[:3, :3].T @ T[:3, :3], np.eye(3), atol=1e-5)
+                or np.linalg.det(T[:3, :3]) < 0):
+            raise C.CalibError(f"invalid registered {key}; register the marker again")
+        frames.append(T)
+    return frames
 
 
 def _clock(ex):
@@ -108,12 +126,6 @@ def _measure(frame, Tbc, marker_id, now, after, size_mm=DEFAULT_SIZE_MM):
     return tag, float(frame.stamp), float(np.arctan2(Tbc[1, 0], Tbc[0, 0]))
 
 
-def _build(tag, offset):
-    frame = tag.copy()
-    frame[:3, 3] -= tag[:3, :2] @ offset
-    return frame
-
-
 def _on_table(ex, frame):
     xy = frame[:2, 3]
     return ex.plane_at(xy).frame(xy, np.arctan2(frame[1, 0], frame[0, 0]))
@@ -141,43 +153,53 @@ def _look(ex, xy, yaw, marker_id, after, size_mm):
     return _measure(frame, Tbc, marker_id, _clock(ex), after, size_mm)
 
 
-def _pair(first, second, size, offset):
+def _pair(first, second, size, tag_to_build):
     tag1, _, yaw1 = first
     tag2, _, yaw2 = second
     if abs(np.sin(yaw2 - yaw1)) < 0.45:
         raise C.CalibError("two different wrist headings are required to confirm plate registration")
-    delta = _difference(_build(tag1, offset), _build(tag2, offset), size)
+    delta = _difference(tag1 @ tag_to_build, tag2 @ tag_to_build, size)
     if not _quiet(delta):
         raise C.CalibError("corner-marker measurements from the two wrist headings disagree")
     return C._avg_T([tag1, tag2])
 
 
-def register(ex, corner, marker_id=23, gap_mm=5, size_mm=DEFAULT_SIZE_MM):
-    """Use the approximately configured area to find the fixed marker and establish the precise build frame."""
+def register(ex, corner, marker_id=23, gap_mm=5, size_mm=DEFAULT_SIZE_MM, *, mode="printed_corner"):
+    """Measure a fixed print relative to the saved area, or locate the plate from an aligned corner fixture."""
     if isinstance(marker_id, bool) or not isinstance(marker_id, (int, np.integer)) or not 0 <= marker_id < 250:
         raise C.CalibError("marker ID must be an integer from 0 to 249 in DICT_4X4_250")
     size = np.asarray(ex.cfg["workspace"]["build"]["size"], float)
     size_mm = validate_size_mm(size_mm)
-    offset = _offset(size, corner, gap_mm, size_mm)
-    approx = ex.T_base_build
+    if mode not in ("saved_area", "printed_corner") or corner not in CORNERS:
+        raise C.CalibError("select a registration method and a corner to observe")
+    cfg_build = ex.cfg["workspace"]["build"]
+    approx = ex.plane_at(cfg_build["center"]).frame(cfg_build["center"], np.radians(cfg_build["yaw_deg"]))
+    # In saved-area mode the corner only centres the first camera view.
+    offset = (np.asarray(CORNERS[corner]) * size / 2 if mode == "saved_area"
+              else _offset(size, corner, gap_mm, size_mm))
     spot = (approx[:3, 3] + approx[:3, :2] @ offset)[:2]
     yaw = float(np.arctan2(approx[1, 0], approx[0, 0]))
     first = _look(ex, spot, yaw, marker_id, 0.0, size_mm)
     second = _look(ex, first[0][:2, 3], first[2] + np.pi / 3, marker_id, first[1], size_mm)
-    tag = _pair(first, second, size, offset)
-    if np.linalg.norm(tag[:2, 3] - spot) > 0.12:
+    tag_to_build = (g.inv_T(first[0]) @ approx if mode == "saved_area"
+                    else g.make_T(p=np.r_[-offset, 0.0]))
+    tag = _pair(first, second, size, tag_to_build)
+    if mode == "printed_corner" and np.linalg.norm(tag[:2, 3] - spot) > 0.12:
         raise C.CalibError("marker lies far from the selected corner; roughly place the build area first")
     if ex.table_build is not None or ex.table is not None:
         if abs(ex.z_table(tag[:2, 3]) - tag[2, 3]) > 0.004:
             raise C.CalibError("marker lies above or below the previously measured tabletop")
-    build = _build(tag, offset)
+    build = approx if mode == "saved_area" else tag @ tag_to_build
     if np.linalg.norm(build[:2, 3] - approx[:2, 3]) > 0.12:
         raise C.CalibError("marker axes place the plate outside the approximate build area; check printed +x/+y and the selected corner")
     ex._corner_marker_last_stamp = second[1]
-    return {"version": 1, "dictionary": DICTIONARY, "marker_id": int(marker_id), "size_mm": size_mm,
-            "corner": corner, "gap_mm": float(gap_mm), "build_size_m": size.tolist(),
+    layout = {"gap_mm": float(gap_mm)} if mode == "printed_corner" else {}
+    area = ({"center": list(cfg_build["center"]), "yaw_deg": cfg_build["yaw_deg"]} if mode == "saved_area"
+            else {"center": build[:2, 3].tolist(), "yaw_deg": float(np.degrees(np.arctan2(build[1, 0], build[0, 0])))})
+    return {"version": 2, "mode": mode, "dictionary": DICTIONARY, "marker_id": int(marker_id), "size_mm": size_mm,
+            "corner": corner, **layout, "build_size_m": size.tolist(),
             "T_base_tag": tag.tolist(), "T_base_build": build.tolist(), "stamp": second[1],
-            "build": {"center": build[:2, 3].tolist(), "yaw_deg": float(np.degrees(np.arctan2(build[1, 0], build[0, 0])))}}
+            "build": area}
 
 
 def check(ex, reference, *, frozen_frame=None, view=None):
@@ -194,19 +216,17 @@ def check(ex, reference, *, frozen_frame=None, view=None):
     size = np.asarray(ex.cfg["workspace"]["build"]["size"], float)
     try:
         size_mm = validate_size_mm(reference.get("size_mm"))
+        baseline, base_tag = _reference_poses(reference)
     except C.CalibError as exc:
         return {**result, "status": "unsafe", "message": str(exc)}
-    if (reference.get("version") != 1 or reference.get("dictionary") != DICTIONARY
+    if (reference.get("version") not in (1, 2) or reference.get("dictionary") != DICTIONARY
             or not np.array_equal(reference.get("build_size_m"), size)):
         return {**result, "status": "unsafe", "message": "the layout or marker specification changed; register it again"}
-    baseline = np.asarray(reference.get("T_base_build"), dtype=float)
-    if baseline.shape != (4, 4) or not np.isfinite(baseline).all() or not np.allclose(baseline[:3, :3].T @ baseline[:3, :3], np.eye(3), atol=1e-5):
-        return {**result, "status": "unsafe", "message": "invalid registered build frame"}
     frozen = frozen_frame is not None
     target = np.asarray(frozen_frame) if frozen else baseline
     aligned_frame = target if frozen else _on_table(ex, target)
-    offset = _offset(size, reference["corner"], reference["gap_mm"], size_mm)
-    spot = (target[:3, 3] + target[:3, :2] @ offset)[:2]
+    tag_to_build = g.inv_T(base_tag) @ baseline
+    spot = (target @ g.inv_T(tag_to_build))[:2, 3]
     yaw = float(np.arctan2(target[1, 0], target[0, 0]))
     marker_id = reference["marker_id"]
     after = getattr(ex, "_corner_marker_last_stamp", 0.0)
@@ -220,7 +240,7 @@ def check(ex, reference, *, frozen_frame=None, view=None):
         if first is None:
             first = _look(ex, spot, yaw, marker_id, after, size_mm)
         ex._corner_marker_last_stamp = first[1]
-        delta = _difference(_build(first[0], offset), target, size)
+        delta = _difference(first[0] @ tag_to_build, target, size)
         result.update(delta, stamp=first[1], views=1)
         if _quiet(delta):
             return {**result, "status": "aligned", "T_base_build": aligned_frame.tolist(), "message": "corner marker agrees with the build frame"}
@@ -228,7 +248,7 @@ def check(ex, reference, *, frozen_frame=None, view=None):
         ex._corner_marker_last_stamp = second[1]
         result.update(stamp=second[1], views=2)
         try:
-            observed = _build(_pair(first, second, size, offset), offset)
+            observed = _pair(first, second, size, tag_to_build) @ tag_to_build
         except C.CalibError as exc:
             return {**result, "status": "unsafe", "message": str(exc)}
     except (C.CalibError, PlanError, TaskError) as exc:

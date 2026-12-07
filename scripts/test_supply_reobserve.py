@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 from collections import Counter
 from types import SimpleNamespace
+from time import perf_counter
 
 import numpy as np
 
@@ -203,6 +204,201 @@ def pregrasp_tracking():
             np.testing.assert_array_equal(sb.T, original)
 
 
+def damaged_prints(palette, mode="printed"):
+    """Six thin prints, four complete depth faces, two eroded tops in one sector, two thick neighbours."""
+    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    ex = Executor(cfg, RobotBackend(), log=lambda _: None)
+    centre = np.array(cfg["workspace"]["supply"]["center"])
+    plane = pc.Plane.level(cfg.table_z)
+    sites = centre + np.array([[-.05, -.04], [-.12, -.05], [-.13, .055], [-.05, .115],
+                               [.035, .025], [.102, .11], [.07, -.095], [-.11, -.12]])
+    kinds = ["thin"] * 6 + ["thick"] * 2
+    poses = ["upright", "flat", "upright", "side", "flat", "upright", "upright", "flat"]
+    if mode == "half-thick":
+        kinds[0] = "thick"
+    calls = []
+    old_sector = []
+    for_colour = {"light": ([232, 227, 215], [204, 199, 187]), "dark": ([29, 24, 44], [69, 76, 80]),
+                  "hue": ([48, 130, 139], [158, 94, 40]), "no-contrast": ([143]*3, [143]*3)}
+    table_rgb, print_rgb = map(np.asarray, for_colour[palette])
+
+    def look(xy, h, axis=None, label=""):
+        calls.append(label)
+        T = g.make_T(g.rot_z(0 if axis is None else axis) @ np.diag([1, -1, -1]), [*xy, h + cfg.table_z])
+        tops = [(site, 0.15 + 0.19*i, g.block_height(pose, cfg.dims_for(kind)), *g.block_footprint(pose, cfg.dims_for(kind)))
+                for i, (site, kind, pose) in enumerate(zip(sites, kinds, poses))]
+        frame = render(cfg, T, plane, tops)
+        points, pixels = pc.deproject(frame.depth, frame.K)
+        world = points @ T[:3, :3].T + T[:3, 3]
+        elevation = plane.height(world)
+        y, x = pixels.T
+        rgb = np.broadcast_to(table_rgb, (*frame.depth.shape, 3)).astype(float).copy()
+        rgb[y[elevation > .006], x[elevation > .006]] = print_rgb
+        for i in (0, 1):
+            site, yaw, height, length, width = tops[i]
+            along = (world[:, :2] - site) @ [np.cos(yaw), np.sin(yaw)]
+            across = (world[:, :2] - site) @ [-np.sin(yaw), np.cos(yaw)]
+            face = (abs(elevation - height) < 0.0005) & (abs(along) <= length/2) & (abs(across) <= width/2)
+            damaged = face & (along > (-0.0025 if i == 0 else -0.003))
+            if mode == "half-thick" and i == 0:
+                damaged = face & (across > 0)
+            if mode in ("no-depth", "sticker"):
+                damaged = face
+            frame.depth[y[damaged], x[damaged]] = 0
+            if mode == "sticker":
+                frame.depth[y[face], x[face]] = h
+        if mode == "single-view" and label == "confirm supply sector":
+            rgb[:] = table_rgb
+        rng = np.random.default_rng(882 + len(calls))
+        illumination = np.linspace(-9, 9, rgb.shape[1])[None, :, None]
+        frame.color[:] = np.clip(rgb + illumination + rng.normal(0, 1, rgb.shape), 0, 255).astype(np.uint8)
+        valid = frame.depth > 0
+        frame.depth[valid] += rng.normal(0, 0.0007, np.count_nonzero(valid)).astype(np.float32)
+        frame.depth[rng.random(frame.depth.shape) < 0.04] = 0
+        frame.stamp = len(calls)
+        if label == "search supply sector":
+            old_sector.extend(pc.detect_blocks(frame, T, cfg, roi=cfg.supply_polygon())[0])
+        return frame, T
+
+    ex.look = look
+    dets = ex.scan(check_build=False)
+    before = sum(d.kind == "thin" for d in dets)
+    ex.complete_supply_scan(Structure([Block("flat", 0, 0, 0, 0, kind="thin") for _ in range(5)]), set(), dets)
+    count = Counter(d.kind for d in dets)
+    added = [d for d in dets if d.outline_source == "rgb+depth"]
+    print(f"{palette} / {mode}: overview {before}, final {dict(count)}, RGB-D {len(added)}")
+    if mode in ("no-depth", "single-view", "sticker") or palette == "no-contrast":
+        assert count["thin"] == 4 and not added, (count, added, calls)
+    else:
+        assert before == 4 and count == Counter(kinds), (before, count, calls)
+        assert len(added) == 2, [d.to_json() for d in dets]
+        for d in added:
+            index = np.argmin(np.linalg.norm(sites - d.xy, axis=1))
+            assert (d.kind, d.orient) == (kinds[index], poses[index])
+            assert np.linalg.norm(d.xy - sites[index]) < 0.0025
+            expected_yaw = 0.15 + 0.19 * index
+            assert abs(g.wrap_pi(2 * (d.yaw - expected_yaw))) < np.radians(10)
+            assert not any(np.linalg.norm(a.xy - sites[index]) < 0.012 and a.kind == d.kind for a in old_sector)
+            sb = next(s for s in ex.supply if np.linalg.norm(s.T[:2, 3] - d.xy) < .005)
+            assert ex.refine(sb), sb
+    return count
+
+
+def tilted_colour_outlines():
+    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    centre = np.array([.50, 0])
+    normal = np.array([.045, -.030, 1.0])
+    normal /= np.linalg.norm(normal)
+    table = pc.Plane(normal, -normal @ [*centre, cfg.table_z])
+    yaw = .48
+    R = g.rot_z(yaw)[:2, :2]
+    roi = centre + np.array([[-.06, -.06], [.06, -.06], [.06, .06], [-.06, .06]]) @ R.T
+    T = g.make_T(g.rot_z(.19) @ np.diag([1, -1, -1]), [*centre, cfg.table_z + .33])
+    for scenario in ("inside", "outside", "printed-on-stock", "touching"):
+        offset = .056 if scenario == "inside" else .064 if scenario == "outside" else 0.
+        xy = centre + R @ [offset, 0.]
+        length, width = {"printed-on-stock": (.075, .050), "touching": (.025, .020)}.get(scenario, (.025, .010))
+        frame = render(cfg, T, table, [(xy, yaw, .05, length, width)])
+        points, pixels = pc.deproject(frame.depth, frame.K)
+        world = points @ T[:3, :3].T + T[:3, 3]
+        top = abs(table.height(world) - .05) < 0.0002
+        base = table.frame(xy, yaw)
+        local = (world - base[:3, 3]) @ base[:3, :3]
+        py, px = pixels.T
+        frame.color[:] = [120, 120, 130]
+        face = top & (abs(local[:, 0]) < .0125) & (abs(local[:, 1]) < .005)
+        if scenario == "touching":
+            frame.color[py[top], px[top]] = [190, 180, 140]
+            face = top & (local[:, 1] > 0)
+        frame.color[py[face], px[face]] = [90, 145, 100]
+        if scenario in ("inside", "outside"):
+            missing = face & (local[:, 0] > -.0025)
+            frame.depth[py[missing], px[missing]] = 0
+        found, _, measured, _ = pc.detect_blocks(frame, T, cfg, roi=roi, colour_edges=True)
+        assert abs(table.tilt_deg - measured.tilt_deg) < .1
+        if scenario == "inside":
+            d, = found
+            assert d.outline_source == "rgb+depth" and (d.kind, d.orient) == ("thin", "upright")
+            assert np.linalg.norm(d.xy - xy) < .002
+        else:
+            assert not any(d.kind == "thin" for d in found), (scenario, found)
+
+
+def rendered_stereo_prints():
+    from domino import assembly, generator, simsetup
+    from domino.backends.sim import SimRobot
+
+    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    sites = np.array(cfg["workspace"]["supply"]["center"]) + np.array(
+        [[-.05, -.04], [-.12, -.05], [-.13, .055], [-.05, .115], [.035, .025], [.102, .11], [.07, -.095], [-.11, -.12]])
+    kinds = ["thin"] * 6 + ["thick"] * 2
+    design = Structure([Block("flat", 0, 0, 0, 0, kind="thin") for _ in range(5)])
+    for poses in (["upright"] * 8, ["upright", "flat", "upright", "side", "flat", "upright", "upright", "flat"]):
+        Ts = [g.block_pose(pose, .15 + .19*i, sites[i], cfg.table_z, cfg.dims_for(kinds[i])) for i, pose in enumerate(poses)]
+        for edge_loss in (None, -.0025, -.00325, -.004):
+            sim = SimRobot(cfg, Ts, block_kinds=kinds)
+            try:
+                ex = Executor(cfg, sim, log=lambda _: None, verify=True)
+                original = ex.look
+                calls = []
+
+                def look(xy, height, axis=None, label=""):
+                    frame, camera = original(xy, height, axis, label)
+                    calls.append(label)
+                    if edge_loss is None:
+                        return frame, camera
+                    points, pixels = pc.deproject(frame.depth, frame.K)
+                    world = points @ camera[:3, :3].T + camera[:3, 3]
+                    for i in (0, 1):
+                        pose, angle, _ = g.classify_block_R(sim.block_poses()[i][:3, :3])
+                        dims = cfg.dims_for(kinds[i])
+                        level = cfg.table_z + g.block_height(pose, dims)
+                        along = (world[:, :2] - sites[i]) @ [np.cos(angle), np.sin(angle)]
+                        across = (world[:, :2] - sites[i]) @ [-np.sin(angle), np.cos(angle)]
+                        length, width = g.block_footprint(pose, dims)
+                        face = (abs(world[:, 2] - level) < .005) & (abs(along) < length/2 + .006) & (abs(across) < width/2 + .006)
+                        bad = pixels[face & (along > edge_loss)]
+                        frame.depth[bad[:, 0], bad[:, 1]] = 0
+                    return frame, camera
+
+                ex.look = look
+                dets = ex.scan(check_build=False)
+                before = Counter(d.kind for d in dets)
+                start = perf_counter()
+                ex.complete_supply_scan(design, set(), dets)
+                elapsed = perf_counter() - start
+                accepted = Counter(d.kind for d in dets)
+                print(f"Rendered stereo ({poses[1]}, loss {edge_loss}): {before['thin']} -> {accepted['thin']} thin,"
+                      f" {len(calls)} views, stock search {elapsed:.3f} s (simulated motion)")
+                if edge_loss is None:
+                    assert accepted == before == Counter(kinds) and calls == ["scan supply"]
+                else:
+                    assert before["thin"] == 4 and accepted["thin"] >= 5 and accepted["thick"] == 2, (before, accepted)
+                    added = [d for d in dets if d.outline_source == "rgb+depth"]
+                    assert added and len(calls) <= 9
+                    for d in added:
+                        i = np.argmin(np.linalg.norm(sites - d.xy, axis=1))
+                        assert i < 2 and (d.kind, d.orient) == (kinds[i], poses[i])
+                        assert np.linalg.norm(d.xy - sites[i]) < .0025
+                        sb = next(s for s in ex.supply if np.linalg.norm(s.T[:2, 3] - d.xy) < .005)
+                        assert ex.refine(sb)
+                        _, angle, _ = g.classify_block_R(sb.T[:3, :3])
+                        assert np.linalg.norm(sb.T[:2, 3] - sites[i]) < .0025
+                        assert abs(g.wrap_pi(2 * (angle - (.15 + .19*i)))) < np.radians(12)
+                if poses[1] == "flat" and edge_loss == -.0025:
+                    bridge = generator.preset("pillars", cfg)
+                    report = ex.run(bridge)
+                    sim.wait(.5)
+                    errors = simsetup.placement_errors(assembly.target_poses(bridge, cfg), sim.block_poses(),
+                                                       [b.kind for b in bridge.blocks], kinds)
+                    assert report.ok and len(report.steps) == 7 and all(e["ok"] for e in errors), (report.error, errors)
+                    print(f"Two partial supply faces: seven-block bridge built,"
+                          f" max position {max(e['pos_mm'] for e in errors):.2f} mm,"
+                          f" max angle {max(e['ang_deg'] for e in errors):.2f} deg")
+            finally:
+                sim.close()
+
+
 if __name__ == "__main__":
     actual = [(0, 0.010), (0.065, 0.020)]
     wide = [(0, 0.015), (0.065, 0.020)]
@@ -219,8 +415,15 @@ if __name__ == "__main__":
     xs = (-0.09, -0.03, 0.03, 0.09)
     assert len(scan([(x, 0.015) for x in xs], [(x, 0.010) for x in xs], 3)) == 3
     print("OK: clean overview, resolved material, persistent ambiguity, neighbour association and three-view budget")
+    for palette in ("light", "dark", "hue", "no-contrast"):
+        damaged_prints(palette)
+    for mode in ("no-depth", "half-thick", "single-view", "sticker"):
+        damaged_prints("hue", mode)
     local_floor()
+    tilted_colour_outlines()
     pregrasp_tracking()
+    if "--sim" in sys.argv:
+        rendered_stereo_prints()
     for case in ("clean", "dropout", "partial", "reclassified", "absent", "ghost", "different-material",
                  "refresh-dropout", "refresh-unknown", "refresh-empty", "fixed-camera", "replayed-frame"):
         print(f"bridge inventory {case}: {lab_inventory(case)} wrist view(s)")

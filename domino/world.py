@@ -175,7 +175,7 @@ class PlanningWorld(_Dist):
     def violation(self, q, opening: float | None = None, clearance: float | None = None,
                   finger_clearance: float | None = None, held_clearance: float = 0.002,
                   ignore: tuple = (), held_ignore: tuple = (), held_table: bool = True, soft: tuple = (),
-                  soft_clearance: float = 0.0005) -> str | None:
+                  soft_clearance: float = 0.0005, held_support_penetration: float = 0.0015) -> str | None:
         """Return a human readable description of the first collision, or None if ``q`` is free.
 
         clearance         min distance between the arm/gripper body/camera and anything
@@ -183,6 +183,7 @@ class PlanningWorld(_Dist):
         held_clearance    min distance between the block in the hand and the scene
         ignore            block indices the robot is allowed to touch (grasp / push target)
         held_ignore       block indices the held block may touch (its supports when placing)
+        held_support_penetration  permitted depth into those modelled bearings during a monitored contact search
         held_table        whether held block <-> table contact counts
         soft              blocks (and 'table') the fingertips may come within ``soft_clearance`` of
         """
@@ -242,7 +243,7 @@ class PlanningWorld(_Dist):
                     continue
                 dist = self._dist(gh, go, dmax)
                 if i in held_ignore:
-                    if dist < -0.0015:
+                    if dist < -held_support_penetration:
                         return f"held block penetrates block {i}"
                 elif dist < held_clearance:
                     return f"held block hits block {i}"

@@ -121,15 +121,17 @@ class Action:
     # --- 'touch': a move watched by the wrist force sensor; it stops as soon as something is felt
     force: float = 0.0            # contact threshold [N]
     alt: P.Trajectory | None = None    # the open-loop move the rest of the plan starts from (None: same as traj)
-    on_hit: str = "ok"            # 'ok': go on from where the arm stopped | 'release': skip to the next gripper action
-    z_ref: float | None = None    # TCP height at which contact is expected (reported in the log)
-    miss: str = ""                # what to log if nothing was felt
+    on_hit: str = "ok"            # 'hold': unexpected obstruction on the way to a support
+    z_ref: float | None = None    # expected TCP height at support contact or open-loop release
+    miss: str = ""                # nonempty when contact must be confirmed before opening
     backoff: float = 0.0          # lift this much after the contact
     check: bool = False           # 'grip': afterwards ask the gripper whether it really holds something
     tcp_v: SpeedCap | None = None
     checks: dict | None = None    # collision limits for a retreat re-planned after guarded contact
     world_state: tuple | None = None   # held block geometry during a lift re-planned after contact
     detail: str = ""                   # operator message attached to an executed phase
+    grip_width: float | None = None    # jaw opening before release, for the measured-pose sweep
+    release_site: int | None = None    # final design block, absent for intermediate moves
 
 
 @dataclass
@@ -301,10 +303,10 @@ class Executor:
     def _guard(self) -> bool:
         """Is there a wrist force signal to set blocks down by feel?"""
         if self._guard_on is None:
-            try:
-                self._guard_on = bool(self.mo.get("guarded_place", True)) and bool(self.bk.has_force())
-            except (RobotError, Stopped):
-                self._guard_on = False
+            requested = bool(self.mo.get("guarded_place", True))
+            if requested and not self.bk.has_force():
+                raise RobotError("contact-guided placement selected, but no fresh wrist force signal is available")
+            self._guard_on = requested
         return self._guard_on
 
     def _ik_free(self, T: np.ndarray, seed, **kw) -> np.ndarray:
@@ -348,23 +350,35 @@ class Executor:
         return P.retime(path, self.vmax, self.amax, tcp_vmax=self._tcp_v(fine=True) if tcp_v is None else tcp_v,
                         fk=self.world.fk, label=tr.label)
 
-    def _nudge_up(self, dz: float):
+    def _nudge_up(self, dz: float, limits: dict | None = None):
         q = self.q()
         T = self.world.fk(q)
         T[2, 3] += dz
-        path = P.plan_cartesian(self.world, q, T, step=0.0005, **dict(FREE, opening=self.opening))
+        path = P.plan_cartesian(self.world, q, T, step=0.0005, **(limits or dict(FREE, opening=self.opening)))
         tr = P.retime(path, self.vmax, self.amax, tcp_vmax=0.01, fk=self.world.fk, label="back off")
         self.bk.execute(tr)
         self.robot_time += tr.duration
 
     def run_actions(self, acts: list[Action]):
+        try:
+            self._run_actions(acts)
+        except (RobotError, P.PlanError, Stopped) as e:
+            # Planning preflights never get here. Do not let automatic task recovery, a new
+            # Execute or a new Scan open the hand when execution stopped during a loaded cycle.
+            if self.bk.gripper_closed is not False and any(a.kind == "grip" and a.z_ref is not None for a in acts):
+                self.bk.release_hold = (f"{e or 'placement stopped'}. Gripper may still hold the block. "
+                                        "Support or remove it and confirm the fingers are open before resuming.")
+                if not isinstance(e, Stopped):
+                    raise RobotError(self.bk.release_hold) from e
+            raise
+
+    def _run_actions(self, acts: list[Action]):
         off = False              # the arm is not where the plan continues (a guarded move ended somewhere else)
-        skip = False             # something was felt well above the expected height: let go right there
+        contact_release_z = None
+        contact_z = None
         for a in acts:
             self.bk.check_stop()
             if a.kind in ("traj", "touch"):
-                if skip:
-                    continue
                 guarded = a.kind == "touch" and self._guard()
                 tr = a.traj if (a.kind == "traj" or guarded or a.alt is None) else a.alt
                 if off:
@@ -385,21 +399,60 @@ class Executor:
                 off = hit is not None or a.alt is not None
                 if hit is None:
                     if a.miss:
-                        self.log("  " + a.miss)
+                        raise RobotError(a.miss)
                     continue
                 if a.z_ref is not None:
-                    dz = float(self.world.fk(hit)[2, 3] - a.z_ref)
+                    if np.shape(hit) != (6,) or not np.all(np.isfinite(hit)):
+                        raise RobotError("invalid joint feedback at wrist contact; release withheld")
+                    contact_z = float(self.world.fk(hit)[2, 3])
+                    dz = contact_z - a.z_ref
+                    if a.on_hit == "hold":
+                        raise RobotError(f"unexpected contact during '{tr.label}' at {dz * 1000:+.1f} mm "
+                                         "relative to the expected support; release withheld")
+                    if not np.isfinite(dz) or abs(dz) > self.mo["place_search"] + 0.001:
+                        raise RobotError(f"wrist contact {dz * 1000:+.1f} mm from the expected support is "
+                                         "outside the contact search; check touch-off and build height")
                     self.contacts.append(dz)
+                    contact_release_z = contact_z + a.backoff
                     if abs(dz) > 0.0015:
                         self.log(f"  felt the support {abs(dz) * 1000:.1f} mm {'above' if dz > 0 else 'below'} the expected height")
-                if a.on_hit == "release":
-                    skip = True
-                    self.log(f"  contact during '{tr.label}', well above the expected height - letting go here")
                 if a.backoff > 0:
-                    self._nudge_up(a.backoff)
+                    snapshot = self._snapshot()
+                    try:
+                        if a.world_state is not None:
+                            self._restore(a.world_state)
+                        self._nudge_up(a.backoff, a.checks)
+                    finally:
+                        self._restore(snapshot)
             elif a.kind == "grip":
-                skip = False
+                release_height = None
+                if a.z_ref is not None:
+                    q = self.q()
+                    if np.shape(q) != (6,) or not np.all(np.isfinite(q)):
+                        raise RobotError("invalid joint feedback; gripper command withheld")
+                    expected = contact_release_z if contact_release_z is not None else a.z_ref
+                    measured = float(self.world.fk(q)[2, 3])
+                    dz = measured - expected
+                    if not np.isfinite(dz) or abs(dz) > 0.003:
+                        if a.closed:
+                            raise GraspError(f"measured TCP is {dz * 1000:+.1f} mm from the intended grasp height; "
+                                             "gripper closure withheld")
+                        raise RobotError(f"measured TCP is {dz * 1000:+.1f} mm from the intended opening height; "
+                                         "release withheld; check fingertip touch-off and build surface")
+                    if a.checks:
+                        for width in np.r_[np.arange(a.grip_width, self.open_w, 0.004), self.open_w]:
+                            collision = self.world.violation(q, **dict(a.checks, opening=width))
+                            if collision:
+                                raise RobotError(f"cannot open at the measured release pose: {collision}")
+                    if not a.closed:
+                        release_height = dict(planned_z_mm=a.z_ref * 1000, measured_z_mm=measured * 1000,
+                                              expected_open_z_mm=expected * 1000, release_site=a.release_site,
+                                              contact_z_mm=None if contact_z is None else contact_z * 1000)
+                    contact_release_z = None
+                    contact_z = None
                 self.bk.set_gripper(a.closed)
+                if release_height is not None:
+                    self.emit(type="release_height", **release_height)
                 self.robot_time += self.cfg["gripper"]["toggle_time"]
                 if a.closed and a.check and self._holding() is False:
                     self.bk.set_gripper(False)
@@ -582,24 +635,28 @@ class Executor:
         if overlaps:
             slot = overlaps[0]
             T = self.world.block_T[slot]
-            if np.linalg.norm(T[:2, 3] - d.xy) > 0.012:
-                return
             old = next((sb for sb in self.supply if sb.idx == slot), None)
             if old is not None:
-                if old.used or not confirmed or (old.kind, old.orient) == (d.kind, d.orient):
+                if (np.linalg.norm(T[:2, 3] - d.xy) > 0.012 or old.used or not confirmed
+                        or (old.kind, old.orient) == (d.kind, d.orient)):
                     return
-                old_det = next((dt for dt in dets if np.linalg.norm(dt.xy - d.xy) <= 0.012
-                                and (dt.kind, dt.orient) == (old.kind, old.orient)), None)
-                if old_det is None:
+                index = next((i for i, dt in enumerate(dets) if np.linalg.norm(dt.xy - d.xy) <= 0.012
+                              and (dt.kind, dt.orient) == (old.kind, old.orient)), None)
+                if index is None:
                     return
-                dets.remove(old_det)
-                self.supply.remove(old)
+                dets.pop(index)
+                self.supply[:] = [sb for sb in self.supply if sb is not old]
                 self.log(f"  two close views reclassified supply #{slot} from {old.kind} {old.orient} to {d.kind} {d.orient}")
             elif slot not in self._unidentified or not confirmed:
                 return
             else:
                 # Never replace a merged/foreign obstacle with just one of its pieces.
-                extents = np.abs(d.T[:3, :3].T @ T[:3, :3]) @ self.world.block_dims(slot)
+                # A fragment of a 50 mm face can sit farther than 12 mm from its true centre.
+                # Both views localised the whole block: require containment of the observed fragment.
+                # Obstacle boxes were inflated by 6 mm for collision checking. Only their
+                # measured volume belongs inside the subsequently identified block.
+                measured = self.world.block_dims(slot) - 0.006
+                extents = np.abs(d.T[:3, :3].T @ T[:3, :3]) @ measured
                 delta = np.abs(d.T[:3, :3].T @ (d.T[:3, 3] - T[:3, 3]))
                 if np.any(extents / 2 + delta > dims / 2 + 0.008):
                     return
@@ -612,7 +669,7 @@ class Executor:
             self.world.set_block(slot, d.T, d.kind)
             self.supply.append(SupplyBlock(slot, d.orient, d.T, kind=d.kind))
             dets.append(d)
-            self.log(f"  two close views confirmed supply #{slot}: {d.kind} {d.orient}")
+            self.log(f"  two close views confirmed supply #{slot}: {d.kind} {d.orient} ({d.outline_source} outline)")
         else:
             self.world.set_observed_obstacle(slot, d.T, dims + 0.006)
             self._unidentified.add(slot)
@@ -661,7 +718,7 @@ class Executor:
             # Overlap sectors slightly: a centre within a few mm of their common
             # edge should survive a different view, but the physical supply boundary still applies.
             padded = sector.mean(axis=0) + 1.12 * (sector - sector.mean(axis=0))
-            found, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=padded)
+            found, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=padded, colour_edges=True)
             found = [d for d in found if _inside(poly, d.xy)]
             self.bk.show_debug(dbg, 1.2)
             self.emit(type="detect", image=dbg, detections=[d.to_json() for d in found], warnings=info["warnings"])
@@ -673,6 +730,12 @@ class Executor:
                 break
             self.bk.check_stop()
             view = roi.mean(axis=0)
+            fragments = [xy for xy in hints if _inside(roi, xy)]
+            if fragments:
+                shift = np.mean(fragments, axis=0) - view
+                # Aim closer to visible fragments to separate top edges from side walls.
+                # The 60 mm field-of-view allowance leaves up to 30 mm on either side.
+                view = view + shift * min(1.0, 0.025 / max(np.linalg.norm(shift), 1e-6))
             self.log(f"  supply short {dict(deficit)}, checking sector at ({view[0]:.3f}, {view[1]:.3f})")
             new = []
             surveyed, first_view = observe(view, roi, "search supply sector")
@@ -929,12 +992,15 @@ class Executor:
         for dz in (0.0, 0.045):
             try:
                 view_xy = c if tentative is None else tentative.xy
-                if tentative is not None and np.linalg.norm(view_xy - c) < 0.012:
+                if tentative is not None and tentative.outline_source == "rgb+depth":
+                    view_xy = c + 0.025 * np.array([np.cos(prior_yaw), np.sin(prior_yaw)])
+                elif tentative is not None and np.linalg.norm(view_xy - c) < 0.012:
                     view_xy = view_xy + 0.025 * np.array([np.cos(prior_yaw), np.sin(prior_yaw)])
                 frame, Tbc = self.look(view_xy, self.cfg["perception"]["refine_height"] + dz, None, "close-up")
             except (TaskError, P.PlanError):
                 continue
-            dets, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=roi)
+            dets, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=roi, colour_edges=True,
+                                                   target=(sb.kind, sb.orient, c))
             self.bk.show_debug(dbg, 1.2)
             self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
             mine = [d for d in dets if d.kind == sb.kind and d.orient == sb.orient and np.linalg.norm(d.xy - c) < 0.03
@@ -946,10 +1012,11 @@ class Executor:
             # width away, require a second view agreeing on both its centre and jaws' heading.
             agrees_with_overview = (np.linalg.norm(dt.xy - c) <= 0.012
                                     and abs(g.wrap_pi(2 * (dt.yaw - prior_yaw))) <= np.radians(30))
-            agrees_with_closeup = (tentative is not None and _distinct_wrist_view(prior_view, (frame, Tbc))
+            agrees_with_closeup = (tentative is not None
+                                   and _distinct_wrist_view(prior_view, (frame, Tbc), lateral=dt.outline_source == "rgb+depth")
                                    and np.linalg.norm(dt.xy - tentative.xy) <= 0.006
                                    and abs(g.wrap_pi(2 * (dt.yaw - tentative.yaw))) <= np.radians(22))
-            if agrees_with_overview or agrees_with_closeup:
+            if (dt.outline_source == "depth" and agrees_with_overview) or agrees_with_closeup:
                 break
             tentative = dt
             prior_view = (frame, Tbc)
@@ -966,7 +1033,7 @@ class Executor:
         shift = float(np.linalg.norm(dt.xy - c))
         adopt(sb, dt)
         for d in dets:                                   # neighbours seen in the same picture
-            if d is dt:
+            if d is dt or d.outline_source != "depth":
                 continue
             near = [o for o in others if o.kind == d.kind and o.orient == d.orient and not o.refined
                     and np.linalg.norm(d.xy - o.T[:2, 3]) < 0.012]
@@ -1053,14 +1120,23 @@ class Executor:
             disp += a * max(0.0, need - float(disp @ a))
         return disp
 
-    def _release_geometry(self, target, dims, supports, sliding, disp, guard):
-        """Measured resting pose and the TCP displacement needed to release above it."""
+    def _release_geometry(self, target, dims, supports, sliding, disp, guard, release_site=None):
+        """Measured resting pose, nominal release displacement and release/probe trim in Z."""
         shift = disp.copy() if sliding else np.zeros(3)
         shift[2] += self._support_height_adjustment(supports)
         resting = target.copy()
         resting[:3, 3] += shift
         gap = self._upper_upright_gap(resting, dims, supports) if not guard and not sliding else 0.
-        shift[2] += gap
+        if release_site is not None:
+            surface = "stack" if supports else "table"
+            trim = self.cfg.release_trim_mm[surface] * 0.001
+            if not guard:
+                trim = max(trim, -(self.mo["place_drop"] + gap))
+            gap += trim
+        # Guarded release happens at the sensed support. Apply its trim to the probe
+        # window, leaving a geometrically reachable nominal pose for opening and retreat.
+        if not guard:
+            shift[2] += gap
         return resting, shift, gap
 
     def plan_cycle(self, q0, sb: SupplyBlock, grasp: G.Grasp, T_place: np.ndarray, T_target: np.ndarray,
@@ -1127,7 +1203,7 @@ class Executor:
             with _stage("pick"):
                 path = P.plan_cartesian(w, q_pre, T_pick, **kw_pick)
             acts.append(Action("traj", self._traj(path, fine=True, label="approach")))
-        acts.append(Action("grip", closed=True, check=True))
+        acts.append(Action("grip", closed=True, check=True, z_ref=float(T_pick[2, 3])))
         q = path[-1]
         w.attach(i, grasp.T_tcp_block)
         w.block_T.pop(i, None)
@@ -1147,7 +1223,8 @@ class Executor:
         q = path[-1]
         # --- transfer above the slot (offset sideways if the block will touch a neighbour)
         sliding = slide is not None and np.linalg.norm(slide) > 0.5
-        T_target, release_shift, release_gap = self._release_geometry(T_target, dims, supports, sliding, disp, guard)
+        T_target, release_shift, release_gap = self._release_geometry(T_target, dims, supports, sliding, disp,
+                                                                       guard, release_site)
         T_place = T_place.copy()
         T_place[:3, 3] += release_shift
         # blocks get a (learned) offset when the fingers let go, e.g. because one pad sticks: aim against it
@@ -1179,8 +1256,10 @@ class Executor:
         # --- lower: fast until 15 mm above, then slow
         T_near = T_set.copy()
         T_near[:3, 3] += up * min(0.015, hover)
-        detail = (f"  upper upright: opening {1000 * (mo['place_drop'] + release_gap):.1f} mm above the "
-                  "bearing (open-loop, full footprint supported)" if release_gap else "")
+        detail = ""
+        if release_gap:
+            detail = (f"  guarded contact search centre {1000 * release_gap:+.1f} mm from the measured bearing" if guard else
+                      f"  open-loop release standoff {1000 * (mo['place_drop'] + release_gap):.1f} mm above the measured bearing")
         acts.append(Action("note", text="place", detail=detail))
         with _stage("place"):
             path = P.plan_cartesian(w, q_hover, T_near, **dict(kw_place, held_clearance=0.0015))
@@ -1189,12 +1268,13 @@ class Executor:
         # until the support is felt (searching +-place_search around the expected height), then let go.
         T_pre = T_set.copy()
         if guard and not sliding:
-            T_pre[:3, 3] += up * mo["place_search"]
+            T_pre[:3, 3] += up * (mo["place_search"] + max(release_gap, 0.))
         with _stage("place"):
             path = P.plan_cartesian(w, path[-1], T_pre, **kw_place)
         tr = self._traj(path, fine=True, label="set down")
-        # anything felt on this faster stretch means the support is much higher than believed: stop, let go
-        acts.append(Action("touch", tr, force=mo["place_force_fast"], on_hit="release") if guard else Action("traj", tr))
+        contact_z = float(T_place[2, 3] - mo["place_drop"] + (release_gap if guard else 0.))
+        acts.append(Action("touch", tr, force=mo["place_force_fast"], on_hit="hold", z_ref=contact_z)
+                    if guard else Action("traj", tr))
         if sliding:
             T_in = T_place.copy()
             T_in[:3, 3] += up * mo["slide_height"]
@@ -1206,16 +1286,32 @@ class Executor:
                 path = P.plan_cartesian(w, q_above, T_place, step=0.001, **kw_place)
         lower = self._traj(path, fine=True, label="lower") if path[-1] is not q_above else None
         if guard:
-            T_low = T_place.copy()
-            T_low[:3, 3] -= up * (mo["place_drop"] + mo["place_search"])
-            search = P.plan_cartesian(w, q_above, T_low, step=0.001, **dict(FREE, opening=grasp.width))
+            # Permit the held block to contact its designated support. Keep ordinary
+            # arm, fingertip and neighbour clearance. A flat grasp near a tabletop may
+            # leave less room for probing than the configured wrist search.
+            search_limits = dict(kw_place, soft_clearance=0.,
+                                 held_support_penetration=0.0015 + mo["place_search"] + max(0., -release_gap))
+            # A negative user trim may put the search centre itself below a safe
+            # fingertip pose. Shorten the search as far as the untrimmed support.
+            shallowest = min(release_gap, 0.)
+            samples = 1 + int(np.ceil((mo["place_search"] - shallowest) / 0.001))
+            for depth in np.linspace(mo["place_search"], shallowest, samples):
+                T_low = T_place.copy()
+                T_low[2, 3] = contact_z - depth
+                try:
+                    search = P.plan_cartesian(w, q_above, T_low, step=0.001, **search_limits)
+                    break
+                except P.PlanError:
+                    if depth == shallowest:
+                        raise
             acts.append(Action("touch", self._traj(search, tcp_v=mo["touch_speed"], label="touch down"), force=mo["place_force"],
-                               alt=lower, z_ref=float(T_place[2, 3] - mo["place_drop"]), backoff=mo.get("place_backoff", 0.0007),
-                               miss=f"nothing felt within {mo['place_search'] * 1000:.0f} mm below the expected height - "
-                                    f"let go there (the measured heights are off: redo the touch-off)"))
+                               alt=lower, z_ref=contact_z, backoff=mo.get("place_backoff", 0.0007),
+                               checks=search_limits, world_state=self._snapshot(),
+                               miss=f"no confirmed support contact at the collision-checked search limit "
+                                    f"({-depth * 1000:+.1f} mm from the search centre); release withheld; "
+                                    "check touch-off and build surface"))
         elif lower is not None:
             acts.append(Action("traj", lower))
-        acts.append(Action("grip", closed=False))
         q = path[-1]
         w.detach(T_target)
         # --- retreat along the tool axis with the jaws fully open
@@ -1229,6 +1325,8 @@ class Executor:
         T_out[:3, 3] -= T_place[:3, 2] * (min(axial_exit, 0.047) if grasp.kind == "turn" else axial_exit)
         kw_out = dict(opening=self.open_w, ignore=(i,), soft=supports + (("table",) if on_table else ()),
                       soft_clearance=0.0008, finger_clearance=pfc, clearance=0.003)
+        acts.append(Action("grip", closed=False, z_ref=float(T_place[2, 3]), grip_width=grasp.width, release_site=release_site,
+                           checks=dict(kw_out)))
         with _stage("retreat"):
             for gap in np.arange(grasp.width, self.open_w, 0.004):
                 collision = w.violation(q, **dict(kw_out, opening=gap))
@@ -1310,7 +1408,7 @@ class Executor:
             soft = tuple(slots.index(i) for i in supports)
             sliding = step.slide is not None and np.linalg.norm(step.slide) > 0.5
             _, shift, _ = self._release_geometry(step.T_target, self.cfg.dims_for(step.kind), supports, sliding,
-                                                  self.touch_shift(step), self._guard())
+                                                  self.touch_shift(step), self._guard(), step.block)
             def viable(option):
                 gr, destination, _ = option
                 if not uncertain and gr.kind != "turn":
@@ -1595,7 +1693,7 @@ class Executor:
                 s2 = self._snapshot()
                 try:
                     self.plan_cycle(acts[-2].traj.q[-1], ghost, gr, T_place, step.T_target, supports, on_table,
-                                    step.slide, fc, self.touch_shift(step))
+                                    step.slide, fc, self.touch_shift(step), release_site=step.block)
                     last = None
                     break
                 except P.PlanError as e:
@@ -1716,7 +1814,7 @@ class Executor:
                 snap = self._snapshot()
                 try:
                     self.plan_cycle(q_end, ghost, gr, T_place, step.T_target, supports, not supports,
-                                    step.slide, fc, self.touch_shift(step))
+                                    step.slide, fc, self.touch_shift(step), release_site=step.block)
                     return None
                 except P.PlanError as e:
                     last = str(e)
@@ -2454,13 +2552,13 @@ class Executor:
         t_start = time.time()
         n = len(structure.blocks)
         try:
-            self.bk.set_gripper(False)
-            self.opening = self.open_w
             if self._guard():
                 self.log("wrist contact feedback enabled: release when the support is felt")
             else:
                 why = "contact feedback disabled" if not self.mo.get("guarded_place", True) else "no wrist force signal"
                 self.log(f"{why}: release {self.mo['place_drop'] * 1000:.1f} mm above the expected support")
+            self.bk.set_gripper(False)
+            self.opening = self.open_w
             self.emit(type="stage", stage="scan")
             dets = self.scan(need=0)
             placed = self._adopt_existing(structure)

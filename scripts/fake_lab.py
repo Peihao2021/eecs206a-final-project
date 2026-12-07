@@ -15,6 +15,8 @@ Ground truth (block poses, fingertip gap) is written to /tmp/fake_lab_state.json
 
 Run with a Python that has rclpy + mujoco + opencv (e.g. the RoboStack env):
     python scripts/fake_lab.py --rate 4
+For a freely mounted smaller print near +x+y, also pass:
+    --corner-marker +x+y --corner-size-mm 47 --corner-offset-mm 18 -23 --corner-yaw-offset-deg 47
 """
 import argparse
 import json
@@ -78,7 +80,10 @@ class FakeLab(Node):
         tag = {"id": 0, "size": args.tag_size, "xy": [0.50, 0.0], "yaw": 0.3, "dictionary": "DICT_4X4_250"}
         from domino import corner_marker as M
         corner_tag = M.tag_spec(simsetup.true_build_frame(cfg, plane), cfg["workspace"]["build"]["size"],
-                                args.corner_marker) if args.corner_marker else None
+                                args.corner_marker, size_mm=args.corner_size_mm) if args.corner_marker else None
+        if corner_tag:
+            corner_tag["xy"] = (np.asarray(corner_tag["xy"]) + np.asarray(args.corner_offset_mm) / 1000).tolist()
+            corner_tag["yaw"] += np.radians(args.corner_yaw_offset_deg)
         self.sim = SimRobot(cfg, supply, T_flange_cam=T_cam, tag=tag, table_plane=plane, block_kinds=self.block_kinds,
                             corner_tag=corner_tag)
         if args.depth_scale != 1.0:
@@ -294,6 +299,10 @@ def main():
     ap.add_argument("--tag-size", type=float, default=0.15)
     ap.add_argument("--stock-pose", choices=("mixed", "upright", "side", "flat"), default="upright")
     ap.add_argument("--corner-marker", choices=("+x+y", "+x-y", "-x+y", "-x-y"))
+    ap.add_argument("--corner-size-mm", type=float, default=50, help="physical black square side")
+    ap.add_argument("--corner-offset-mm", type=float, nargs=2, default=(0, 0), metavar=("DX", "DY"),
+                    help="shift the print from the aligned fixture in robot-base X and Y")
+    ap.add_argument("--corner-yaw-offset-deg", type=float, default=0, help="turn the print relative to the plate")
     ap.add_argument("--depth-scale", type=float, default=0.962, help="the depth camera reads this fraction of the truth")
     ap.add_argument("--joint-offset", type=float, default=0.06, help="max encoder zero offset per joint [deg]")
     ap.add_argument("--tilt", type=float, default=0.5, help="table tilt w.r.t. the robot base [deg]")

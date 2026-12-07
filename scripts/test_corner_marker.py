@@ -103,6 +103,9 @@ def physical_plate(cfg):
             with patch.object(ex, "look", side_effect=AssertionError("aligned observation caused unnecessary motion")):
                 status = M.check(ex, ref, view=(frame, Tbc))
             assert status["status"] == "aligned" and status["views"] == 1, status
+            old = dict(ref, version=1)
+            del old["mode"]
+            assert M.check(ex, old)["status"] == "aligned", old
             if corner != "+x+y":
                 continue
             sim.m.geom_pos[geom, 0] = original[0] + 0.0033
@@ -134,9 +137,52 @@ def physical_plate(cfg):
             sim.close()
 
 
+def free_marker(cfg):
+    cfg = cfg.copy({"workspace": {"build": {"center": [0.51, 0.17], "size": [0.18, 0.15], "yaw_deg": 37}}})
+    area = cfg["workspace"]["build"]
+    plane = simsetup.tilted_table(cfg, 1.1, -0.5)
+    plate = simsetup.true_build_frame(cfg, plane)
+    for relative_xy, heading, corner in (([0.125, 0.037], -49, "+x+y"), ([-0.070, -0.113], 133, "-x-y")):
+        loc = (plate @ [*relative_xy, 0, 1])[:2]
+        physical = {"id": 23, "dictionary": M.DICTIONARY, "size": 0.047, "xy": loc, "yaw": np.radians(heading)}
+        sim = SimRobot(cfg, [], corner_tag=physical, table_plane=plane)
+        try:
+            ex = Executor(cfg, sim, log=lambda _: None)
+            ex.table = ex.table_build = plane
+            ref = json.loads(json.dumps(M.register(ex, corner, size_mm=47, mode="saved_area"), allow_nan=False))
+            assert ref["mode"] == "saved_area" and "gap_mm" not in ref
+            assert ref["build"] == {k: area[k] for k in ("center", "yaw_deg")}
+            np.testing.assert_allclose(ref["T_base_build"], plate)
+            twin = M.tag_from_reference(ref)
+            assert np.linalg.norm(twin["xy"] - loc) < 0.001 and twin["size"] == 0.047
+            assert abs(g.wrap_pi(twin["yaw"] - physical["yaw"])) < np.radians(0.4)
+            assert M.check(ex, ref)["status"] == "aligned"
+            # Move the whole rigid plate/print east, north and in yaw. Keep it on the tilted table.
+            moved = plane.frame(np.array(area["center"]) + [0.0024, -0.0007], np.radians(area["yaw_deg"] + 0.5))
+            marker_now = M.tag_from_reference(ref, build_frame=moved)
+            expected = (moved @ [*relative_xy, 0, 1])[:2]
+            assert np.linalg.norm(marker_now["xy"] - expected) < 0.001
+            geom = sim.m.geom("corner_tag").id
+            sim.m.geom_pos[geom] = [*expected, plane.z_at(expected) + 0.000075]
+            sim.m.geom_quat[geom] = g.quat_from_R(plane.frame(expected, physical["yaw"] + np.radians(0.5))[:3, :3])
+            checked = M.check(ex, ref)
+            assert checked["status"] == "corrected", checked
+            inferred = np.array(checked["T_base_build"])
+            xy_error = np.linalg.norm(inferred[:2, 3] - moved[:2, 3])
+            yaw_error = np.degrees(g.rot_angle(inferred[:3, :3], moved[:3, :3]))
+            assert xy_error < 0.0013 and yaw_error < 0.4, checked
+            assert M.check(ex, ref, frozen_frame=plate)["status"] == "unsafe"
+            assert M.check(ex, {**ref, "build_size_m": [0.2, 0.2]})["status"] == "unsafe"
+            assert M.check(ex, {**ref, "T_base_tag": [[0]]})["status"] == "unsafe"
+            print(f"{heading:+}° print, {area['yaw_deg']}° saved area, moved frame error {1000*xy_error:.2f} mm / {yaw_error:.2f}°")
+        finally:
+            sim.close()
+
+
 if __name__ == "__main__":
     cfg = Config.load(calib=None)
     measurements(cfg)
     physical_plate(cfg)
+    free_marker(cfg)
     print("PASS: four corners, rotated prints, dual markers on a tilted table, noise, wrong/hidden ID, "
           "stale frames, planar correction, frozen frames and significant drift")

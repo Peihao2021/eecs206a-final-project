@@ -12,6 +12,9 @@ Prerequisites (two terminals with a ROS 2 Python that also has mujoco/opencv):
     python scripts/fake_lab.py --rate 4
     python bridge/ros2_bridge.py --port 5761
 Then:  .venv/bin/python scripts/test_fake_lab.py [preset or saved design.json]  (E2E_GUARD=1: set blocks down by feel)
+To test the offset 47 mm print in fake_lab.py's example, set E2E_CORNER=+x+y,
+E2E_MARKER_MODE=saved_area and E2E_MARKER_SIZE_MM=47. Set E2E_RELEASE_TRIM_MM=table,stack
+in millimetres to exercise manual release adjustments in the same build.
 """
 import json
 import os
@@ -158,12 +161,18 @@ def main():
         print(f"    areas set; warnings: {r.get('warnings')}")
         corner = os.environ.get("E2E_CORNER")
         if corner:
-            call("/api/real/workspace/marker", {"action": "register", "corner": corner})
+            mode = os.environ.get("E2E_MARKER_MODE", "printed_corner")
+            size_mm = float(os.environ.get("E2E_MARKER_SIZE_MM", 50))
+            saved_build = r["workspace"]["build"]
+            call("/api/real/workspace/marker", {"action": "register", "corner": corner, "mode": mode, "size_mm": size_mm})
             wait_job("corner registration")
             w = call("/api/real/status")["workspace"]
-            assert w["corner_marker"]["corner"] == corner
+            ref = w["corner_marker"]
+            assert (ref["corner"], ref["mode"], ref["size_mm"]) == (corner, mode, size_mm)
+            if mode == "saved_area":
+                assert w["build"] == saved_build, "registration moved the user-defined build area"
             assert np.linalg.norm(np.array(w["build"]["center"]) - ws["build"]["center"]) < .005
-            print(f"    corner marker registered; measured build centre {w['build']['center']}")
+            print(f"    registered {ref['size_mm']:g} mm marker ({mode}); build centre {w['build']['center']}")
         print("[7] scan the table")
         s = saved_design if saved_design is not None else call(f"/api/preset/{target}")
         call("/api/real/scan", {"structure": s})
@@ -178,16 +187,29 @@ def main():
         needs = Counter(b.get("kind") or true_cfg.default_kind for b in s["blocks"])
         assert all(stock[k]["available"] == n for k, n in Counter(tr["block_kinds"]).items()), stock
         assert all(stock[k]["needed"] == n for k, n in needs.items()), (stock, needs)
+        trim_spec = os.environ.get("E2E_RELEASE_TRIM_MM")
+        if trim_spec:
+            table, stack = (float(v) for v in trim_spec.split(","))
+            trims = {"table": table, "stack": stack}
+            assert call("/api/real/release-trim", trims)["release_trim_mm"] == trims
+            assert call("/api/real/status")["scan"]["detections"] == seen
+        else:
+            trims = call("/api/real/status")["release_trim_mm"]
         print(f"[8] digital-twin simulation of '{target}' ({len(s['blocks'])} blocks)")
         guard = os.environ.get("E2E_GUARD") == "1"
         call("/api/sim/start", {"structure": s, "source": "scan", "speed": 0.5, "guard": guard})
         j = wait_job("sim")
         assert j["result"]["ok"], j["result"]
+        assert j["result"]["release_trim_mm"] == trims and j["result"]["guarded"] == guard
         print(f"    sim ok, video {j['result']['video']}")
         print("[9] EXECUTE on the (fake) real robot")
         call("/api/real/execute", {"structure": s, "speed": 0.5, "guard": guard, "verify": True})
         j = wait_job("real", timeout=1500)
         assert j["result"]["ok"], j["result"]
+        assert j["result"]["release_trim_mm"] == trims and j["result"]["guarded"] == guard
+        last_open = j["progress"]["release_height"]
+        assert abs(last_open["measured_z_mm"] - last_open["expected_open_z_mm"]) <= 3, last_open
+        assert (last_open["contact_z_mm"] is not None) == guard, last_open
         assert j["progress"]["inventory"] == j["result"]["report"]["inventory"]
         if corner:
             checks = j["result"]["report"]["marker_checks"]
@@ -214,7 +236,13 @@ def main():
         print("[10] pack lab data")
         r = call("/api/real/bundle", {}, timeout=120)
         import zipfile
-        names = zipfile.ZipFile(r["path"]).namelist()
+        with zipfile.ZipFile(r["path"]) as archive:
+            names = archive.namelist()
+            openings = [event for name in names if name.endswith("/index.jsonl")
+                        for line in archive.read(name).splitlines()
+                        if (event := json.loads(line)).get("kind") == "release_height" and event.get("job") == j["id"]]
+            released = {e["release_site"] for e in openings if e["release_site"] is not None}
+            assert released == set(range(len(s["blocks"]))), openings
         n_frames = sum(n.endswith("_d.png") for n in names)
         print(f"    {r['path']} ({r['size_mb']:.1f} MB): {n_frames} RGB-D frames, "
               f"log: {any(n.endswith('log.txt') for n in names)}, calibration: {any(n.startswith('calibration/') for n in names)}")
