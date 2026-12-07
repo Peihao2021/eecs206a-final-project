@@ -68,6 +68,9 @@ class AppState:
         if self.rec is not None:
             self.rec.note("job_timing", job=job.id, operation=job.kind, state=job.state,
                           wall_s=job.ended - job.started, camera_views=job.progress.get("camera_views", {}))
+            if job.kind == "calib" and job.progress.get("table_check"):
+                self.rec.note("calibration_table_check", job=job.id, state=job.state,
+                              table_check=_native(job.progress["table_check"]))
 
     def reload(self, *, keep_scan=False):
         with self.lock:
@@ -755,7 +758,15 @@ def api_real_observe(data: dict = Body(...)):
 @app.post("/api/real/calib/handeye")
 def api_calib_handeye(data: dict = Body(default={})):
     _robot()
-    size = float(data["tag_size_mm"]) / 1000.0 if data.get("tag_size_mm") else None
+    size = None
+    entered = data.get("tag_size_mm")
+    if entered is not None and entered != "":
+        try:
+            size = float(entered) / 1000.0
+        except (TypeError, ValueError):
+            _bad("enter a positive black square side in millimetres, or leave it blank")
+        if isinstance(entered, bool) or not np.isfinite(size) or size <= 0:
+            _bad("enter a positive black square side in millimetres, or leave it blank")
 
     def run(job: Job):
         # A failed recalibration after a mount change must not authorize a build with the old result.
@@ -779,8 +790,8 @@ def api_calib_handeye(data: dict = Body(default={})):
                             exclude_marker=previous_marker)
         K, X, B = res["K"], res["X"], res["B"]
         dfit = res["depth_fit"]
-        # Persist the same corrected depth observation that passed the independent marker check.
-        plane, Tbc = res["table_plane"], res["table_camera"]
+        # A repeat view can verify the plane. Keep the workspace centred on the starting view.
+        plane, Tbc = res["table_plane"], res["workspace_camera"]
         height, width = res["image_shape"]
         patch = {"camera": {"mount": {"matrix": X.tolist()}, "fx": float(K[0, 0]), "fy": float(K[1, 1]),
                             "cx": float(K[0, 2]), "cy": float(K[1, 2]), "width": int(width), "height": int(height),
@@ -797,7 +808,8 @@ def api_calib_handeye(data: dict = Body(default={})):
                             "depth_info": res["depth_info"], "lateral": res["lateral"], "camera_xyz_mm": X[:3, 3] * 1000},
                 "table": {"z_mm": ws["table_z"] * 1000, "tilt_deg": plane.tilt_deg,
                           "downhill_deg": float(np.degrees(np.arctan2(plane.n[1], plane.n[0]))),
-                          "tag_z_mm": z_tag * 1000, "depth_at_tag_mm": z_depth * 1000}}
+                          "tag_z_mm": z_tag * 1000, "depth_at_tag_mm": z_depth * 1000,
+                          "check": res["table_check"]}}
         Config.write_calibration(robot_name(), patch, step=("handeye", "table"), info=_native(info))
         ST.plane = plane
         ST.reload()
@@ -806,7 +818,8 @@ def api_calib_handeye(data: dict = Body(default={})):
         job.log("next: 5 - fingertip touch-off (has to be repeated after every camera calibration)")
         job.result = _native({"ok": True, "rms_px": res["rms_px"], "spread_mm": res["spread_mm"], "views": res["views"],
                               "tag": res["tag"], "table_z_mm": ws["table_z"] * 1000, "depth_fit": patch["camera"]["depth_fit"],
-                              "depth_ratio": res["depth_ratio"], "lateral": res["lateral"]})
+                              "depth_ratio": res["depth_ratio"], "lateral": res["lateral"],
+                              "table_check": res["table_check"]})
 
     try:
         job = ST.jobs.start("calib", run, "camera calibration", sink=_sink())

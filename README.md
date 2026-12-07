@@ -50,7 +50,7 @@ cd eecs206a-final-project && git pull && ./run.sh                        # C：�
 | **1 Connect** | 点 `Connect`，状态全 ✓，左侧出现相机画面。 |
 | **2 Observe pose** | `ros2 run ur7e_utils tuck`，夹爪朝正下方、离桌面 35–45 cm → `Save current pose`。 |
 | **3 Gripper** | pill 与真实夹爪开合状态一致（不一致就点 pill）。看着夹爪回答手指方向：`Side by side`（一左一右）或 `One behind the other`（一近一远）。 |
-| **4 Camera calibration** | tag 平放在相机正下方 35–45 cm，尽量露出四个角，填边长 → `Calibrate camera`。机械臂从多个角度和距离观测，校正腕部相机位姿和深度，再用独立桌面深度帧复核高度。界面显示重投影误差和跨视角位置离散度，超过 1.5 px 或 2.5 mm 会要求重做。 |
+| **4 Camera calibration** | 将纸标平贴在搭建台面上，放在相机正下方 35–45 cm，露出四个角和纸外至少三侧桌面。量黑色正方形的边长，按实测毫米数填写（可填小数）→ `Calibrate camera`。机械臂从多个距离测量相机位姿和深度。最后用新画面核对桌面与标记，允许高度差 ±4 mm。证据不足时最多额外换两处视角，可靠的高度差会显示在按钮下方。失败后即可 `Pack lab data` 导出这次校准的深度帧和判定。 |
 | **5 Fingertip touch-off** | `① Approach` → `② Auto touch`（腕部力传感器感到桌面即停）。没有力信号就展开 *Manual*：垫一张纸逐步下降到刚好压住 → `Set`。每次做完第 4 步都要重做。 |
 | **6 Work areas** | 点 `Edit areas on camera image`，在当前相机快照中拖框平移，拖 `+X` 圆柄绕中心旋转。点空桌面可把选中框的中心移过去并保留角度。也可以按毫米和角度输入 Base X、Base Y、Yaw，用 ±5° 微调。`Save areas` 保存，`Cancel` 放弃。 |
 | **7 Build** | 拿走 150 mm 主标记，保留已登记的小角标 → 选真机速度（默认 30%）、腕力和逐块核对 → `① Scan the table` → `② Simulate with the scanned blocks` → `③ EXECUTE ON THE ROBOT`。右上角 **■ STOP** 随时可停。 |
@@ -117,6 +117,7 @@ cd eecs206a-final-project && git pull && ./run.sh                        # C：�
 .venv/bin/python scripts/batch_test.py                # 预设 + 随机结构
 .venv/bin/python scripts/batch_test.py --stress       # 加入标定残差、深度噪声、摩擦变化、桌面倾斜
 .venv/bin/python scripts/test_calibration.py          # 标定全流程与指尖对准精度
+.venv/bin/python scripts/test_calibration.py --table-check  # 150 mm 标记的深度、纸边、遮挡与高度差
 .venv/bin/python scripts/test_calibration.py --api-state  # 重标定失败后旧执行资格会失效
 .venv/bin/python scripts/test_planner.py --seeds 6    # RRT 避障，复核轨迹点和插值中点
 .venv/bin/python scripts/test_mixed_design.py          # 库存、布局、物理稳定性与离线 Agent

@@ -145,6 +145,32 @@ async def check_areas(pg):
     print("PASS: drag translation, rotate handle, 5-degree nudge, Save and Cancel on the tilted simulated table")
 
 
+async def check_calib_status(pg):
+    """Exercise the Step 4 controls and the messages from the normal job poller."""
+    reason = "The observed table and tag disagree in height (table minus marker: -8.2, -8.0 mm; limit ±4 mm)."
+    job = {"id": "calib-test", "kind": "calib", "title": "camera calibration", "state": "running",
+           "log": [], "log_next": 0, "elapsed": 74., "progress": {"stage": "table"}, "result": None, "error": ""}
+    await pg.route('**/api/job?*', lambda route: route.fulfill(json=job))
+    await pg.route('**/api/real/calib/handeye', lambda route: route.fulfill(json={"job": job["id"]}))
+    await pg.click('#tabs [data-tab=robot]')
+    await pg.fill('#tagSize', '148.4')
+    assert await pg.locator('#tagSize').evaluate('e => e.checkValidity()')
+    async with pg.expect_request('**/api/real/calib/handeye') as started:
+        await pg.click('#calibBtn')
+    assert (await started.value).post_data_json["tag_size_mm"] == 148.4
+    await pg.wait_for_function("document.querySelector('#calibInfo').textContent.includes('Checking the tabletop')")
+    job.update(state="failed", error=reason)
+    await pg.wait_for_function("document.querySelector('#calibInfo').textContent.includes('Pack lab data')")
+    note = pg.locator('#calibInfo')
+    assert await note.is_visible() and reason in await note.inner_text()
+    assert await note.evaluate("""n => {
+      const b = document.querySelector('#calibBtn');
+      return n.closest('.sec') === b.closest('.sec') && n.getBoundingClientRect().top >= b.getBoundingClientRect().bottom;
+    }""")
+    assert await pg.locator('#bundleBtn').is_visible()
+    print("PASS: Step 4 sends a 148.4 mm black edge and shows measured failure plus Pack lab data beneath its button")
+
+
 async def main():
     async with async_playwright() as p:
         b = await p.chromium.launch(channel="chrome", headless=True,
@@ -180,6 +206,11 @@ async def main():
             await pg.route('**/api/job?*', lambda route: route.fulfill(json=job))
         await pg.goto(URL)
         await pg.wait_for_timeout(1800)
+        if "--calib-status" in sys.argv:
+            await check_calib_status(pg)
+            assert not errs, errs
+            await b.close()
+            return
         if "--release-height" in sys.argv:
             await pg.click('#tabs [data-tab=robot]')
             await pg.click('#releaseControls summary')

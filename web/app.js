@@ -653,14 +653,25 @@ async function tickJob() {
   if (j.kind === 'calib' && j.state === 'running') {
     const p = j.progress || {};
     const what = { probe: 'wrist wiggle', views: 'views around the tag', spin: 'spin check' }[p.stage] || '';
-    $('#calibInfo').textContent = p.total ? `moving… ${what} ${Math.min((p.done || 0) + 1, p.total)} / ${p.total}` : 'starting…';
+    $('#calibInfo').textContent = p.stage === 'table'
+      ? 'Checking the tabletop around the calibration marker…'
+      : p.total ? `moving… ${what} ${Math.min((p.done || 0) + 1, p.total)} / ${p.total}` : 'starting…';
   }
   if (j.state !== 'running') {
     clearInterval(pollTimer); pollTimer = null;
     if (was === 'running' || j.result || j.error) {
       if (j.kind === 'sim') finishSim(j);
       if (j.kind === 'real') finishReal(j);
-      if (j.kind === 'calib') { $('#calibInfo').textContent = j.result ? 'done' : `failed: ${j.error}`; if (j.error) toast(j.error, true, 8000); else if (j.result) toast('Camera calibrated. Next: fingertip touch-off.', false, 6000); }
+      if (j.kind === 'calib') {
+        if (j.state === 'done') {
+          $('#calibInfo').textContent = 'Camera calibrated. Next: fingertip touch-off.';
+          toast($('#calibInfo').textContent, false, 6000);
+        } else {
+          const detail = j.error || 'The calibration was interrupted.';
+          $('#calibInfo').textContent = `Calibration ${j.state}. ${detail} You can save this run now with Pack lab data.`;
+          toast(detail, true, 8000);
+        }
+      }
       if (j.kind === 'marker') { toast(j.error || 'Corner registered. Scan the table again.', !!j.error, 6500); }
       if (j.kind === 'scan') { if (j.error) toast(j.error, true, 8000); }
       refreshStatus();
@@ -772,7 +783,7 @@ function renderStatus(st) {
     const h = info.handeye, t = h.tag || {};
     const good = h.rms_px < 1.5 && h.spread_mm < 2.5;
     let txt = `<span style="color:var(--${good ? 'ok' : 'warn'})">${good ? '✓' : '⚠ loose:'} reprojection ${h.rms_px.toFixed(2)} px, spread ${h.spread_mm.toFixed(2)} mm</span> (${h.views} views)`;
-    if (t.size) txt += `<br>tag ${(t.size * 1000).toFixed(1)} mm` + (t.size_motion ? ` · arm motion says ${(t.size_motion * 1000).toFixed(1)} mm` : '') + (t.scale_used ? ' <b>(entered size was wrong — corrected)</b>' : '');
+    if (t.size) txt += `<br>tag ${(t.size * 1000).toFixed(1)} mm` + (t.size_motion ? ` · arm motion says ${(t.size_motion * 1000).toFixed(1)} mm` : '') + (t.scale_used ? ' <b>(using the motion estimate)</b>' : '');
     if (h.depth_ratio) txt += `<br>depth image reads ${((h.depth_ratio - 1) * 100).toFixed(1)} % vs. the tag` + (h.depth_fit ? ' — <b>corrected</b>' : ' — fine');
     if (h.lateral) txt += `<br>spin check: ${h.lateral.before_mm.toFixed(2)} → ${h.lateral.after_mm.toFixed(2)} mm`;
     if (info.table && info.table.depth_at_tag_mm !== undefined) txt += `<br>table at the tag: depth ${info.table.depth_at_tag_mm.toFixed(1)} mm / tag ${info.table.tag_z_mm.toFixed(1)} mm · tilt ${info.table.tilt_deg.toFixed(2)}°`;
@@ -849,7 +860,13 @@ $('#alignNo').addEventListener('click', async () => { await act('/api/real/gripp
 $('#obsSave').addEventListener('click', () => act('/api/real/observe', { action: 'save' }, 'Observe pose saved.'));
 $('#obsGo').addEventListener('click', () => act('/api/real/observe', { action: 'goto' }));
 $('#calibBtn').addEventListener('click', async () => {
-  const body = $('#tagSize').value ? { tag_size_mm: +$('#tagSize').value } : {};
+  const input = $('#tagSize');
+  if (input.validity.badInput || (input.value && !(input.valueAsNumber > 0))) {
+    toast('Enter the measured black square side in millimetres, or leave it blank to estimate it.', true);
+    input.focus();
+    return;
+  }
+  const body = input.value ? { tag_size_mm: input.valueAsNumber } : {};
   if (await act('/api/real/calib/handeye', body)) { $('#calibInfo').textContent = 'starting…'; pollJob(); }
 });
 async function touch(btn, body) {

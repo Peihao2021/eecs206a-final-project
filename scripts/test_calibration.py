@@ -11,6 +11,7 @@ real block is.
 
     python scripts/test_calibration.py            # all cases
     python scripts/test_calibration.py --case 3   # one case, verbose
+    python scripts/test_calibration.py --table-check  # 150 mm final RGB-D validation and retries
 """
 import argparse
 import sys
@@ -123,12 +124,15 @@ def check_saved_calibration():
     """Exercise the web calibration job against a simulated wrist, including a failed recalibration."""
     from tempfile import TemporaryDirectory
     from unittest.mock import patch
+    import json
     import os
+    from fastapi import HTTPException
     from domino import config, server
 
     with TemporaryDirectory() as tmp, patch.object(config, "CALIB_DIR", Path(tmp)), \
             patch.dict(os.environ, {"DOMINO_ROBOT": "testbench"}):
         app = server.AppState()
+        app.rec = server.Recorder(root=Path(tmp) / "session")
         cfg = app.cfg
         tag = {"id": 0, "size": 0.15, "xy": [0.50, 0.0], "yaw": 0.3, "dictionary": "DICT_4X4_250"}
         sim = SimRobot(cfg, [], tag=tag)
@@ -148,19 +152,40 @@ def check_saved_calibration():
                 assert job.state == "done", job.error
                 first = Config.read_calibration("testbench")
                 assert {"handeye", "table"}.issubset(first["done"])
+                first_report = first["info"]["table"]["check"]
+                assert first_report == job.result["table_check"] == job.progress["table_check"]
+                assert first_report["accepted_view"] == 1 and first_report["attempts"][0]["status"] == "ok"
                 restored = server.AppState().table_plane()
                 assert np.allclose(restored.n, app.plane.n) and np.isclose(restored.d, app.plane.d)
                 Config.write_calibration("testbench", {}, step="touch")
                 app.last_sim_ok = "previous structure"
-                with patch.object(C, "run_handeye", side_effect=C.CalibError("unreadable marker")):
-                    server.api_calib_handeye({"tag_size_mm": 150})
-                    job = app.jobs.current
-                    job.thread.join(5)
+                before_invalid_input = Config.read_calibration("testbench")
+                for invalid in (0, -150, True, float("nan"), "15cm"):
+                    try:
+                        server.api_calib_handeye({"tag_size_mm": invalid})
+                    except HTTPException as err:
+                        assert err.status_code == 400, err
+                    else:
+                        raise AssertionError(f"invalid tag side {invalid!r} started a calibration job")
+                assert Config.read_calibration("testbench") == before_invalid_input
+                assert app.last_sim_ok == "previous structure" and app.jobs.current is job
+                sim.m.geom("tag").pos[2] += .008
+                sim.mj.mj_forward(sim.m, sim.d)
+                server.api_calib_handeye({"tag_size_mm": 150})
+                job = app.jobs.current
+                job.thread.join(90)
                 saved = Config.read_calibration("testbench")
                 assert job.state == "failed", job.state
                 assert not {"handeye", "table", "touch"} & saved["done"].keys(), saved["done"]
                 assert app.last_sim_ok is None and saved["config"] == first["config"]
-                print("PASS: camera and table saved together; failed recalibration invalidates touch and prior rollout")
+                failed_report = job.progress["table_check"]
+                assert failed_report["accepted_view"] is None
+                assert any(a["status"] == "height_mismatch" for a in failed_report["attempts"]), failed_report
+                events = [json.loads(line) for line in (app.rec.root / "index.jsonl").read_text().splitlines()]
+                observed = [(e["state"], e["table_check"]) for e in events if e["kind"] == "calibration_table_check"]
+                assert observed == [("done", first_report), ("failed", failed_report)], observed
+                print("PASS: invalid inputs preserve readiness; accepted and rejected table views reach Lab Data; "
+                      "failed recalibration invalidates touch and prior rollout")
                 app.scan, app.last_sim_ok = {"poses": []}, "previous structure"
                 with patch.object(Executor, "scan", side_effect=RuntimeError("depth unavailable")):
                     server.api_real_scan({})
@@ -172,13 +197,159 @@ def check_saved_calibration():
             sim.close()
 
 
+def check_table_validation():
+    """Exercise the whole 150 mm hand-eye job, including previously unseen RGB-D frames."""
+    from unittest.mock import patch
+    import cv2
+
+    cfg = Config.load(calib=None)
+    tag = {"id": 0, "size": .150, "xy": [.50, 0.], "yaw": .3, "dictionary": "DICT_4X4_250"}
+    # The long-range case is inside the 36–66 cm interval shown in the lab photo.
+    cases = [
+        ("clean table", .42, 1., 0., "normal", None),
+        ("small depth bias at long range", .55, 1.011, 0., "normal", None),
+        ("148.4 mm print entered as 150 mm", .55, 1.014, 0., "small_print", None),
+        ("first independent depth frame missing", .42, 1., 0., "one_empty", None),
+        ("marker hidden after fit", .42, 1., 0., "no_marker", "marker could not be confirmed"),
+        ("only marker depth survives", .42, 1., 0., "marker_only", "insufficient bare table depth"),
+        ("marker 8 mm above table", .42, 1., .008, "normal", "table and tag disagree in height"),
+        ("raised marker with one misleading frame", .42, 1., .008, "one_false_height", "table views disagree"),
+    ]
+    for name, height, depth_gain, marker_lift, fault, expected_error in cases:
+        physical_tag = {**tag, "size": .1484} if fault == "small_print" else tag
+        sim = SimRobot(cfg, [], tag=physical_tag)
+        try:
+            sim.depth_err = (depth_gain, 0.)
+            sim.m.geom("tag").pos[2] += marker_lift
+            sim.mj.mj_forward(sim.m, sim.d)
+            ex = Executor(cfg, sim, log=lambda _: None)
+            q, _ = ex.look_q(tag["xy"], height)
+            ex.move_joint(q, "start calibration")
+            validating, captures = False, 0
+            fit_depth, capture = C.fit_depth, sim.capture
+
+            def fitted(*args, **kwargs):
+                nonlocal validating
+                fit = fit_depth(*args, **kwargs)
+                validating = True
+                return fit
+
+            def capture_with_fault():
+                nonlocal captures
+                f = capture()
+                if not validating:
+                    return f
+                captures += 1
+                if fault == "one_empty" and captures == 1:
+                    f.depth.fill(0.)
+                elif fault == "no_marker":
+                    f.color.fill(127)
+                elif fault == "marker_only":
+                    inside = np.zeros(f.depth.shape, np.uint8)
+                    for ob in C.find_tags(f.color, [tag["dictionary"]]):
+                        cv2.fillConvexPoly(inside, np.round(ob["corners"]).astype(np.int32), 1)
+                    f.depth[inside == 0] = 0.
+                elif fault == "one_false_height" and captures == 2:
+                    f.depth[f.depth > 0.] -= marker_lift
+                return f
+
+            with patch.object(C, "fit_depth", side_effect=fitted), patch.object(sim, "capture", capture_with_fault):
+                try:
+                    res = C.run_handeye(ex, log=lambda _: None, tag_size=tag["size"], spin=False)
+                except C.CalibError as err:
+                    if expected_error is None or expected_error not in str(err) or captures == 0:
+                        raise AssertionError(f"{name} failed: {err}") from err
+                else:
+                    assert expected_error is None, f"{name} certified the wrong table"
+                    report = res["table_check"]
+                    assert report["accepted_view"] == len(report["attempts"]) == captures, report
+                    z = res["table_plane"].z_at(tag["xy"])
+                    assert abs(z - cfg.table_z) < .004, (name, z, cfg.table_z)
+                    if depth_gain != 1.:
+                        assert res["depth_fit"] is not None, "consistent range error was discarded"
+                    if fault == "small_print":
+                        fitted_tag = res["tag"]
+                        assert fitted_tag["scale_used"] and len(fitted_tag["size_validation"]) == 2, fitted_tag
+                        assert abs(fitted_tag["size"] - physical_tag["size"]) < .0006, fitted_tag
+                        # Repeated views from one distance cannot independently confirm a changed print size.
+                        repeated = [dict(res["samples"][0], kind="cap")] * 18
+                        confirmed, _ = C._confirm_tag_scale(res["X"], res["B"], repeated, np.ones((18, 4), bool),
+                                                            tag["size"], res["K"], fitted_tag["size"] / tag["size"])
+                        assert not confirmed
+                    if fault in ("normal", "small_print"):
+                        assert captures == 1, "a clean independent frame should complete immediately"
+                    if fault == "one_empty":
+                        assert captures >= 2, "a fresh independent depth frame is needed after a dropout"
+            assert 1 <= captures <= 3, f"{name} used {captures} independent captures"
+            assert not sim.raw_depth
+            print(f"PASS: {name} ({captures} independent RGB-D frames)")
+        finally:
+            sim.close()
+    check_table_edge()
+    # Reproduce the reported 22 observations, 36–66 cm and +1.4% median.
+    # The old fit ignored this quadratic correction because the error at 40 cm alone was <4 mm.
+    measured = np.linspace(.36, .66, 22)
+    true = 1.027 * measured - .08 * measured**2
+    fit, info = C.fit_depth(measured, true)
+    assert abs(info["ratio_median"] - 1.014) < .0001 and abs(info["error_at_40cm_mm"]) < 4., info
+    assert fit is not None and np.max(abs(fit[0] * measured + fit[1] * measured**2 - true)) < .001, (fit, info)
+    print("PASS: depth fit corrects the measured 36–66 cm range when a 40 cm reference alone would pass")
+
+
+def check_table_edge():
+    """Depth from a sloped desk, with a visible lower surface beyond one desk edge."""
+    from domino.backends.base import Frame
+
+    w, h = 640, 480
+    K = np.array([[510., 0., (w - 1) / 2], [0., 510., (h - 1) / 2], [0., 0., 1.]])
+    camera = g.make_T(np.diag([1., -1., -1.]), [-.025, .012, .46])
+    v, u = np.indices((h, w))
+    optical = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones_like(u)], axis=-1)
+    rays = optical @ camera[:3, :3].T
+    n = np.array([-.04, .02, 1.])
+    n /= np.linalg.norm(n)
+    plane = pc.Plane(n, 0.)
+    marker = plane.frame([0., 0.], .23)
+    depth = -float(n @ camera[:3, 3]) / (rays @ n)
+    x = camera[0, 3] + depth * rays[:, :, 0]
+    depth[x > .105] += .060
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        measured = np.round((depth + rng.normal(0., .0005, depth.shape)) * 1000) / 1000
+        measured[rng.random(depth.shape) < .35] = 0.
+        f = Frame(color=np.zeros((h, w, 3), np.uint8), depth=measured.astype(np.float32),
+                  K=K, q=np.zeros(6))
+        observed, info = C._table_view(f, camera, marker, .150)
+        assert observed is not None and info["status"] == "ok", info
+        assert abs(observed.z_at([0., 0.])) < .001, observed
+        assert np.degrees(np.arccos(np.clip(n @ observed.n, -1, 1))) < .5, observed
+    print("PASS: sloped tabletop at a desk edge, four quantised depth frames with 35% dropout")
+
+    # A white sheet extends beyond its printed black square. Its perimeter
+    # cannot independently establish that the desk below a raised marker is visible.
+    marker[:3, 3] += .008 * n
+    lifted_depth = (n @ (marker[:3, 3] - camera[:3, 3])) / (rays @ n)
+    paper_points = camera[:3, 3] + lifted_depth[:, :, None] * rays
+    marker_xy = (paper_points - marker[:3, 3]) @ marker[:3, :2]
+    for paper_size in ((.200, .200), (.210, .297)):
+        inside = np.all(np.abs(marker_xy) <= np.asarray(paper_size) / 2, axis=2)
+        f.depth = np.where(inside, lifted_depth, 0.).astype(np.float32)
+        observed, info = C._table_view(f, camera, marker, .150)
+        assert observed is None and info["status"] == "insufficient_table", (paper_size, info)
+    print("PASS: raised 200 mm and A4 sheets with no visible desk depth")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--case", type=int, default=None)
     ap.add_argument("--api-state", action="store_true", help="check calibration persistence and failure through the web job")
+    ap.add_argument("--table-check", action="store_true", help="check 150 mm table validation and bounded recapture")
     a = ap.parse_args()
     if a.api_state:
         check_saved_calibration()
+        sys.exit(0)
+    if a.table_check:
+        check_table_validation()
         sys.exit(0)
     ids = range(len(CASES)) if a.case is None else [a.case]
     ok = True
