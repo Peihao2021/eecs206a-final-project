@@ -1,4 +1,4 @@
-"""Independent RGB-D observations and MuJoCo checks for the 50 mm build marker."""
+"""Independent RGB-D observations and MuJoCo checks for measured build markers."""
 import json
 from pathlib import Path
 import sys
@@ -16,10 +16,10 @@ from domino.config import Config
 from domino.executor import Executor
 
 
-def frame_for(cfg, tag, camera, marker_id=23, stamp=10.0, noise=0.00025):
+def frame_for(cfg, tag, camera, marker_id=23, stamp=10.0, noise=0.00025, size_mm=50):
     """Project the printed square and intersect optical rays with its physical plane."""
     K = cfg.K
-    corners = C._obj(M.SIZE) @ tag[:3, :3].T + tag[:3, 3]
+    corners = C._obj(size_mm / 1000) @ tag[:3, :3].T + tag[:3, 3]
     uv = pc.project(corners, camera, K).astype(np.float32)
     image = cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250), marker_id, 256)
     src = np.array([[0, 0], [255, 0], [255, 255], [0, 255]], np.float32)
@@ -50,6 +50,16 @@ def measurements(cfg):
         measured, _, _ = M._measure(frame, camera, 23, 10.05, 9.0)
         assert np.linalg.norm(tag[:3, 3] - measured[:3, 3]) < 0.001
         assert g.rot_angle(tag[:3, :3], measured[:3, :3]) < np.radians(0.6)
+    for bad in (0, -1, None, True, "47", float("nan"), float("inf")):
+        rejects(lambda: M.validate_size_mm(bad))
+    small = frame_for(cfg, tag, camera, size_mm=47)
+    M._measure(small, camera, 23, 10.05, 9.0, size_mm=47)
+    rejects(lambda: M._measure(small, camera, 23, 10.05, 9.0))
+    rejects(lambda: M._measure(frame, camera, 23, 10.05, 9.0, size_mm=47))
+    for corner, signs in M.CORNERS.items():
+        spec = M.tag_spec(np.eye(4), [0.24, 0.2], corner, size_mm=47)
+        assert np.allclose(spec["xy"], np.array(signs) * [0.1485, 0.1285])
+        assert spec["size"] == 0.047
     rejects(lambda: M._measure(frame, camera, 0, 10.1, 0))
     rejects(lambda: M._measure(frame, camera, 23, 15.1, 0))
     rejects(lambda: M._measure(frame, camera, 23, 10.1, frame.stamp))
@@ -74,14 +84,17 @@ def physical_plate(cfg):
     plate = simsetup.true_build_frame(cfg, plane)
     size = cfg["workspace"]["build"]["size"]
     primary = {"id": 0, "size": 0.15, "xy": [0.50, -0.18], "yaw": 0.2, "dictionary": M.DICTIONARY}
-    for corner in M.CORNERS:
-        physical = M.tag_spec(plate, size, corner)
+    for corner, side in [(c, 50) for c in M.CORNERS] + [("+x+y", 47)]:
+        physical = M.tag_spec(plate, size, corner, size_mm=side)
         sim = SimRobot(cfg, [], tag=primary, corner_tag=physical, table_plane=plane)
         try:
             ex = Executor(cfg, sim, log=lambda _: None)
             ex.table = ex.table_build = plane
-            ref = M.register(ex, corner)
-            json.dumps(ref, allow_nan=False)
+            ref = M.register(ex, corner, size_mm=side)
+            ref = json.loads(json.dumps(ref, allow_nan=False))
+            assert ref["size_mm"] == side and M.tag_from_reference(ref)["size"] == side / 1000
+            twin = M.tag_from_reference(ref, build_frame=plate)
+            assert np.allclose(twin["xy"], physical["xy"]) and twin["size"] == physical["size"]
             assert np.linalg.norm(np.array(ref["build"]["center"]) - plate[:2, 3]) < 0.0015, ref
             assert abs(ref["build"]["yaw_deg"] - cfg["workspace"]["build"]["yaw_deg"]) < 0.4
             geom = sim.m.geom("corner_tag").id
@@ -115,7 +128,7 @@ def physical_plate(cfg):
             assert lost["status"] == "unavailable" and lost["T_base_build"] is None, lost
             sim.m.geom_pos[geom] = original
             sim.m.geom_quat[geom] = g.quat_from_R(g.R_from_quat(sim.m.geom_quat[geom]) @ g.rot_z(np.pi))
-            rejects(lambda: M.register(ex, corner))
+            rejects(lambda: M.register(ex, corner, size_mm=side))
             print(f"3.3 mm translation measured as {adjusted['dx_mm']:.2f} mm; 15 mm displacement held")
         finally:
             sim.close()

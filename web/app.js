@@ -751,9 +751,17 @@ function renderStatus(st) {
   $('#areaEdit').disabled = busy || !st.connected;
   $('#markerRegister').disabled = busy || !st.connected || !done.handeye || !done.touch || !done.workspace;
   $('#markerClear').disabled = busy || !st.connected || !ws?.corner_marker;
+  // Status is polled repeatedly. Restore the saved values only when registration changes.
+  const marker = ws?.corner_marker;
+  const markerKey = marker ? JSON.stringify([marker.stamp, marker.corner, marker.size_mm]) : null;
+  if (marker && markerKey !== S.markerKey) {
+    $('#markerSize').value = marker.size_mm;
+    $('#markerCorner').value = marker.corner;
+  }
+  S.markerKey = markerKey;
   if (busy || !st.connected) workEditor.close();
   if (!busy) $('#markerInfo').textContent = ws?.corner_marker
-    ? `Registered · ID ${ws.corner_marker.marker_id} · corner ${ws.corner_marker.corner}` + (st.last_marker_check ? ` · ${markerText(st.last_marker_check)}` : '')
+    ? `Registered · ID ${marker.marker_id} · ${marker.size_mm} mm · corner ${marker.corner}` + (st.last_marker_check ? ` · ${markerText(st.last_marker_check)}` : '')
     : 'No corner marker registered.';
   if (ws) {
     const f = (c) => `(${c[0].toFixed(3)}, ${c[1].toFixed(3)})`;
@@ -825,8 +833,14 @@ $('#simTwin').onchange = () => { $('#simStockPose').disabled = $('#simTwin').che
 $('#markerClear').onclick = () => act('/api/real/workspace/marker', { action: 'clear' }, 'Corner marker disabled.');
 $('#markerRegister').onclick = async () => {
   if (workEditor.active) { toast('Save or cancel the area preview first.', true); return; }
-  if (!window.confirm('The wrist will move to observe the marker. This sets the build plate position and heading from the printed axes. Keep the workspace clear. Start?')) return;
-  if (await act('/api/real/workspace/marker', {action:'register', corner:$('#markerCorner').value})) pollJob();
+  const input = $('#markerSize'), size_mm = input.valueAsNumber, corner = $('#markerCorner').value;
+  if (!Number.isFinite(size_mm) || size_mm <= 0) {
+    toast('Enter a positive black square side in mm.', true);
+    input.focus();
+    return;
+  }
+  if (!window.confirm(`The wrist will move to observe the ${size_mm} mm marker at ${corner}. This sets the build plate position and heading from the printed axes. Keep the workspace clear. Start?`)) return;
+  if (await act('/api/real/workspace/marker', {action:'register', corner, size_mm})) pollJob();
 };
 $('#scanBtn').addEventListener('click', async () => { if (await act('/api/real/scan', S.check?.ok ? { structure: structure() } : {})) pollJob(); });
 $('#twinBtn').addEventListener('click', () => {

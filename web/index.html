@@ -202,8 +202,10 @@
         <div id="workInfo" class="muted small"></div>
         <details id="markerControls">
           <summary>Build plate corner marker (optional)</summary>
-          <p class="muted small">Print at 100% and measure the 50 mm black square. Align its +X and +Y with the design axes, and leave a 5 mm gap to each board edge. Keep this marker fixed during the build.</p>
-          <p><a href="/corner-marker-23.pdf" target="_blank" rel="noopener">Print 50 mm marker · ID 23</a></p>
+          <p class="muted small">Measure the printed black square without the white margin. Align +X and +Y with the design axes and leave a 5 mm gap to each board edge. Keep the marker fixed during the build.</p>
+          <p><a href="/corner-marker-23.pdf" target="_blank" rel="noopener">Print ID 23 · 50 mm at 100% scale</a></p>
+          <label class="inl">Black square side [mm] <input id="markerSize" type="number" step="any" min="0" required value="50"></label>
+          <p class="muted small">Enter the measured side (e.g. 47). Click Locate plate from marker to apply changes.</p>
           <label>Plate corner <select id="markerCorner"><option>+x+y</option><option>+x-y</option><option>-x+y</option><option>-x-y</option></select></label>
           <div class="row"><button id="markerRegister">Locate plate from marker</button><button id="markerClear">Disable marker</button></div>
           <div id="markerInfo" class="muted small" aria-live="polite"></div>

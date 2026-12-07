@@ -1,4 +1,4 @@
-"""Register a build plate with a fixed 50 mm ArUco. Corrections are planar and local to a run."""
+"""Register a build plate with a measured ArUco square. Corrections are planar and local to a run."""
 from __future__ import annotations
 
 import time
@@ -11,36 +11,46 @@ from .planner import PlanError
 
 
 DICTIONARY = "DICT_4X4_250"
-SIZE = 0.050
+DEFAULT_SIZE_MM = 50.0
 CORNERS = {"+x+y": (1, 1), "+x-y": (1, -1), "-x+y": (-1, 1), "-x-y": (-1, -1)}
 _QUIET_MM = 1.8
 _LIMIT_MM = 5.0
 
 
-def _offset(size, corner, gap_mm):
+def validate_size_mm(value):
+    """Validate the printed black square before starting a registration or moving the wrist."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not 0 < value <= float(np.finfo(float).max)):
+        raise C.CalibError("corner marker side must be a positive, finite number in mm")
+    return float(value)
+
+
+def _offset(size, corner, gap_mm, size_mm):
     if corner not in CORNERS or not np.isfinite(gap_mm) or not 0 <= gap_mm <= 30:
         raise C.CalibError("choose a plate corner and a gap between 0 and 30 mm")
-    return np.array(CORNERS[corner]) * (np.asarray(size) / 2 + SIZE / 2 + gap_mm / 1000)
+    return np.array(CORNERS[corner]) * (np.asarray(size) / 2 + (size_mm / 2 + gap_mm) / 1000)
 
 
-def tag_spec(T_base_build, build_size_m, corner, marker_id=23, gap_mm=5):
+def tag_spec(T_base_build, build_size_m, corner, marker_id=23, gap_mm=5, size_mm=DEFAULT_SIZE_MM):
     """Simulated tag at a physical plate corner. Scene applies its own tabletop tilt."""
     T = np.asarray(T_base_build)
-    p = T[:3, 3] + T[:3, :2] @ _offset(build_size_m, corner, gap_mm)
-    return {"id": int(marker_id), "dictionary": DICTIONARY, "size": SIZE,
+    size_mm = validate_size_mm(size_mm)
+    p = T[:3, 3] + T[:3, :2] @ _offset(build_size_m, corner, gap_mm, size_mm)
+    return {"id": int(marker_id), "dictionary": DICTIONARY, "size": size_mm / 1000,
             "xy": p[:2].tolist(), "yaw": float(np.arctan2(T[1, 0], T[0, 0]))}
 
 
-def tag_from_reference(reference):
-    return tag_spec(reference["T_base_build"], reference["build_size_m"], reference["corner"],
-                    reference["marker_id"], reference["gap_mm"])
+def tag_from_reference(reference, *, build_frame=None):
+    return tag_spec(reference["T_base_build"] if build_frame is None else build_frame,
+                    reference["build_size_m"], reference["corner"], reference["marker_id"],
+                    reference["gap_mm"], reference["size_mm"])
 
 
 def _clock(ex):
     return float(ex.bk.d.time) if ex.bk.name == "sim" else time.time()
 
 
-def _measure(frame, Tbc, marker_id, now, after):
+def _measure(frame, Tbc, marker_id, now, after, size_mm=DEFAULT_SIZE_MM):
     if not np.isfinite(frame.stamp) or frame.stamp <= after or not 0 <= now - frame.stamp <= 3.0:
         raise C.CalibError("no fresh, distinct RGB-D frame")
     if not np.isfinite(Tbc).all() or not np.isfinite(frame.K).all() or np.min(frame.K.diagonal()[:2]) <= 0:
@@ -76,9 +86,11 @@ def _measure(frame, Tbc, marker_id, now, after):
     around, _ = pc.deproject(np.where(ring, depth, 0), frame.K)
     if len(around) < 100 or (np.abs((around - pts.mean(0)) @ normal) < 0.0025).mean() < 0.55:
         raise C.CalibError("corner marker is not flush with the surrounding tabletop")
-    sides = np.linalg.norm(pts - np.roll(pts, -1, axis=0), axis=1)
-    if np.max(np.abs(sides - SIZE)) > 0.002 or abs(sides.mean() - SIZE) > 0.0015:
-        raise C.CalibError("observed corner marker does not measure 50 mm on all four sides")
+    sides = np.linalg.norm(pts - np.roll(pts, -1, axis=0), axis=1) * 1000
+    if np.max(np.abs(sides - size_mm)) > 2.0 or abs(sides.mean() - size_mm) > 1.5:
+        measured = ", ".join(f"{v:.2f}" for v in sides)
+        raise C.CalibError(f"corner marker expected {size_mm:g} mm, observed sides [{measured}] mm "
+                           f"(mean {sides.mean():.2f} mm). Check the black square side and re-register.")
     # The decoded ArUco corners run top-left, top-right, bottom-right,
     # bottom-left. Printed +x is rightwards and +y towards the top edge.
     corners = pts @ Tbc[:3, :3].T + Tbc[:3, 3]
@@ -123,10 +135,10 @@ def _quiet(delta):
             and abs(delta["dz_mm"]) <= 2.0 and delta["tilt_deg"] <= 1.5)
 
 
-def _look(ex, xy, yaw, marker_id, after):
+def _look(ex, xy, yaw, marker_id, after, size_mm):
     height = min(ex.cfg["workspace"]["observe_height"], 0.38)
     frame, Tbc = ex.look(xy, height, yaw, "look at the build corner marker")
-    return _measure(frame, Tbc, marker_id, _clock(ex), after)
+    return _measure(frame, Tbc, marker_id, _clock(ex), after, size_mm)
 
 
 def _pair(first, second, size, offset):
@@ -140,17 +152,18 @@ def _pair(first, second, size, offset):
     return C._avg_T([tag1, tag2])
 
 
-def register(ex, corner, marker_id=23, gap_mm=5):
+def register(ex, corner, marker_id=23, gap_mm=5, size_mm=DEFAULT_SIZE_MM):
     """Use the approximately configured area to find the fixed marker and establish the precise build frame."""
     if isinstance(marker_id, bool) or not isinstance(marker_id, (int, np.integer)) or not 0 <= marker_id < 250:
         raise C.CalibError("marker ID must be an integer from 0 to 249 in DICT_4X4_250")
     size = np.asarray(ex.cfg["workspace"]["build"]["size"], float)
-    offset = _offset(size, corner, gap_mm)
+    size_mm = validate_size_mm(size_mm)
+    offset = _offset(size, corner, gap_mm, size_mm)
     approx = ex.T_base_build
     spot = (approx[:3, 3] + approx[:3, :2] @ offset)[:2]
     yaw = float(np.arctan2(approx[1, 0], approx[0, 0]))
-    first = _look(ex, spot, yaw, marker_id, 0.0)
-    second = _look(ex, first[0][:2, 3], first[2] + np.pi / 3, marker_id, first[1])
+    first = _look(ex, spot, yaw, marker_id, 0.0, size_mm)
+    second = _look(ex, first[0][:2, 3], first[2] + np.pi / 3, marker_id, first[1], size_mm)
     tag = _pair(first, second, size, offset)
     if np.linalg.norm(tag[:2, 3] - spot) > 0.12:
         raise C.CalibError("marker lies far from the selected corner; roughly place the build area first")
@@ -161,7 +174,7 @@ def register(ex, corner, marker_id=23, gap_mm=5):
     if np.linalg.norm(build[:2, 3] - approx[:2, 3]) > 0.12:
         raise C.CalibError("marker axes place the plate outside the approximate build area; check printed +x/+y and the selected corner")
     ex._corner_marker_last_stamp = second[1]
-    return {"version": 1, "dictionary": DICTIONARY, "marker_id": int(marker_id), "size_mm": 50,
+    return {"version": 1, "dictionary": DICTIONARY, "marker_id": int(marker_id), "size_mm": size_mm,
             "corner": corner, "gap_mm": float(gap_mm), "build_size_m": size.tolist(),
             "T_base_tag": tag.tolist(), "T_base_build": build.tolist(), "stamp": second[1],
             "build": {"center": build[:2, 3].tolist(), "yaw_deg": float(np.degrees(np.arctan2(build[1, 0], build[0, 0])))}}
@@ -179,8 +192,12 @@ def check(ex, reference, *, frozen_frame=None, view=None):
     if not reference:
         return {**result, "message": "no corner marker is registered"}
     size = np.asarray(ex.cfg["workspace"]["build"]["size"], float)
+    try:
+        size_mm = validate_size_mm(reference.get("size_mm"))
+    except C.CalibError as exc:
+        return {**result, "status": "unsafe", "message": str(exc)}
     if (reference.get("version") != 1 or reference.get("dictionary") != DICTIONARY
-            or reference.get("size_mm") != 50 or not np.array_equal(reference.get("build_size_m"), size)):
+            or not np.array_equal(reference.get("build_size_m"), size)):
         return {**result, "status": "unsafe", "message": "the layout or marker specification changed; register it again"}
     baseline = np.asarray(reference.get("T_base_build"), dtype=float)
     if baseline.shape != (4, 4) or not np.isfinite(baseline).all() or not np.allclose(baseline[:3, :3].T @ baseline[:3, :3], np.eye(3), atol=1e-5):
@@ -188,7 +205,7 @@ def check(ex, reference, *, frozen_frame=None, view=None):
     frozen = frozen_frame is not None
     target = np.asarray(frozen_frame) if frozen else baseline
     aligned_frame = target if frozen else _on_table(ex, target)
-    offset = _offset(size, reference["corner"], reference["gap_mm"])
+    offset = _offset(size, reference["corner"], reference["gap_mm"], size_mm)
     spot = (target[:3, 3] + target[:3, :2] @ offset)[:2]
     yaw = float(np.arctan2(target[1, 0], target[0, 0]))
     marker_id = reference["marker_id"]
@@ -196,18 +213,18 @@ def check(ex, reference, *, frozen_frame=None, view=None):
     first = None
     if view is not None:
         try:
-            first = _measure(view[0], view[1], marker_id, _clock(ex), after)
+            first = _measure(view[0], view[1], marker_id, _clock(ex), after, size_mm)
         except C.CalibError:
             pass
     try:
         if first is None:
-            first = _look(ex, spot, yaw, marker_id, after)
+            first = _look(ex, spot, yaw, marker_id, after, size_mm)
         ex._corner_marker_last_stamp = first[1]
         delta = _difference(_build(first[0], offset), target, size)
         result.update(delta, stamp=first[1], views=1)
         if _quiet(delta):
             return {**result, "status": "aligned", "T_base_build": aligned_frame.tolist(), "message": "corner marker agrees with the build frame"}
-        second = _look(ex, spot, first[2] + np.pi / 3, marker_id, first[1])
+        second = _look(ex, spot, first[2] + np.pi / 3, marker_id, first[1], size_mm)
         ex._corner_marker_last_stamp = second[1]
         result.update(stamp=second[1], views=2)
         try:

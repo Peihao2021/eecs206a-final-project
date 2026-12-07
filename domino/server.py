@@ -326,8 +326,7 @@ def api_sim_start(data: dict = Body(...)):
         corner_tag = M.tag_from_reference(reference) if reference else None
         if reference and scan and "build_frame" in scan:
             target_frame = np.array(scan["build_frame"])
-            corner_tag = (M.tag_spec(target_frame, reference["build_size_m"], reference["corner"],
-                                     reference["marker_id"], reference["gap_mm"]) if scan["marker_visible"] else None)
+            corner_tag = M.tag_from_reference(reference, build_frame=target_frame) if scan["marker_visible"] else None
         sim = SimRobot(cfg, supply, video=video, block_kinds=kinds, table_plane=plane,
                        corner_tag=corner_tag)
         sim.stop_event = job.stop_event
@@ -917,12 +916,16 @@ def api_workspace_marker(data: dict = Body(...)):
     corner = data.get("corner")
     if data.get("action") != "register" or corner not in ("+x+y", "+x-y", "-x+y", "-x-y"):
         _bad("select a build plate corner")
+    from . import corner_marker as M
+    try:
+        size_mm = M.validate_size_mm(data.get("size_mm", M.DEFAULT_SIZE_MM))
+    except C.CalibError as exc:
+        _bad(str(exc))
     done = Config.calibration_status(robot_name())["done"]
     if not {"handeye", "touch", "workspace"}.issubset(done):
         _bad("finish camera calibration, fingertip touch-off and work areas before registering the corner", 409)
 
     def run(job: Job):
-        from . import corner_marker as M
         # A registration attempt can follow a physical marker move; invalidate the previous reference.
         Config.write_calibration(robot_name(), {"workspace": {"corner_marker": None}})
         ST.reload()
@@ -930,13 +933,14 @@ def api_workspace_marker(data: dict = Body(...)):
         ex.bk.stop_event = job.stop_event
         ex.set_speed(min(0.3, ST.cfg["real"]["max_speed"]))
         ex.table = ST.table_plane()
-        reference = M.register(ex, corner)
+        job.log(f"looking for a {size_mm:g} mm black square at build corner {corner}")
+        reference = M.register(ex, corner, size_mm=size_mm)
         updated = dict(ST.cfg["workspace"]["build"], **reference["build"])
         Config.write_calibration(robot_name(), {"workspace": {"build": updated, "corner_marker": _native(reference)}},
                                  step="workspace")
         ST.reload()
-        job.log(f"registered marker {reference['marker_id']} at build corner {corner}")
-        job.result = {"ok": True, "build": updated, "corner": corner}
+        job.log(f"registered marker {reference['marker_id']} ({size_mm:g} mm) at build corner {corner}")
+        job.result = {"ok": True, "build": updated, "corner": corner, "size_mm": size_mm}
 
     try:
         job = ST.jobs.start("marker", run, "register build plate corner", sink=_sink())
