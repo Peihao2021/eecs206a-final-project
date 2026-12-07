@@ -73,6 +73,70 @@ def classify(cfg, cam, plane):
     assert not dets and info["rejected"] and not any(r["reobserve"] for r in info["rejected"]), info
 
 
+def painted(cfg, camera, plane, tops, colours, table_rgb=(40, 110, 200)):
+    """``render`` plus an RGB image: the table in one colour, every top face in its own."""
+    frame = render(cfg, camera, plane, tops)
+    points, pixels = pc.deproject(frame.depth, frame.K)
+    world = points @ camera[:3, :3].T + camera[:3, 3]
+    rgb = np.empty(frame.depth.shape + (3,), np.uint8)
+    rgb[:] = table_rgb
+    for (xy, yaw, height, long_edge, short_edge), colour in zip(tops, colours):
+        base = plane.frame(xy, yaw)
+        local = (world - base[:3, 3]) @ base[:3, :3]
+        on = (np.abs(local[:, 0]) <= long_edge / 2) & (np.abs(local[:, 1]) <= short_edge / 2) & (local[:, 2] > height - 0.002)
+        rgb[pixels[on, 0], pixels[on, 1]] = colour
+    frame.color = rgb
+    return frame, world, pixels
+
+
+def colour_evidence(cfg, cam, plane):
+    """Colour settles what depth cannot, for any filament colour and never by a fixed colour."""
+    roi = np.array([[0.39, -0.07], [0.61, -0.07], [0.61, 0.07], [0.39, 0.07]])
+    brown, grey = (150, 90, 55), (105, 108, 112)
+    xy, yaw = np.array([0.5, 0.0]), 0.3
+    base = plane.frame(xy, yaw)
+    # A standing thin block whose stereo shadow hides the table beside one long edge. The colour
+    # image shows the table there, so the edge is real. Without colour, the old caution remains.
+    for colour, expected in [(brown, ("thin", "upright")), ((0, 0, 0), None)]:
+        frame, world, pixels = painted(cfg, cam, plane, [(xy, yaw, 0.05, 0.026, 0.011)], [colour],
+                                       (0, 0, 0) if colour == (0, 0, 0) else (40, 110, 200))
+        local = (world - base[:3, 3]) @ base[:3, :3]
+        shadow = (local[:, 1] > 0.0055) & (local[:, 1] < 0.020) & (np.abs(local[:, 0]) < 0.016) & (local[:, 2] < 0.01)
+        frame.depth[pixels[shadow, 0], pixels[shadow, 1]] = 0
+        dets, _, _, info = pc.detect_blocks(frame, cam, cfg, roi=roi)
+        if expected is None:
+            assert not dets and info["rejected"][0]["why"] == "unseen edge", (dets, info)
+        else:
+            assert [(d.kind, d.orient) for d in dets] == [expected], (dets, info)
+    # Half of a thick standing top without depth has the colour of the measured half: no thin block.
+    frame, world, pixels = painted(cfg, cam, plane, [(xy, yaw, 0.05, 0.025, 0.020)], [brown])
+    local = (world - base[:3, 3]) @ base[:3, :3]
+    hidden = (local[:, 1] > 0.0) & (local[:, 2] > 0.035)
+    frame.depth[pixels[hidden, 0], pixels[hidden, 1]] = 0
+    dets, _, _, info = pc.detect_blocks(frame, cam, cfg, roi=roi)
+    assert not dets and info["rejected"][0]["why"] == "unseen edge", (dets, info)
+    # A narrow top that reads 9 mm low is still found as a standing block.
+    frame, _, _ = painted(cfg, cam, plane, [(xy, yaw, 0.041, 0.026, 0.011)], [brown])
+    dets, _, _, info = pc.detect_blocks(frame, cam, cfg, roi=roi)
+    assert [(d.kind, d.orient) for d in dets] == [("thin", "upright")], (dets, info)
+    # A 15 mm top fits both thicknesses. Two measured tops of its colour, all of one type, settle it.
+    # When the same colour is measured in both thicknesses, the block stays a re-observation.
+    spots = [np.array([0.5 + dx, dy]) for dx, dy in [(-0.06, -0.035), (-0.06, 0.035), (0.06, -0.035), (0.06, 0.035)]]
+    for colours, expected in [([brown, brown, grey, grey, brown], "thin"), ([grey, grey, brown, brown, brown], "thick"),
+                              ([brown, brown, brown, brown, brown], None)]:
+        tops = [(spots[0], 0.2, 0.05, 0.025, 0.010), (spots[1], -0.4, 0.05, 0.025, 0.010),
+                (spots[2], 0.6, 0.05, 0.025, 0.020), (spots[3], 1.1, 0.05, 0.025, 0.020), (xy, 0.0, 0.05, 0.025, 0.015)]
+        frame, _, _ = painted(cfg, cam, plane, tops, colours)
+        dets, _, _, info = pc.detect_blocks(frame, cam, cfg, roi=roi)
+        middle = [d for d in dets if np.linalg.norm(d.xy - xy) < 0.01]
+        if expected is None:
+            assert not middle and any(r["why"] == "ambiguous" for r in info["rejected"]), (dets, info)
+        else:
+            assert [(d.kind, d.outline_source) for d in middle] == [(expected, "depth+colour")], (colours, dets, info)
+        assert len(dets) - len(middle) == 4, (colours, dets, info)
+    print("colour evidence: shadowed edge, hidden thick half, low narrow top, ambiguous width by scene colour")
+
+
 def verify(cfg, cam, plane):
     xy = np.array([0.5, 0.0])
     T = plane.frame(xy)
@@ -341,6 +405,7 @@ if __name__ == "__main__":
     n /= np.linalg.norm(n)
     plane = pc.Plane(n, -float(n @ [0.5, 0, 0]))
     classify(cfg, camera, plane)
+    colour_evidence(cfg, camera, plane)
     verify(cfg, camera, plane)
     canopy_returns(cfg, camera)
     depth_medians()
