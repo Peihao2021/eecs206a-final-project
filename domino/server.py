@@ -47,7 +47,7 @@ class AppState:
         self.lock = threading.RLock()
         self.cfg = Config.load()
         self.gw = GripperWorld(self.cfg, max(12, sum(self.cfg.inventory.values())))
-        self.jobs = Jobs()
+        self.jobs = Jobs(on_finished=self.record_job_time)
         self.sim_feed = LiveFeed()
         self.cam_feed = LiveFeed()
         self.bridge = BridgeProcess(self.cfg)
@@ -63,6 +63,11 @@ class AppState:
         self.llm_key: str | None = None
         self.last_sim_ok: str | None = None    # structure fingerprint of the last successful sim rollout
         self.fk_err_mm: float | None = None    # |our FK - TF(base_link -> wrist_3_link)| measured at connect
+
+    def record_job_time(self, job: Job):
+        if self.rec is not None:
+            self.rec.note("job_timing", job=job.id, operation=job.kind, state=job.state,
+                          wall_s=job.ended - job.started, camera_views=job.progress.get("camera_views", {}))
 
     def reload(self, *, keep_scan=False):
         with self.lock:
@@ -247,6 +252,16 @@ def _progress_hook(job: Job, feed: LiveFeed | None = None):
             job.set(steps=steps, current=e["index"], phase="")
         elif t == "phase":
             job.set(phase=e["phase"])
+        elif t == "camera_view_time":
+            views = dict(job.progress.get("camera_views", {}))
+            prior = views.get(e["label"], {"attempts": 0, "wall_s": 0.0})
+            views[e["label"]] = {"attempts": prior["attempts"] + 1, "wall_s": prior["wall_s"] + e["wall_s"]}
+            job.set(camera_views=views)
+            if job.kind in ("real", "scan", "marker") and ST.rec is not None:
+                ST.rec.note("camera_view_time", job=job.id, **{k: v for k, v in e.items() if k != "type"})
+        elif t == "trajectory_time":
+            if job.kind in ("real", "scan", "marker") and ST.rec is not None:
+                ST.rec.note("trajectory_time", job=job.id, **{k: v for k, v in e.items() if k != "type"})
         elif t == "build_marker":
             check = _native(e["check"])
             job.set(build_marker=check)
@@ -306,6 +321,7 @@ def api_sim_start(data: dict = Body(...)):
     else:
         kinds = scan["kinds"]
     guard = cfg["motion"]["guarded_place"] if data.get("guard") is None else bool(data["guard"])
+    record_video = bool(data.get("record_video", True))
     fp = _fingerprint(s, cfg, guard)
 
     def run(job: Job):
@@ -330,11 +346,10 @@ def api_sim_start(data: dict = Body(...)):
             supply = simsetup.random_supply(cfg, n_supply, seed, kinds=kinds, orients=orients, plane=plane)
             job.log(f"supply (seed {seed}): " + ", ".join(f"{orients.count(o)} {o}" for o in g.ORIENTS))
         ST.sim_feed.clear()
-        has_gl = S.gl_available()
-        video = VideoSink(run_dir / "rollout.mp4", cfg["sim"]["video_fps"], feed=ST.sim_feed) if has_gl else None
-        if not has_gl:
+        if not S.gl_available():
             job.log("no OpenGL backend: running the physics without video / simulated camera is impossible")
             raise RuntimeError("MuJoCo could not create an offscreen OpenGL context (tried egl, glfw, osmesa)")
+        video = VideoSink(run_dir / "rollout.mp4", cfg["sim"]["video_fps"], feed=ST.sim_feed) if record_video else None
         target_frame = simsetup.true_build_frame(cfg, plane)
         corner_tag = M.tag_from_reference(reference) if reference else None
         if reference and scan and "build_frame" in scan:
@@ -343,8 +358,14 @@ def api_sim_start(data: dict = Body(...)):
         sim = SimRobot(cfg, supply, video=video, block_kinds=kinds, table_plane=plane,
                        corner_tag=corner_tag)
         sim.stop_event = job.stop_event
+        image = None
         try:
-            ex = Executor(cfg, sim, log=job.log, on_event=_progress_hook(job))
+            renderer = sim.gl_renderer_name()
+            job.log(f"OpenGL renderer: {renderer or 'unavailable'} · "
+                    f"{'recording rollout video' if record_video else 'wrist detections and final build photo'}")
+            if scan is not None and ST.rec is not None:
+                ST.rec.note("twin_rendering", job=job.id, gl_renderer=renderer, record_video=record_video)
+            ex = Executor(cfg, sim, log=job.log, on_event=_progress_hook(job, None if video else ST.sim_feed))
             ex.set_speed(speed)
             ex.mo = dict(ex.mo, guarded_place=guard)
             ex.verify_each = bool(data.get("verify", True))
@@ -353,6 +374,14 @@ def api_sim_start(data: dict = Body(...)):
             if not job.stop_event.is_set():
                 sim.wait(0.6)
             errs = simsetup.placement_errors(targets, sim.block_poses(), target_kinds, kinds)
+            if video is None and not job.stop_event.is_set():
+                try:
+                    rgb = sim.render_build()
+                    if not cv2.imwrite(str(run_dir / "final.jpg"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)):
+                        raise OSError("could not write final.jpg")
+                    image = f"/runs/{job.id}/final.jpg"
+                except Exception as exc:  # only the optional display photo, after wrist and ground-truth checks
+                    job.log(f"Final build photo unavailable: {exc}")
         finally:
             sim.close()
         ok = bool(rep.ok and all(e["ok"] for e in errs))
@@ -360,7 +389,8 @@ def api_sim_start(data: dict = Body(...)):
             bad = [e["block"] for e in errs if not e["ok"]]
             rep.error = f"blocks {bad} did not end up at their target pose in the physics simulation"
         job.result = {"ok": ok, "report": rep.to_json(), "placement": errs,
-                      "video": f"/runs/{job.id}/rollout.mp4" if video and video.frames else None,
+                      "video": f"/runs/{job.id}/rollout.mp4" if video and video.frames else None, "image": image,
+                      "gl_renderer": renderer, "record_video": record_video,
                       "twin": scan is not None, "release_trim_mm": cfg.release_trim_mm, "guarded": guard}
         (run_dir / "result.json").write_text(json.dumps(job.result, indent=1, default=float))
         if ok:
@@ -469,8 +499,14 @@ def _preview_loop():
             if time.time() - last_tag > 0.7:
                 last_tag = time.time()
                 try:
-                    tags = C.find_tags(f.color, [ST.tag_cache["dict"]] if ST.tag_cache else None)
-                    ST.tag_cache = tags[0] if tags else None
+                    current = ST.jobs.current
+                    if current and current.state == "running" and current.kind in ("scan", "sim", "real"):
+                        ref = cfg["workspace"].get("corner_marker")
+                        tags = C.find_tags(f.color, [ref["dictionary"]]) if ref else []
+                        ST.tag_cache = next((t for t in tags if t["id"] == ref["marker_id"]), None)
+                    else:
+                        tags = C.find_tags(f.color, [ST.tag_cache["dict"]] if ST.tag_cache else None)
+                        ST.tag_cache = tags[0] if tags else None
                 except Exception:  # noqa: BLE001
                     ST.tag_cache = None
             if ST.tag_cache is not None:

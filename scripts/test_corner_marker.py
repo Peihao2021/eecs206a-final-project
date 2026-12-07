@@ -179,10 +179,31 @@ def free_marker(cfg):
             sim.close()
 
 
+def offset_marker_overview(cfg):
+    cfg = cfg.copy({"workspace": {"build": {"yaw_deg": 60}}})
+    plate = cfg.T_base_build
+    spec = M.tag_spec(plate, cfg["workspace"]["build"]["size"], "+x+y", size_mm=47)
+    spec["xy"] = (np.array(spec["xy"]) + [0.07, 0.04]).tolist()
+    spec["yaw"] += 0.8
+    sim = SimRobot(cfg, [], corner_tag=spec)
+    try:
+        ref = M.register(Executor(cfg, sim, log=lambda _: None), "+x+y", size_mm=47, mode="saved_area")
+        ex = Executor(cfg.copy({"workspace": {"corner_marker": ref}}), sim, log=lambda _: None)
+        with patch.object(ex, "look", wraps=ex.look) as look:
+            ex.scan()
+        assert [call.args[-1] for call in look.call_args_list] == ["scan supply", "scan build area"]
+        assert [c["status"] for c in ex.marker_checks] == ["aligned"]
+        ex._camera_half_fov = np.array([0.18, 0.16])  # both board and print cannot fit in this narrow overview
+        np.testing.assert_allclose(M.overview_centre(ex), ex.cfg["workspace"]["build"]["center"])
+    finally:
+        sim.close()
+
+
 if __name__ == "__main__":
     cfg = Config.load(calib=None)
     measurements(cfg)
     physical_plate(cfg)
     free_marker(cfg)
+    offset_marker_overview(cfg)
     print("PASS: four corners, rotated prints, dual markers on a tilted table, noise, wrong/hidden ID, "
           "stale frames, planar correction, frozen frames and significant drift")

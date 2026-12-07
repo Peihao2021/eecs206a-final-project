@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
+from itertools import groupby
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -286,10 +287,23 @@ class Executor:
         tcp_v = self._tcp_v(fine, carry) if tcp_v is None else tcp_v
         return P.retime(path, self.vmax, self.amax, tcp_vmax=tcp_v, fk=self.world.fk, label=label)
 
-    def _exit_speed(self, clear_z: float) -> SpeedCap:
-        """Stay slow while fingertips or the held block are among obstacles; ramp up only above them."""
+    def _close_motion_speed(self, path, opening, *, descending=False) -> SpeedCap:
+        """Keep the approach speed near obstacles on a descending approach or ascending exit."""
+        # Walk inwards from free space, with the entire gripper, held block and
+        # observed obstacles in the collision check. Slow down before the first
+        # waypoint that loses the transfer clearance.
+        clearance = max(self.mo["carry_clearance"], self.mo["clearance"]) + 0.005
+        clear_z = None
+        for q in (path if descending else reversed(path)):
+            if self.world.violation(q, opening=opening, clearance=clearance,
+                                    finger_clearance=clearance, held_clearance=clearance):
+                break
+            clear_z = self.world.fk(q)[2, 3]
         fine, carry = self._tcp_v(fine=True), self._tcp_v(carry=True)
-        return lambda xyz: fine + (carry - fine) * np.clip((xyz[:, 2] - clear_z) / 0.020, 0, 1)
+        if clear_z is None:
+            return fine
+        # Leave 6 mm for interpolation and calibration residuals at the slow boundary.
+        return lambda xyz: fine + (carry - fine) * np.clip((xyz[:, 2] - clear_z - 0.006) / 0.020, 0, 1)
 
     def _holding(self) -> bool | None:
         """Ask the gripper whether something is between its fingers (None: it cannot tell)."""
@@ -347,6 +361,10 @@ class Executor:
             return tr
         limits = dict(FREE, opening=self.opening) if checks is None else checks
         path = P.plan_cartesian(self.world, q, self.world.fk(tr.q[-1]), step=0.002, **limits)
+        if callable(tcp_v):
+            # A guarded contact changed the start of this lift or retreat. Recheck
+            # the free portion with the actual start and restored collision scene.
+            tcp_v = self._close_motion_speed(path, limits.get("opening", self.opening))
         return P.retime(path, self.vmax, self.amax, tcp_vmax=self._tcp_v(fine=True) if tcp_v is None else tcp_v,
                         fk=self.world.fk, label=tr.label)
 
@@ -356,8 +374,24 @@ class Executor:
         T[2, 3] += dz
         path = P.plan_cartesian(self.world, q, T, step=0.0005, **(limits or dict(FREE, opening=self.opening)))
         tr = P.retime(path, self.vmax, self.amax, tcp_vmax=0.01, fk=self.world.fk, label="back off")
-        self.bk.execute(tr)
+        self._execute_timed(tr)
         self.robot_time += tr.duration
+
+    def _execute_timed(self, traj, force=None):
+        started = time.monotonic()
+        outcome = "interrupted"
+        try:
+            if force is None:
+                self.bk.execute(traj)
+                hit = None
+            else:
+                hit = self.bk.execute_guarded(traj, force)
+            outcome = "contact" if hit is not None else "finished"
+            return hit
+        finally:
+            if self.bk.name == "real":
+                self.emit(type="trajectory_time", label=traj.label, guarded=force is not None,
+                          outcome=outcome, planned_s=traj.duration, wall_s=time.monotonic() - started)
 
     def run_actions(self, acts: list[Action]):
         try:
@@ -391,10 +425,10 @@ class Executor:
                         self._restore(snapshot)
                     off = False
                 if not guarded:
-                    self.bk.execute(tr)
+                    self._execute_timed(tr)
                     self.robot_time += tr.duration
                     continue
-                hit = self.bk.execute_guarded(tr, a.force)
+                hit = self._execute_timed(tr, a.force)
                 self.robot_time += tr.duration
                 off = hit is not None or a.alt is not None
                 if hit is None:
@@ -526,13 +560,24 @@ class Executor:
         return best[1], best[2]
 
     def look(self, center_xy, height: float, long_axis: float | None = None, label: str = "look"):
-        q, _ = self.look_q(center_xy, height, long_axis)
-        self.move_joint(q, label)
-        if self.mo.get("adaptive_camera_settle", True):
-            self.bk.settle_for_camera(self.mo["settle"])
-        else:
-            self.bk.wait(self.mo["settle"])
-        frame = self.bk.capture()
+        started = time.monotonic()
+        arrived = None
+        captured = False
+        try:
+            q, _ = self.look_q(center_xy, height, long_axis)
+            self.move_joint(q, label)
+            arrived = time.monotonic()
+            if self.mo.get("adaptive_camera_settle", True):
+                self.bk.settle_for_camera(self.mo["settle"])
+            else:
+                self.bk.wait(self.mo["settle"])
+            frame = self.bk.capture()
+            captured = True
+        finally:
+            ended = time.monotonic()
+            self.emit(type="camera_view_time", label=label, captured=captured, wall_s=ended - started,
+                      move_s=(ended if arrived is None else arrived) - started,
+                      settle_capture_s=0.0 if arrived is None else ended - arrived)
         h, w = frame.depth.shape
         self._camera_half_fov = np.array([
             min(frame.K[0, 2], w - frame.K[0, 2]) / frame.K[0, 0],
@@ -820,7 +865,14 @@ class Executor:
                                "Separate the blocks so their exposed faces are visible inside the supply area."))
         if check_build:
             b = ws["build"]
-            frame, Tbc = self.look(b["center"], ws["observe_height"], np.radians(b["yaw_deg"]), "scan build area")
+            from . import corner_marker
+            centre = corner_marker.overview_centre(self)
+            try:
+                frame, Tbc = self.look(centre, ws["observe_height"], np.radians(b["yaw_deg"]), "scan build area")
+            except (TaskError, P.PlanError):
+                if np.allclose(centre, b["center"]):
+                    raise
+                frame, Tbc = self.look(b["center"], ws["observe_height"], np.radians(b["yaw_deg"]), "scan build area")
             junk, dbg, tb, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=self.cfg.build_polygon())
             if tb is not None and abs(tb.z_at(b["center"]) - self.table.z_at(b["center"])) < 0.015 and tb.tilt_deg < 4:
                 self.table_build = tb               # the plate has its own, locally accurate plane
@@ -1194,7 +1246,8 @@ class Executor:
             with _stage("pick"):
                 path = P.plan_cartesian(w, q_pre, T_hi, **kw_pick)
                 nominal = P.plan_cartesian(w, path[-1], T_pick, step=0.001, **kw_pick)
-            acts.append(Action("traj", self._traj(path, fine=True, label="approach")))
+            approach_speed = self._close_motion_speed(path, self.open_w, descending=True)
+            acts.append(Action("traj", self._traj(path, tcp_v=approach_speed, label="approach")))
             # the last millimetres slowly; if the table is felt before the planned height: stop, lift 1 mm, grip there
             acts.append(Action("touch", self._traj(nominal, tcp_v=mo["touch_speed"], label="feel for the table"),
                                force=mo["place_force"], backoff=0.001))
@@ -1202,7 +1255,8 @@ class Executor:
         else:
             with _stage("pick"):
                 path = P.plan_cartesian(w, q_pre, T_pick, **kw_pick)
-            acts.append(Action("traj", self._traj(path, fine=True, label="approach")))
+            approach_speed = self._close_motion_speed(path, self.open_w, descending=True)
+            acts.append(Action("traj", self._traj(path, tcp_v=approach_speed, label="approach")))
         acts.append(Action("grip", closed=True, check=True, z_ref=float(T_pick[2, 3])))
         q = path[-1]
         w.attach(i, grasp.T_tcp_block)
@@ -1213,11 +1267,14 @@ class Executor:
                        held_ignore=source_supports, soft_clearance=0.0008)
         lo, _ = self._held_span(grasp.T_tcp_block, T_pick, sb.kind)
         dz = max(mo["lift"], (dims[0] + mo["carry_clearance"] + 0.012) - (lo - tz))
+        if T_pick[2, 2] < -0.995:  # Near-vertical gripper. A low bed of flat stock needs less lift.
+            clear_height = self._scene_top(exclude=i) + mo["carry_clearance"] + 0.012
+            dz = min(dz, max(mo["pregrasp_up"], clear_height - (lo - tz)))
         T_lift = T_pick.copy()
         T_lift[:3, 3] += up * dz
         with _stage("lift"):
             path = P.plan_cartesian(w, q, T_lift, **kw_hold)
-        lift_speed = self._exit_speed(tz + self._scene_top(exclude=i) + mo["clearance"] + T_pick[2, 3] - lo)
+        lift_speed = self._close_motion_speed(path, grasp.width)
         acts.append(Action("traj", self._traj(path, tcp_v=lift_speed, label="lift"), tcp_v=lift_speed,
                            checks=kw_hold, world_state=self._snapshot() if guard and grasp.kind == "flat" else None))
         q = path[-1]
@@ -1317,7 +1374,10 @@ class Executor:
         # --- retreat along the tool axis with the jaws fully open
         # ... far enough that the next free-space move starts with its full clearance over the structure
         tip = T_place[2, 3] - self.z_table(T_target[:2, 3])
-        rise = max(mo["lift"], 0.06, self._scene_top() + mo["clearance"] + 0.012 - tip)
+        minimum_rise = max(mo["lift"], 0.06)
+        if T_place[2, 2] < -0.995:
+            minimum_rise = min(minimum_rise, mo["pregrasp_up"])
+        rise = max(minimum_rise, self._scene_top() + mo["clearance"] + 0.012 - tip)
         T_out = T_place.copy()
         axial_exit = rise / max(-T_place[2, 2], 0.5)
         # The open jaws are clear of the part after one fingertip length. For an
@@ -1339,7 +1399,7 @@ class Executor:
                 T_up = T_out.copy()
                 T_up[2, 3] = T_place[2, 3] + rise
                 path += P.plan_cartesian(w, path[-1], T_up, **kw_out)[1:]
-        retreat_speed = self._exit_speed(self.z_table(T_target[:2, 3]) + self._scene_top() + mo["clearance"])
+        retreat_speed = self._close_motion_speed(path, self.open_w)
         acts.append(Action("traj", self._traj(path, tcp_v=retreat_speed, label="retreat"),
                            tcp_v=retreat_speed, checks=kw_out))
         return acts, path[-1]
@@ -1426,6 +1486,24 @@ class Executor:
             out = [option for option in out if viable(option)]
         return out
 
+    def _turn_options(self, sb, opts, q0):
+        """Among equivalent contacts, try the shortest wrist travel to the pick and on to placement."""
+        def contact(option):
+            gr, _, clearance = option
+            return (clearance, gr.kind, gr.tilt, tuple(abs(gr.T_block_tcp[:3, 3])))
+
+        for _, group in groupby(opts, key=contact):
+            ranked = []
+            for gr, dest, clearance in group:
+                if not G.pick_ok(sb.T, gr):
+                    continue
+                picks = self.world.ik(sb.T @ gr.T_block_tcp, seed=q0)
+                places = self.world.ik(dest, seed=picks[0]) if picks else []
+                cost = (np.max(abs(picks[0] - q0) / self.vmax) + np.max(abs(places[0] - picks[0]) / self.vmax)
+                        if places else np.inf)
+                ranked.append((cost, (gr, dest, clearance)))
+            yield from (option for _, option in sorted(ranked, key=lambda item: item[0]))
+
     def do_pick_place(self, step: A.Step, sb_filter: str, label: str, source_slot: int | None = None) -> SupplyBlock:
         """Find a feasible (supply block, grasp, place pose), take a close-up look at that block, plan
         again with the refined pose and execute the whole cycle."""
@@ -1457,7 +1535,10 @@ class Executor:
                 passes += [(False, (0.006, 0.003, 0.0015))]          # last resort: without the release compensation
             for self._bias_on, levels in passes:
                 for sb in cands:
-                    for gr, T_place, fc in opts:
+                    options = opts
+                    if opts[0][0].kind == "turn" and (sb.refined or not self.refine_on):
+                        options = self._turn_options(sb, opts, q0)
+                    for gr, T_place, fc in options:
                         if self.refine_on and not sb.refined:
                             # Only pre-screen the pick. The complete collision-checked cycle needs the fresh pose.
                             if not G.pick_ok(sb.T, gr):
@@ -1923,17 +2004,30 @@ class Executor:
         r = res["blocks"][idx]
         measured, orient = None, step.orient
         state = "unknown"
-        dets, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=self.cfg.build_polygon(0.04))
-        self.bk.show_debug(dbg, 1.2)
-        self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
-        known = [s.T[:2, 3] for s in self.supply if s is not sb]
-        candidates = [d for d in dets if d.kind == sb.kind and np.linalg.norm(d.xy - sb.T[:2, 3]) < 0.085
-                      and not any(np.linalg.norm(d.xy - xy) < 0.012 for xy in known)]
-        candidates.sort(key=lambda d: np.linalg.norm(d.xy - sb.T[:2, 3]))
-        d = candidates[0] if candidates else None
-        if len(candidates) > 1 and (np.linalg.norm(candidates[1].xy - sb.T[:2, 3])
-                                     - np.linalg.norm(d.xy - sb.T[:2, 3])) < 0.005:
-            d = None
+        d = None
+        # The stock detector measures objects resting on the table. For a supported
+        # block it is only meaningful when depth says the block may have fallen off.
+        if not step.supports or (r["status"] == "missing" and r.get("above_support_fraction", 1) < 0.15):
+            dets, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=self.cfg.build_polygon(0.04))
+            self.bk.show_debug(dbg, 1.2)
+            self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
+            known = [s.T[:2, 3] for s in self.supply if s is not sb]
+            candidates = [d for d in dets if d.kind == sb.kind and np.linalg.norm(d.xy - sb.T[:2, 3]) < 0.085
+                          and not any(np.linalg.norm(d.xy - xy) < 0.012 for xy in known)]
+            candidates.sort(key=lambda d: np.linalg.norm(d.xy - sb.T[:2, 3]))
+            d = candidates[0] if candidates else None
+            if len(candidates) > 1 and (np.linalg.norm(candidates[1].xy - sb.T[:2, 3])
+                                         - np.linalg.norm(d.xy - sb.T[:2, 3])) < 0.005:
+                d = None
+        else:
+            lo, hi = boxes[idx]
+            top = np.array([[x, y, hi[2]] for x, y in ((lo[0], lo[1]), (hi[0], lo[1]),
+                                                       (hi[0], hi[1]), (lo[0], hi[1]))]) / 1000
+            corners = top @ self.T_base_build[:3, :3].T + self.T_base_build[:3, 3]
+            dbg = pc.draw_polygon(frame.color.copy(), corners[:, :2], corners[:, 2], Tbc, frame.K,
+                                  (120, 255, 140), label=f"target #{step.block}: {r['status']}")
+            self.bk.show_debug(dbg, 1.2)
+            self.emit(type="detect", image=dbg, detections=[], warnings=[])
         if not step.supports and d is not None:
             measured, orient = d.T.copy(), d.orient
         elif "offset_mm" in r:
@@ -2041,8 +2135,9 @@ class Executor:
         sb = next(s for s in self.supply if s.idx == self.slot_of[step.block])
         centre, h = self._check_view(boxes, step.T_target, height)
         frame, Tbc = self.look(centre, h, yaw, "check")
-        res, first = self._observe_release(frame, Tbc, boxes, idx, step, sb)
+        # Validate the shared image while it is fresh, before processing the structure.
         marker = self._check_build_marker("placement", frame, Tbc, block=step.block)
+        res, first = self._observe_release(frame, Tbc, boxes, idx, step, sb)
         if marker is not None:
             res["corner_marker"] = marker
         self.support_height_error.pop(step.block, None)
@@ -2454,8 +2549,8 @@ class Executor:
         top = max((b[1][2] for b in boxes), default=0.0) / 1000.0
         frame, Tbc = self.look(ws["build"]["center"], max(ws["observe_height"], top + 0.33) + height_offset,
                                np.radians(ws["build"]["yaw_deg"]), "verify")
-        res = pc.measure_structure(frame, Tbc, self.cfg, self.T_base_build, boxes, self.table)
         marker = self._check_build_marker("verification", frame, Tbc)
+        res = pc.measure_structure(frame, Tbc, self.cfg, self.T_base_build, boxes, self.table)
         if marker is not None:
             res["corner_marker"] = marker
         for r, i in zip(res["blocks"], ids):
@@ -2549,7 +2644,7 @@ class Executor:
         self.inventory = None
         self.contacts.clear()
         self.robot_time = 0.0
-        t_start = time.time()
+        t_start = time.monotonic()
         n = len(structure.blocks)
         try:
             if self._guard():
@@ -2597,7 +2692,7 @@ class Executor:
             for k, step in enumerate(steps):
                 self._future_orients = Counter((st.kind, st.orient) for st in steps[k + 1:])
                 self.bk.check_stop()
-                t0 = time.time()
+                t0 = time.monotonic()
                 rt0 = self.robot_time
                 blocked_supports = sorted(set(step.supports) & unavailable.keys())
                 if blocked_supports:
@@ -2666,7 +2761,7 @@ class Executor:
                     self._side_left[step.kind] -= 1
                 done.append(step.block)
                 info = {"block": step.block, "kind": step.kind, "orient": step.orient, "attempts": attempt + 1,
-                        "plan_s": round(time.time() - t0, 2),
+                        "plan_s": round(time.monotonic() - t0, 2),
                         "robot_s": round(self.robot_time - rt0, 1)}
                 rep.steps.append(info)
                 self.emit(type="step", index=k, total=len(steps), block=step.block, orient=step.orient, state="done", info=info)
@@ -2703,7 +2798,7 @@ class Executor:
             rep.error = str(e)
             self.log(f"FAILED: {e}")
             self.bk.annotate("FAILED", str(e)[:90])
-        rep.duration = time.time() - t_start
+        rep.duration = time.monotonic() - t_start
         rep.robot_time = self.robot_time
         rep.inventory = self.inventory
         self.emit(type="done", report=rep.to_json())

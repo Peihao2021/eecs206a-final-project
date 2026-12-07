@@ -64,6 +64,37 @@ def _reference_poses(reference):
     return frames
 
 
+def overview_centre(ex):
+    """Shift the initial overview towards an outlying print only when the board still fits."""
+    area = ex.cfg["workspace"]["build"]
+    centre = area["center"]
+    ref = ex.cfg["workspace"].get("corner_marker")
+    fov = ex._camera_half_fov
+    if not ref or fov is None or not ex.mo.get("compact_build_views", True):
+        return centre
+    try:
+        registered, tag = _reference_poses(ref)
+        side = validate_size_mm(ref.get("size_mm")) / 1000
+    except C.CalibError:
+        return centre  # The preflight marker check reports the malformed registration.
+    local = g.inv_T(registered) @ tag
+    height = ex.cfg["workspace"]["observe_height"]
+    tag_half = np.abs(local[:2, :2]).sum(axis=1) * (side / 2) + 0.012
+    tag_room = (height - local[2, 3]) * fov - tag_half
+    if np.all(np.abs(local[:2, 3]) <= tag_room):
+        return centre
+    # Preserve coverage of the plate, its surrounding table and blocks up to
+    # the tallest unstacked orientation used by the initial stock detector.
+    max_part_height = max(max(ex.cfg.dims_for(kind)) for kind in ex.cfg.block_kinds)
+    plate_room = (height - max_part_height) * fov - np.asarray(area["size"]) / 2 - 0.012
+    lower = np.maximum(-plate_room, local[:2, 3] - tag_room)
+    upper = np.minimum(plate_room, local[:2, 3] + tag_room)
+    if np.any(lower > upper):
+        return centre
+    offset = np.clip(local[:2, 3] / 2, lower, upper)
+    return (ex.T_base_build @ np.r_[offset, 0, 1])[:2]
+
+
 def _clock(ex):
     return float(ex.bk.d.time) if ex.bk.name == "sim" else time.time()
 
@@ -82,26 +113,36 @@ def _measure(frame, Tbc, marker_id, now, after, size_mm=DEFAULT_SIZE_MM):
         raise C.CalibError("corner marker reaches the edge of the image")
     if np.min(np.linalg.norm(np.roll(uv, -1, axis=0) - uv, axis=1)) < 32:
         raise C.CalibError("corner marker is too small in the image")
-    mask = np.zeros((h, w), np.uint8)
+    # Decode the ID over the full image. The plane, size and neighbouring table
+    # checks only sample the square and a narrow ring of pixels around it.
+    pixel_side = np.mean(np.linalg.norm(np.roll(uv, -1, axis=0) - uv, axis=1))
+    radius = int(round(pixel_side * 0.24))
+    x0, y0 = np.maximum(0, np.floor(uv.min(axis=0)).astype(int) - radius - 1)
+    # Even offsets preserve round-to-even for corners that lie on half pixels.
+    x0, y0 = x0 - x0 % 2, y0 - y0 % 2
+    x1, y1 = np.minimum([w, h], np.ceil(uv.max(axis=0)).astype(int) + radius + 2)
+    patch = frame.depth[y0:y1, x0:x1]
+    uv = uv - [x0, y0]
+    K = frame.K.copy()
+    K[:2, 2] -= [x0, y0]
+    mask = np.zeros(patch.shape, np.uint8)
     cv2.fillConvexPoly(mask, np.rint(uv).astype(np.int32), 1)
     pixels = mask.astype(bool)
-    depth = np.where(np.isfinite(frame.depth), frame.depth, 0)
+    depth = np.where(np.isfinite(patch), patch, 0)
     if (depth[pixels] > 0).mean() < 0.7:
         raise C.CalibError("corner marker has insufficient valid depth")
-    pts, normal = C.tag_plane_from_depth(uv, depth, frame.K)
+    pts, normal = C.tag_plane_from_depth(uv, depth, K)
     if pts is None:
         raise C.CalibError("could not measure the corner marker plane")
-    P, _ = pc.deproject(np.where(pixels, depth, 0), frame.K)
+    P, _ = pc.deproject(np.where(pixels, depth, 0), K)
     residual = np.abs((P - pts.mean(0)) @ normal)
     if np.percentile(residual, 85) > 0.002:
         raise C.CalibError("the corner marker is partly covered or its depth is noisy")
     # Verify the surrounding tabletop independently. A correctly sized tag
     # perched on a block cannot register a plate on the surface below it.
-    pixel_side = np.mean(np.linalg.norm(np.roll(uv, -1, axis=0) - uv, axis=1))
-    radius = int(round(pixel_side * 0.24))
     ring = cv2.dilate(mask, np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)) > 0
     ring &= cv2.dilate(mask, np.ones((7, 7), np.uint8)) == 0
-    around, _ = pc.deproject(np.where(ring, depth, 0), frame.K)
+    around, _ = pc.deproject(np.where(ring, depth, 0), K)
     if len(around) < 100 or (np.abs((around - pts.mean(0)) @ normal) < 0.0025).mean() < 0.55:
         raise C.CalibError("corner marker is not flush with the surrounding tabletop")
     sides = np.linalg.norm(pts - np.roll(pts, -1, axis=0), axis=1) * 1000

@@ -172,8 +172,10 @@ async def main():
             await pg.route('**/api/real/gripper', set_grip)
             job = {
                 "id": "lab-run", "title": "real robot execution", "kind": "real", "state": "failed", "log": [],
-                "log_next": 0, "error": "only 4 usable thin blocks", "result": {"ok": False},
-                "progress": {"inventory": current, "release_height": {
+                "log_next": 0, "elapsed": 184.8, "error": "only 4 usable thin blocks", "result": {"ok": False},
+                "progress": {"inventory": current, "camera_views": {
+                    "check": {"attempts": 6, "wall_s": 14.4}, "look at the build corner marker": {"attempts": 1, "wall_s": 3.1}},
+                    "release_height": {
                     "release_site": 2, "expected_open_z_mm": -126.5, "measured_z_mm": -126.4, "contact_z_mm": -127.2}}}
             await pg.route('**/api/job?*', lambda route: route.fulfill(json=job))
         await pg.goto(URL)
@@ -223,6 +225,8 @@ async def main():
             await pg.reload()
             await pg.click('#tabs [data-tab=robot]')
             await pg.wait_for_function("document.querySelector('#realResult').textContent.includes('Covered at final check: #2')")
+            timing = await pg.text_content('#realResult')
+            assert "Execution elapsed 185 s" in timing and "18 s · dedicated corner-marker visits: 1" in timing
             assert "full pose unmeasured: #5" in await pg.text_content('#realResult')
             await pg.click('#realResult summary')
             assert await pg.locator('#realResult li').all_inner_texts() == [

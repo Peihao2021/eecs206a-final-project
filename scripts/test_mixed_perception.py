@@ -141,6 +141,22 @@ def canopy_returns(cfg, cam):
     assert not result["ok"] and result["blocks"][0]["status"] == "missing", result
 
 
+def depth_medians():
+    from domino.backends.ros import median_depth
+    rng = np.random.default_rng(21)
+    for n in (1, 2, 3, 4, 5, 8, 13):
+        samples = rng.random((n, 8, 19), dtype=np.float32)
+        samples[samples < .40] = 0
+        samples[:, 0, 0] = np.nan
+        expected = np.zeros(samples.shape[1:], np.float32)
+        for y, x in np.ndindex(expected.shape):
+            column = samples[:, y, x]
+            valid = column[column > 0]
+            if len(valid) >= (n + 1) // 2:
+                expected[y, x] = np.median(valid)
+        np.testing.assert_array_equal(median_depth(list(samples)), expected)
+
+
 def moving_camera(cfg):
     from unittest.mock import patch
     robot = RosRobot(cfg)
@@ -327,6 +343,7 @@ if __name__ == "__main__":
     classify(cfg, camera, plane)
     verify(cfg, camera, plane)
     canopy_returns(cfg, camera)
+    depth_medians()
     moving_camera(cfg)
     camera_model(cfg)
     occluded_calibration(cfg)

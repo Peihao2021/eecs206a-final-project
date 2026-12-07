@@ -206,6 +206,16 @@ class SimRobot(RobotBackend):
             self._r_vid = self.mj.Renderer(self.m, h, w)
         return self._r_vid
 
+    def gl_renderer_name(self) -> str | None:
+        """Read the driver name on the simulation thread that owns the wrist GL context."""
+        try:
+            self._renderer("cam")
+            from OpenGL import GL
+            name = GL.glGetString(GL.GL_RENDERER)
+            return name.decode(errors="replace") if name else None
+        except Exception:  # renderer identification is optional telemetry
+            return None
+
     def capture(self) -> Frame:
         if not S.gl_available():
             raise RobotError("no OpenGL backend available for the simulated camera")
@@ -278,6 +288,12 @@ class SimRobot(RobotBackend):
     def show_debug(self, image: np.ndarray, seconds: float = 2.0) -> None:
         self._debug = image
         self._debug_until = self.d.time + seconds
+
+    def render_build(self) -> np.ndarray:
+        """Photograph the simulated build plate using the existing camera renderer."""
+        r = self._renderer("cam")
+        r.update_scene(self.d, camera="build")
+        return r.render().copy()
 
     def _render_video(self) -> np.ndarray:
         r = self._renderer("vid")

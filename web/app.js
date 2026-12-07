@@ -39,7 +39,7 @@ let PLATE = [240, 200];
 const SNAP = 5;
 const S = {
   blocks: [], sel: null, tool: null, kind: null, yaw: 0, history: [], check: null, tab: 'design',
-  jobId: null, logNext: 0, jobState: 'idle', simVideo: null, status: null, connected: false, geomFilled: false,
+  jobId: null, logNext: 0, jobState: 'idle', simVideo: null, simImage: null, status: null, connected: false, geomFilled: false,
 };
 
 function ext(orient, yaw, kind) {
@@ -540,7 +540,7 @@ function setTab(tab) {
 function updateView() {
   const sim = S.tab === 'sim', rob = S.tab === 'robot';
   const simRunning = S.jobKind === 'sim' && S.jobState === 'running';
-  $('#simStream').classList.toggle('hidden', !(sim && simRunning));
+  $('#simStream').classList.toggle('hidden', !(sim && (simRunning || S.simImage)));
   $('#simVideo').classList.toggle('hidden', !(sim && !simRunning && S.simVideo));
   $('#camStream').classList.toggle('hidden', !(rob && S.connected));
   const media = isMediaVisible();
@@ -560,9 +560,11 @@ async function startSim(twin = false) {
   if (twin && !releaseTrimSaved()) return;
   try {
     S.simVideo = null;
+    S.simImage = null;
     $('#simResult').innerHTML = ''; $('#simSteps').innerHTML = ''; $('#toRobotBtn').classList.add('hidden');
     await api('/api/sim/start', { structure: structure(), speed: +$('#simSpeed').value / 100, seed: +$('#simSeed').value,
-      blocks: +$('#simBlocks').value, stock_pose: $('#simStockPose').value, source: twin || $('#simTwin').checked ? 'scan' : 'random', guard: $('#simGuard').checked, verify: twin ? $('#realVerify').checked : $('#simVerify').checked });
+      blocks: +$('#simBlocks').value, stock_pose: $('#simStockPose').value, source: twin || $('#simTwin').checked ? 'scan' : 'random',
+      guard: $('#simGuard').checked, verify: $('#simVerify').checked, record_video: !twin });
     S.jobKind = 'sim'; S.jobState = 'running';
     $('#simStream').src = `/api/stream/sim?t=${Date.now()}`;
     updateView();
@@ -571,7 +573,7 @@ async function startSim(twin = false) {
 }
 $('#simRun').addEventListener('click', () => startSim(false));
 
-function renderSteps(el, steps, cur) {
+function renderSteps(el, steps, cur, wallTime = false) {
   el.innerHTML = '';
   (steps || []).forEach((st) => {
     const li = document.createElement('li');
@@ -584,7 +586,10 @@ function renderSteps(el, steps, cur) {
     action.textContent = st.info?.reason || MODE[st.orient];
     const state = document.createElement('span');
     state.className = 'muted';
-    state.textContent = st.info?.robot_s != null ? `${st.info.robot_s}s` : (['skipped', 'failed'].includes(st.state) ? st.state : '');
+    // The report's historical plan_s field measures the entire wall-clock step, including execution and checks.
+    const seconds = wallTime ? st.info?.plan_s : st.info?.robot_s;
+    state.textContent = Number.isFinite(seconds) ? `${Math.round(seconds)}s` : (['skipped', 'failed'].includes(st.state) ? st.state : '');
+    state.title = wallTime ? 'Elapsed time for this step' : 'Simulated robot motion';
     li.append(label, action, state);
     el.appendChild(li);
   });
@@ -604,7 +609,7 @@ function finishSim(j) {
   const r = j.result;
   if (r && r.ok) {
     st.className = 'verdict ok';
-    st.innerHTML = `<div class="t">✓ Simulation succeeded</div>${r.placement.length} blocks placed · robot time ${r.report.robot_time.toFixed(0)} s` + (r.twin ? ' · digital twin of the real table' : '');
+    st.innerHTML = `<div class="t">✓ Simulation succeeded</div>${r.placement.length} blocks placed · simulation took ${j.elapsed.toFixed(0)} s · simulated robot motion ${r.report.robot_time.toFixed(0)} s` + (r.twin ? ' · digital twin of the real table' : '');
     $('#toRobotBtn').classList.remove('hidden');
   } else {
     st.className = 'verdict bad';
@@ -617,7 +622,11 @@ function finishSim(j) {
     $('#simResult').innerHTML = '<table class="res"><tr><th>block</th><th>position error</th><th>angle error</th></tr>' +
       r.placement.map((e) => `<tr><td>#${e.block}</td><td>${e.pos_mm === null ? '–' : e.pos_mm.toFixed(2) + ' mm'}</td><td>${e.ang_deg === null ? '–' : e.ang_deg.toFixed(2) + '°'}</td></tr>`).join('') + '</table>';
   }
-  if (r && r.video) { S.simVideo = r.video; $('#simVideo').src = `${r.video}?t=${Date.now()}`; }
+  S.simVideo = r?.video || null;
+  S.simImage = r?.image || null;
+  if (S.simVideo) $('#simVideo').src = S.simVideo;
+  if (S.simImage) $('#simStream').src = S.simImage;
+  else $('#simStream').removeAttribute('src');
   updateView();
 }
 
@@ -893,7 +902,13 @@ $('#scanBtn').addEventListener('click', async () => { if (await act('/api/real/s
 $('#twinBtn').addEventListener('click', () => {
   if (!S.status || !S.status.scan) { toast('Scan the table first.', true); return; }
   if (!releaseTrimSaved()) return;
-  $('#simTwin').checked = true; $('#simGuard').checked = $('#realGuard').checked; setTab('sim'); startSim(true);
+  $('#simTwin').checked = true;
+  $('#simSpeed').value = $('#realSpeed').value;
+  $('#simSpeedLbl').textContent = `${$('#simSpeed').value}%`;
+  $('#simGuard').checked = $('#realGuard').checked;
+  $('#simVerify').checked = $('#realVerify').checked;
+  setTab('sim');
+  startSim(true);
 });
 $('#realSpeed').addEventListener('input', () => { $('#realSpeedLbl').textContent = `${$('#realSpeed').value}%`; });
 $('#execBtn').addEventListener('click', async () => {
@@ -947,7 +962,7 @@ function updateReal(j) {
       return [`view ${i + 1} ${v.state}`, xy, z].filter(Boolean).join(', ');
     }).join(' / ') : '';
   if (j.progress?.build_marker) $('#markerInfo').textContent = markerText(j.progress.build_marker);
-  renderSteps($('#realSteps'), (j.progress || {}).steps, (j.progress || {}).current); }
+  renderSteps($('#realSteps'), (j.progress || {}).steps, (j.progress || {}).current, true); }
 function finishReal(j) {
   const ok = j.result && j.result.ok;
   const result = document.createElement('div');
@@ -955,7 +970,19 @@ function finishReal(j) {
   const title = document.createElement('div');
   title.className = 't';
   title.textContent = ok ? '✓ Structure built' : `✗ ${j.state === 'stopped' ? 'Stopped' : 'Build incomplete'}`;
-  result.append(title, document.createTextNode(ok ? `robot time ${j.result.report.robot_time.toFixed(0)} s` : (j.error || '')));
+  result.append(title);
+  if (!ok && j.error) result.append(document.createTextNode(j.error));
+  if (Number.isFinite(j.elapsed)) {
+    const timing = document.createElement('div');
+    timing.textContent = `Execution elapsed ${Math.round(j.elapsed)} s`;
+    const views = Object.values(j.progress?.camera_views || {});
+    if (views.length) {
+      const seconds = views.reduce((sum, v) => sum + v.wall_s, 0);
+      const dedicated = j.progress.camera_views['look at the build corner marker']?.attempts || 0;
+      timing.textContent += ` · moving to camera views and capturing: ${Math.round(seconds)} s · dedicated corner-marker visits: ${dedicated}`;
+    }
+    result.append(timing);
+  }
   const checks = j.result?.report?.verify?.blocks || [];
   const hidden = checks.filter(b => b.status === 'occluded').map(b => '#' + b.block);
   const heightOnly = checks.filter(b => b.status === 'ok' && b.pose_verified === false &&

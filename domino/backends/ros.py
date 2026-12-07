@@ -187,6 +187,20 @@ def register_depth(depth: np.ndarray, K_d: np.ndarray, K_c: np.ndarray, T_color_
     return out
 
 
+def median_depth(frames: list[np.ndarray]) -> np.ndarray:
+    """Median of positive returns, requiring at least half of the stationary depth frames."""
+    samples = np.stack(frames, axis=-1)
+    samples[~(samples > 0)] = 0
+    samples.sort(axis=-1)
+    count = np.count_nonzero(samples, axis=-1)
+    n = len(frames)
+    # Invalid returns sort to the left. Locate the two middle valid samples from the right.
+    lower = n - 1 - count // 2
+    upper = n - 1 - np.maximum(count - 1, 0) // 2
+    middle = np.take_along_axis(samples, np.stack((lower, upper), axis=-1), axis=-1)
+    return np.where(count >= (n + 1) // 2, middle.mean(axis=-1), 0).astype(np.float32, copy=False)
+
+
 def _quat_T(v) -> np.ndarray:
     from .. import geometry as g
     return g.make_T(g.R_from_quat(v[3:7]), v[:3])
@@ -516,14 +530,7 @@ class RosRobot(RobotBackend):
         if moving and len(stack) < max(2, (n_avg + 1) // 2):
             raise RobotError("the arm did not settle during RGB-D capture")
         if len(stack) > 1:
-            S = np.stack(stack)
-            valid = (S > 0).sum(0)
-            S = np.where(S > 0, S, np.nan)
-            import warnings
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
-                med = np.nanmedian(S, axis=0)
-            f.depth = np.where(valid >= (len(stack) + 1) // 2, np.nan_to_num(med), 0.0).astype(np.float32)
+            f.depth = median_depth(stack)
         raw = f.depth
         self.depth_fit = self.cfg.depth_fit
         f.depth = self.fix_depth(raw)

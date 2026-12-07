@@ -15,6 +15,7 @@ Then:  .venv/bin/python scripts/test_fake_lab.py [preset or saved design.json]  
 To test the offset 47 mm print in fake_lab.py's example, set E2E_CORNER=+x+y,
 E2E_MARKER_MODE=saved_area and E2E_MARKER_SIZE_MM=47. Set E2E_RELEASE_TRIM_MM=table,stack
 in millimetres to exercise manual release adjustments in the same build.
+For demo timing start fake_lab.py with --rate 1, then set E2E_SPEED=0.30 and E2E_RECORD_VIDEO=0.
 """
 import json
 import os
@@ -57,6 +58,7 @@ def wait_job(title, timeout=900):
         if j["state"] != "running":
             if j["state"] != "done":
                 raise RuntimeError(f"{title}: {j['state']} - {j['error']}")
+            print(f"    {title} elapsed {j['elapsed']:.1f} s")
             return j
         time.sleep(0.5)
     raise RuntimeError(f"{title}: timeout")
@@ -173,6 +175,7 @@ def main():
                 assert w["build"] == saved_build, "registration moved the user-defined build area"
             assert np.linalg.norm(np.array(w["build"]["center"]) - ws["build"]["center"]) < .005
             print(f"    registered {ref['size_mm']:g} mm marker ({mode}); build centre {w['build']['center']}")
+        demo_started = time.monotonic()
         print("[7] scan the table")
         s = saved_design if saved_design is not None else call(f"/api/preset/{target}")
         call("/api/real/scan", {"structure": s})
@@ -197,19 +200,23 @@ def main():
             trims = call("/api/real/status")["release_trim_mm"]
         print(f"[8] digital-twin simulation of '{target}' ({len(s['blocks'])} blocks)")
         guard = os.environ.get("E2E_GUARD") == "1"
-        call("/api/sim/start", {"structure": s, "source": "scan", "speed": 0.5, "guard": guard})
+        speed = float(os.environ.get("E2E_SPEED", "0.5"))
+        record_video = os.environ.get("E2E_RECORD_VIDEO", "1") != "0"
+        call("/api/sim/start", {"structure": s, "source": "scan", "speed": speed, "guard": guard,
+                                "record_video": record_video})
         j = wait_job("sim")
         assert j["result"]["ok"], j["result"]
         assert j["result"]["release_trim_mm"] == trims and j["result"]["guarded"] == guard
         print(f"    sim ok, video {j['result']['video']}")
         print("[9] EXECUTE on the (fake) real robot")
-        call("/api/real/execute", {"structure": s, "speed": 0.5, "guard": guard, "verify": True})
+        call("/api/real/execute", {"structure": s, "speed": speed, "guard": guard, "verify": True})
         j = wait_job("real", timeout=1500)
         assert j["result"]["ok"], j["result"]
         assert j["result"]["release_trim_mm"] == trims and j["result"]["guarded"] == guard
         last_open = j["progress"]["release_height"]
         assert abs(last_open["measured_z_mm"] - last_open["expected_open_z_mm"]) <= 3, last_open
         assert (last_open["contact_z_mm"] is not None) == guard, last_open
+        print(f"    scan button to finished physical execution: {time.monotonic() - demo_started:.1f} s")
         assert j["progress"]["inventory"] == j["result"]["report"]["inventory"]
         if corner:
             checks = j["result"]["report"]["marker_checks"]
@@ -238,11 +245,16 @@ def main():
         import zipfile
         with zipfile.ZipFile(r["path"]) as archive:
             names = archive.namelist()
-            openings = [event for name in names if name.endswith("/index.jsonl")
-                        for line in archive.read(name).splitlines()
-                        if (event := json.loads(line)).get("kind") == "release_height" and event.get("job") == j["id"]]
+            events = [event for name in names if name.endswith("/index.jsonl") for line in archive.read(name).splitlines()
+                      if (event := json.loads(line)).get("job") == j["id"]]
+            openings = [e for e in events if e["kind"] == "release_height"]
             released = {e["release_site"] for e in openings if e["release_site"] is not None}
             assert released == set(range(len(s["blocks"]))), openings
+            timing, = [e for e in events if e["kind"] == "job_timing"]
+            views = [e for e in events if e["kind"] == "camera_view_time"]
+            assert timing["state"] == "done" and abs(timing["wall_s"] - j["elapsed"]) < 0.1
+            assert len(views) == sum(v["attempts"] for v in timing["camera_views"].values()) > 0
+            assert any(e["kind"] == "trajectory_time" and e["planned_s"] > 0 and e["wall_s"] > 0 for e in events)
         n_frames = sum(n.endswith("_d.png") for n in names)
         print(f"    {r['path']} ({r['size_mb']:.1f} MB): {n_frames} RGB-D frames, "
               f"log: {any(n.endswith('log.txt') for n in names)}, calibration: {any(n.startswith('calibration/') for n in names)}")

@@ -4,16 +4,17 @@ from __future__ import annotations
 import threading
 import time
 import traceback
+from datetime import datetime
 
 
 class Job:
     def __init__(self, kind: str, title: str = ""):
-        self.id = f"{time.strftime('%Y%m%d_%H%M%S')}_{kind}"
+        self.id = f"{datetime.now():%Y%m%d_%H%M%S_%f}_{kind}"
         self.kind = kind
         self.title = title or kind
         self.state = "running"            # running | done | failed | stopped
         self.error = ""
-        self.started = time.time()
+        self.started = time.monotonic()
         self.ended: float | None = None
         self.stop_event = threading.Event()
         self.progress: dict = {}
@@ -25,7 +26,7 @@ class Job:
 
     def log(self, text: str):
         with self._lock:
-            self._log.append((len(self._log), time.time() - self.started, str(text)))
+            self._log.append((len(self._log), time.monotonic() - self.started, str(text)))
         print(f"[{self.kind}] {text}", flush=True)
         if self.sink is not None:
             try:
@@ -41,16 +42,17 @@ class Job:
         with self._lock:
             return {
                 "id": self.id, "kind": self.kind, "title": self.title, "state": self.state, "error": self.error,
-                "elapsed": (self.ended or time.time()) - self.started, "progress": dict(self.progress),
+                "elapsed": (self.ended or time.monotonic()) - self.started, "progress": dict(self.progress),
                 "result": self.result, "log": [{"i": i, "t": round(t, 1), "text": s} for i, t, s in self._log[since:]],
                 "log_next": len(self._log),
             }
 
 
 class Jobs:
-    def __init__(self):
+    def __init__(self, on_finished=None):
         self.current: Job | None = None
         self._lock = threading.Lock()
+        self.on_finished = on_finished
 
     def busy(self) -> bool:
         return self.current is not None and self.current.state == "running"
@@ -80,7 +82,9 @@ class Jobs:
                     except Exception:  # noqa: BLE001
                         pass
             finally:
-                job.ended = time.time()
+                job.ended = time.monotonic()
+                if self.on_finished is not None:
+                    self.on_finished(job)
 
         job.thread = threading.Thread(target=run, name=f"job-{kind}", daemon=True)
         job.thread.start()

@@ -8,13 +8,55 @@ import argparse
 import sys
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import numpy as np  # noqa: E402
 
 from domino import geometry as g, planner as P  # noqa: E402
+from domino.backends.base import RobotBackend  # noqa: E402
 from domino.config import Config  # noqa: E402
+from domino.executor import Executor  # noqa: E402
 from domino.world import PlanningWorld  # noqa: E402
+
+
+def test_approach_and_exit_speed():
+    cfg = Config.load(calib=None, overrides={"motion": {"speed": 0.30}})
+    ex = Executor(cfg, RobotBackend())
+    heights = np.linspace(0.004, 0.180, 45)
+    xyz = np.column_stack([np.full_like(heights, .50), np.zeros_like(heights), heights + cfg.table_z])
+    positions = []
+    for p in xyz:
+        seed = positions[-1] if positions else ex.world.seed
+        positions.append(ex.world.ik(g.make_T(np.diag([1., -1., -1.]), p), seed=seed)[0])
+    fine, carry = ex._tcp_v(fine=True), ex._tcp_v(carry=True)
+
+    def caps(descending=False):
+        path = positions[::-1] if descending else positions
+        cap = ex._close_motion_speed(path, ex.open_w, descending=descending)
+        return cap(xyz) if callable(cap) else np.full(len(xyz), cap)
+
+    empty = caps()
+    assert np.allclose(empty[heights < .021], fine) and np.allclose(empty[heights > .065], carry)
+    ex.world.set_observed_obstacle(0, g.make_T(p=[.50, .054, cfg.table_z + .04]), [.035, .020, .080])
+    nearby = caps()
+    assert np.allclose(nearby[heights < .101], fine) and np.allclose(nearby[heights > .145], carry)
+    np.testing.assert_allclose(caps(descending=True), nearby)
+    # The old trajectory started above the obstacle. After guarded contact the
+    # measured start is lower and its retreat needs a fresh speed profile.
+    planned = ex._traj(positions[-8:], carry=True, label="retreat")
+    with patch.object(ex.bk, "get_q", return_value=positions[9]):
+        actual = ex._from_here(planned, lambda xyz: np.full(len(xyz), carry), {
+            "opening": ex.open_w, "clearance": .003, "finger_clearance": .003})
+    tcp = np.array([ex.world.fk(q)[:3, 3] for q in actual.q])
+    speeds = np.linalg.norm(np.diff(tcp, axis=0), axis=1) / np.diff(actual.t)
+    assert speeds[tcp[:-1, 2] < cfg.table_z + .10].max() <= 1.02 * fine
+    ex.world.clear_blocks()
+    ex.world.attach(1, g.make_T(p=[0, 0, .035]))
+    held = caps()
+    assert np.allclose(held[heights < .057], fine) and np.allclose(held[heights > .14], carry)
+    print("ok   straight-motion speed remains low by the table, an unidentified obstacle or the held block")
+
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
@@ -22,6 +64,7 @@ if __name__ == "__main__":
     args = ap.parse_args()
     if args.seeds < 1:
         ap.error("--seeds must be positive")
+    test_approach_and_exit_speed()
     cfg = Config.load(calib=None)
     w = PlanningWorld(cfg, 16)
     k = 0

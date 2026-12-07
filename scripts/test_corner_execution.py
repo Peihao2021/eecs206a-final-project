@@ -32,7 +32,8 @@ class CornerExecutionTest(unittest.TestCase):
                                     cls.cfg, "corner reference check", kinds=cls.kinds)
         cls.first = assembly.plan_assembly(cls.design, cls.cfg)[0].block
 
-    def build(self, *, shift=0, resumed=False, hidden=False, move_after_release=None, unknown=False):
+    def build(self, *, shift=0, resumed=False, hidden=False, move_after_release=None, unknown=False,
+              slow_inspection=False):
         tag = {**self.tag, "xy": [self.tag["xy"][0] + shift, self.tag["xy"][1]]}
         if hidden:
             tag = None
@@ -51,6 +52,19 @@ class CornerExecutionTest(unittest.TestCase):
             events = []
             # Registering a reference requests release inspections even if ordinary optional checks are off.
             ex = Executor(self.cfg, sim, verify=False, log=lambda _: None, on_event=events.append)
+            if slow_inspection:
+                observe_release, look = ex._observe_release, ex.look
+
+                def process_frame(*args):
+                    sim.wait(3.2)  # Simulate a busy processor after a fresh wrist capture.
+                    return observe_release(*args)
+
+                def count_view(xy, height, yaw=None, label="look"):
+                    self.assertNotEqual(label, "look at the build corner marker",
+                                        "processing a valid placement frame caused a redundant marker move")
+                    return look(xy, height, yaw, label)
+
+                ex._observe_release, ex.look = process_frame, count_view
             if move_after_release:
                 execute = sim.execute
                 moved = False
@@ -88,6 +102,12 @@ class CornerExecutionTest(unittest.TestCase):
         self.assertTrue(all(e["ok"] for e in error), error)
         self.assertEqual([c["phase"] for c in report.marker_checks], ["preflight", "placement", "placement"])
         self.assertEqual({c["block"] for c in report.marker_checks[1:]}, {0, 1})
+        self.assertTrue(all(c["status"] == "aligned" and c["views"] == 1 for c in report.marker_checks))
+
+    def test_slow_image_processing_keeps_shared_marker_frame(self):
+        report, error, _ = self.build(slow_inspection=True)
+        self.assertTrue(report.ok, report.error)
+        self.assertTrue(all(e["ok"] for e in error), error)
         self.assertTrue(all(c["status"] == "aligned" and c["views"] == 1 for c in report.marker_checks))
 
     def test_small_empty_plate_correction(self):

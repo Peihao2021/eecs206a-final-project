@@ -85,7 +85,7 @@
     <div class="tab hidden" id="tab-sim">
       <h3>Simulation rollout</h3>
       <p class="muted small">The same perception → planning → execution code that drives the real arm runs here against a MuJoCo physics twin (UR7e + Hand-E + wrist depth camera).</p>
-      <label>Speed <span id="simSpeedLbl">50%</span><input type="range" id="simSpeed" min="20" max="100" step="5" value="50"></label>
+      <label>Speed <span id="simSpeedLbl">50%</span><input type="range" id="simSpeed" min="10" max="100" step="5" value="50"></label>
       <div class="row">
         <label class="inl">Supply blocks <input type="number" id="simBlocks" min="1" max="12" value="10"></label>
         <label class="inl">Layout seed <input type="number" id="simSeed" value="7"></label>
@@ -95,7 +95,7 @@
       <label class="check"><input type="checkbox" id="simVerify" checked> check and correct each placement</label>
       <label class="check"><input type="checkbox" id="simGuard"> set blocks down by feel (wrist force sensor)</label>
       <div class="row">
-        <button id="simRun" class="primary big">▶ Run simulation</button>
+        <button id="simRun" class="primary big">▶ Run simulation and record video</button>
       </div>
       <div id="simStatus" class="verdict"></div>
       <ol id="simSteps" class="plan"></ol>

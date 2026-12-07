@@ -88,7 +88,7 @@ motion:
   carry_clearance: 0.015       # ... while carrying a block over the structure (absorbs calibration error)
   travel_height: 0.13          # fingertip height above the table for transfers
   pregrasp_up: 0.035           # hover above a block before descending
-  lift: 0.07
+  lift: 0.07                   # nominal lift / retreat [m]; straight vertical moves shorten over low stock
   upright_grasp_depth: 0.022   # how deep the fingertips go below the top of an upright block
   side_insert: 0.015          # finger insertion past the near face for the side grasp
   side_tilts_deg: [25, 35, 18, 45]
