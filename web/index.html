@@ -86,12 +86,13 @@
       <h3>Simulation rollout</h3>
       <p class="muted small">The same perception → planning → execution code that drives the real arm runs here against a MuJoCo physics twin (UR7e + Hand-E + wrist depth camera).</p>
       <label>Speed <span id="simSpeedLbl">50%</span><input type="range" id="simSpeed" min="10" max="100" step="5" value="50"></label>
-      <div class="row">
+      <label class="check hidden" id="twinRow"><input type="checkbox" id="simTwin"> use the blocks scanned on the real table (digital twin)</label>
+      <p class="muted small hidden" id="simScanSummary"></p>
+      <div class="row" id="simGeneratedStock">
         <label class="inl">Supply blocks <input type="number" id="simBlocks" min="1" max="12" value="10"></label>
         <label class="inl">Layout seed <input type="number" id="simSeed" value="7"></label>
       </div>
-      <label class="check hidden" id="twinRow"><input type="checkbox" id="simTwin"> use the blocks scanned on the real table (digital twin)</label>
-      <label>Starting poses <select id="simStockPose"><option value="mixed">Mixed poses</option><option value="upright">All standing</option><option value="side">All on edge</option><option value="flat">All lying flat</option></select></label>
+      <label id="simGeneratedPoses">Starting poses <select id="simStockPose"><option value="mixed">Mixed poses</option><option value="upright">All standing</option><option value="side">All on edge</option><option value="flat">All lying flat</option></select></label>
       <label class="check"><input type="checkbox" id="simVerify" checked> check and correct each placement</label>
       <label class="check"><input type="checkbox" id="simGuard"> set blocks down by feel (wrist force sensor)</label>
       <div class="row">

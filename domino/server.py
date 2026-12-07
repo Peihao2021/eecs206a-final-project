@@ -329,11 +329,11 @@ def api_sim_start(data: dict = Body(...)):
         ST.last_sim_ok = None
         _bad(f"The scan found occupied build targets with unconfirmed poses ({blocks}). "
              "Inspect those layers and scan again to simulate their measured arrangement.", 409)
-    seed = int(data.get("seed", cfg["sim"]["supply_seed"]))
     speed = float(data.get("speed", cfg["motion"]["speed"]))
-    n_supply = int(data.get("blocks", sum(cfg.inventory.values())))
     target_kinds = [b.kind or cfg.default_kind for b in s.blocks]
     if scan is None:
+        seed = int(data.get("seed", cfg["sim"]["supply_seed"]))
+        n_supply = int(data.get("blocks", sum(cfg.inventory.values())))
         try:
             kinds = simsetup.supply_kinds(cfg, n_supply, seed, target_kinds)
             orients = simsetup.supply_orients(n_supply, seed, data.get("stock_pose", "upright"))
@@ -394,7 +394,8 @@ def api_sim_start(data: dict = Body(...)):
             targets = A.target_poses(s, cfg, target_frame)
             if not job.stop_event.is_set():
                 sim.wait(0.6)
-            errs = simsetup.placement_errors(targets, sim.block_poses(), target_kinds, kinds)
+            errs = simsetup.placement_errors(targets, sim.block_poses(), target_kinds, kinds,
+                                             placed_targets=ex.slot_of.keys() - ex.unconfirmed_existing.keys())
             if video is None and not job.stop_event.is_set():
                 try:
                     rgb = sim.render_build()

@@ -46,6 +46,16 @@ def run_twin(st, design, speed, record, runs, *, should_succeed=True):
 
 
 def main():
+    # On a partial build the unfilled target precedes a placed one of the same material.
+    # It must not claim either that block or one sitting in the supply area.
+    poses = [np.eye(4), np.eye(4)]
+    poses[1][0, 3] = .050
+    supply_pose = np.eye(4)
+    supply_pose[0, 3] = .46
+    errors = simsetup.placement_errors(poses, [poses[1], supply_pose], ["thick"] * 2, ["thick"] * 2,
+                                      placed_targets={1})
+    assert errors[0]["pos_mm"] is None and errors[0]["status"] == "no_confirmed_placement"
+    assert errors[1]["ok"] and errors[1]["pos_mm"] == 0.
     st = server.AppState()
     cfg = st.cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
     st.gw = server.GripperWorld(cfg, max(12, sum(cfg.inventory.values())))
@@ -76,6 +86,7 @@ def main():
                 assert job.result["image"] is None and all(e["ok"] for e in job.result["placement"])
             else:
                 assert "wrist depth unavailable" in job.error
+                assert job.result["placement"][0]["status"] == "no_confirmed_placement"
         # A quick check must still reject a table with insufficient thin stock and clear the last success.
         st.scan.update(poses=[T.tolist() for T, k in zip(stock, kinds) if k == "thick"], kinds=[k for k in kinds if k == "thick"])
         with patch.object(SimRobot, "gl_renderer_name", return_value=None):
