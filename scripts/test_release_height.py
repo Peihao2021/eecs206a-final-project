@@ -11,7 +11,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 
-from domino import geometry, simsetup, structure
+from domino import assembly, generator, geometry, simsetup, structure
 from domino.backends.base import RobotBackend, RobotError
 from domino.backends.ros import RosRobot
 from domino.config import Config
@@ -167,6 +167,43 @@ class ReleaseHeight(unittest.TestCase):
                 np.testing.assert_array_equal(resting, target)
                 self.assertAlmostEqual(shift[2], 0. if guard else expected)
                 self.assertAlmostEqual(gap, expected)
+
+    def test_guarded_lintel_probe_clears_offset_posts_and_retains_original_grasps(self):
+        cfg = Config.load(calib=None, overrides={"block_set": "mixed", "motion": {
+            "guarded_place": True, "release_trim_stack": -.0005}})
+        ex = Executor(cfg, self.robot, log=lambda _: None)
+        design = generator.preset("pillars", cfg)
+        steps = assembly.plan_assembly(design, cfg)
+        beam = next(s for s in steps if s.supports and s.kind == "thick")
+        options = ex._place_options(beam, "flat")
+        raised, raised_T, _ = options[0]
+        normal, normal_T, _ = next(o for o in options if "tip_lift" not in o[0].params)
+        self.assertEqual(len(options), 2 * len(beam.options))
+        self.assertAlmostEqual(raised_T[2, 3] - normal_T[2, 3], .003)
+        np.testing.assert_allclose(raised_T @ raised.T_tcp_block, normal_T @ normal.T_tcp_block, atol=1e-12)
+
+        # A 2 mm sideways bearing error is within the placement tolerance.
+        # At the full guarded depth a standard fingertip overlaps that post.
+        targets = assembly.target_poses(design, cfg)
+        posts = [targets[s].copy() for s in beam.supports]
+        for post in posts:
+            post[:3, 3] += .002 * normal_T[:3, 1]
+        ex.gw.set_blocks(posts, kinds=["thin"] * len(posts))
+        for gr, T, collision in [(normal, normal_T, True), (raised, raised_T, False)]:
+            low = T.copy()
+            low[2, 3] -= ex.mo["place_drop"] + ex.mo["place_search"] + .0005
+            reason = ex.gw.violation(low, gr.width, soft=tuple(range(len(posts))), table_clearance=0.)
+            self.assertEqual(reason is not None, collision, reason)
+
+        def ordinary(step):
+            self.assertTrue(all("tip_lift" not in gr.params for gr, _, _ in ex._place_options(step, "flat")))
+        ordinary(next(s for s in steps if s.orient == "flat" and s.kind == "thin"))
+        ordinary(assembly.Step(beam.block, beam.orient, beam.T_target, beam.options, kind=beam.kind))
+        cfg["motion"]["release_trim_stack"] = .002
+        ordinary(beam)
+        cfg["motion"]["release_trim_stack"] = -.0005
+        ex._guard_on = False
+        ordinary(beam)
 
 
 def fault_rollouts():

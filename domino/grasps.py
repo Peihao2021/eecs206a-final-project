@@ -41,6 +41,8 @@ class Grasp:
     def release_family(self) -> str:
         if self.kind == "turn":
             return f"{self.params['source']}_to_{self.params['target']}"
+        if self.kind == "flat" and self.params.get("tip_lift", 0.) > 0.:
+            return "raised_flat"
         return self.kind
 
 

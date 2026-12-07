@@ -7,7 +7,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import numpy as np
 
-from domino import geometry as g
+from domino import geometry as g, grasps
 from domino.config import Config
 from domino.executor import Executor, SupplyBlock
 from domino.backends.base import RobotBackend
@@ -32,6 +32,22 @@ class ReleaseFeedback(unittest.TestCase):
         np.testing.assert_allclose(offset, [0.003, 0], atol=1e-12)
         for block, kind, family in [(5, "thick", "flat"), (2, "thin", "flat"), (2, "thick", "side")]:
             np.testing.assert_array_equal(self.ex._release_offset(block, kind, SimpleNamespace(release_family=family), self.R), [0, 0])
+
+    def test_retry_with_standard_pinch_does_not_inherit_raised_pinch_drag(self):
+        kind = self.sb.kind
+        gr = grasps.flat_grasps(self.ex.cfg.for_kind(kind))[0]
+        self.step.kind = kind
+        self.step.orient = "flat"
+        self.step.options = [(gr, gr.T_block_tcp, .003)]
+        self.ex._guard_on = True
+        options = self.ex._place_options(self.step, "flat")
+        raised, standard = (o[0] for o in options)
+        self.ex._last_place = {"key": (self.step.block, kind, raised.release_family),
+                               "R": self.R, "bias": np.zeros(2), "learn": True}
+        self.ex._learn_release(self.step, self.sb, g.make_T(p=[.008, 0, 0]))
+        np.testing.assert_allclose(self.ex._release_offset(self.step.block, kind, raised, self.R),
+                                   [.003, 0], atol=1e-12)
+        np.testing.assert_array_equal(self.ex._release_offset(self.step.block, kind, standard, self.R), [0, 0])
 
     def test_z_error_and_outliers_cannot_train_horizontal_compensation(self):
         for xyz in ([0, 0, 0.025], [0.004, 0, -0.008], [0.020, 0, 0]):

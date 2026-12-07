@@ -13,7 +13,7 @@ from __future__ import annotations
 import time
 from collections import Counter
 from itertools import groupby
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 import numpy as np
@@ -1450,12 +1450,27 @@ class Executor:
         elif supply_orient is not None and supply_orient != step.orient and (supply_orient, step.orient) != ("upright", "side"):
             choices = [(gr, T, 0.003) for gr in G.turning_grasps(self.cfg.for_kind(step.kind), supply_orient, step.orient)
                        for T in G.place_poses(step.T_target, gr)]
+        # A low flat pinch can run the fingertips into a bearing before the held
+        # beam builds enough wrist force. Move both rigid grasp transforms up
+        # the same faces, keeping at least two thirds of their height engaged.
+        lift = 0.003
+        tip = self.mo["flat_tip_clearance"]
+        higher = []
+        try_higher = (step.orient == "flat" and step.supports and self._guard()
+                      and tip + lift <= self.cfg.dims_for(step.kind)[2] / 3
+                      and tip < self.mo["place_search"] - self.cfg.release_trim_mm["stack"] * 0.001)
         for gr, T, fc in choices:
             if supply_orient is not None and gr.kind == "turn" and gr.params["source"] != supply_orient:
                 continue
             Tp = T.copy()
             Tp[2, 3] += self.mo["place_drop"]
             out.append((gr, Tp, fc))
+            if try_higher and gr.kind == "flat":
+                pick, place = gr.T_block_tcp.copy(), Tp.copy()
+                pick[:3, 3] -= lift * pick[:3, 2]
+                place[:3, 3] -= lift * place[:3, 2]
+                higher.append((replace(gr, T_block_tcp=pick, params={**gr.params, "tip_lift": lift}), place, fc))
+        out = higher + out  # Keep the original pinches if the raised ones cannot complete the whole cycle.
         # Turning grasps are generated here, after the design planner. Test their release
         # against the built structure once before searching every supply block and IK branch.
         slots = list(self.slot_of.values())
@@ -1563,6 +1578,8 @@ class Executor:
                         tight = self._pick_fc < 0.006
                         self.log(f"  plan: supply #{sb.idx} with grasp '{gr.kind}'"
                                  + (f" tilt {gr.params['tilt_deg']:.0f} deg" if gr.kind == "side" else "")
+                                 + (f" (fingertips raised {1000 * gr.params['tip_lift']:.0f} mm for support search)"
+                                    if "tip_lift" in gr.params else "")
                                  + (" (tight between its neighbours)" if tight else "")
                                  + f" ({(time.time() - t0) * 1000:.0f} ms)")
                         self.opening = self.open_w
