@@ -194,14 +194,22 @@ def _look(ex, xy, yaw, marker_id, after, size_mm):
     return _measure(frame, Tbc, marker_id, _clock(ex), after, size_mm)
 
 
-def _pair(first, second, size, tag_to_build):
+def _pair(first, second, size, tag_to_build, checks=None, views=(1, 2)):
     tag1, _, yaw1 = first
     tag2, _, yaw2 = second
-    if abs(np.sin(yaw2 - yaw1)) < 0.45:
-        raise C.CalibError("two different wrist headings are required to confirm plate registration")
     delta = _difference(tag1 @ tag_to_build, tag2 @ tag_to_build, size)
+    separation = float(abs(np.degrees(g.wrap_pi(yaw2 - yaw1))))
+    if checks is not None:
+        checks.append({"views": list(views), "heading_separation_deg": separation,
+                       "tag_dz_mm": float(1000 * (tag1[2, 3] - tag2[2, 3])), **delta})
+    if abs(np.sin(yaw2 - yaw1)) < 0.45:
+        raise C.CalibError(f"two different wrist headings are required to confirm plate registration "
+                           f"(separation {separation:.1f} deg, need 27–153 deg)")
     if not _quiet(delta):
-        raise C.CalibError("corner-marker measurements from the two wrist headings disagree")
+        raise C.CalibError(f"corner-marker measurements from the two wrist headings disagree "
+                           f"({separation:.1f} deg apart): maximum plate corner shift {delta['max_corner_mm']:.2f} mm "
+                           f"(limit {_QUIET_MM:g}), yaw {delta['yaw_deg']:+.2f} deg (±0.4), "
+                           f"plate centre height {delta['dz_mm']:+.2f} mm (±2), tilt {delta['tilt_deg']:.2f} deg (1.5)")
     return C._avg_T([tag1, tag2])
 
 
@@ -251,7 +259,8 @@ def check(ex, reference, *, frozen_frame=None, view=None):
     """
     from .executor import TaskError
 
-    result = {"status": "unavailable", "message": "", "T_base_build": None, "views": 0, "stamp": None}
+    result = {"status": "unavailable", "message": "", "T_base_build": None, "views": 0, "stamp": None,
+              "pair_checks": []}
     if not reference:
         return {**result, "message": "no corner marker is registered"}
     size = np.asarray(ex.cfg["workspace"]["build"]["size"], float)
@@ -277,6 +286,7 @@ def check(ex, reference, *, frozen_frame=None, view=None):
             first = _measure(view[0], view[1], marker_id, _clock(ex), after, size_mm)
         except C.CalibError:
             pass
+    first_from_overview = first is not None
     try:
         if first is None:
             first = _look(ex, spot, yaw, marker_id, after, size_mm)
@@ -289,13 +299,30 @@ def check(ex, reference, *, frozen_frame=None, view=None):
         ex._corner_marker_last_stamp = second[1]
         result.update(stamp=second[1], views=2)
         try:
-            observed = _pair(first, second, size, tag_to_build) @ tag_to_build
+            tag = _pair(first, second, size, tag_to_build, result["pair_checks"])
         except C.CalibError as exc:
-            return {**result, "status": "unsafe", "message": str(exc)}
+            if frozen or not first_from_overview:
+                return {**result, "status": "unsafe", "message": str(exc)}
+            # The overview can see a small, off-axis print. Before assembly,
+            # replace that observation with ONE centered capture at its heading.
+            # Compare the two consecutive focused views, never choose whichever
+            # pair gives the smallest error among all three.
+            ex.log(f"{exc}. Rechecking the empty plate with a centered view at the first heading.")
+            try:
+                third = _look(ex, spot, first[2], marker_id, second[1], size_mm)
+            except (C.CalibError, PlanError, TaskError) as retry:
+                return {**result, "status": "unsafe", "message": f"{exc}. Centered recheck unavailable: {retry}"}
+            ex._corner_marker_last_stamp = third[1]
+            result.update(stamp=third[1], views=3)
+            try:
+                tag = _pair(second, third, size, tag_to_build, result["pair_checks"], views=(2, 3))
+            except C.CalibError as retry:
+                return {**result, "status": "unsafe", "message": f"centered recheck: {retry}"}
     except (C.CalibError, PlanError, TaskError) as exc:
         if result["views"] > 0:
             return {**result, "status": "unsafe", "message": f"drift seen but could not confirm it from a second wrist heading: {exc}"}
         return {**result, "message": str(exc)}
+    observed = tag @ tag_to_build
     delta = _difference(observed, target, size)
     result.update(delta)
     if _quiet(delta):

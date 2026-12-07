@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -199,11 +200,75 @@ def offset_marker_overview(cfg):
         sim.close()
 
 
+def check_heading_disagreement(cfg):
+    """Run the preflight on rendered RGB-D views with known per-heading pose errors."""
+    plate = cfg.T_base_build
+    tag = plate @ g.make_T(p=[.15, .11, 0.])
+    plane = pc.Plane.level(tag[2, 3])
+    reference = {"version": 2, "dictionary": M.DICTIONARY, "marker_id": 23, "size_mm": 50.,
+                 "build_size_m": cfg["workspace"]["build"]["size"], "T_base_build": plate.tolist(),
+                 "T_base_tag": tag.tolist()}
+
+    def run(overview_dx, second_dx, third_dx=None, *, drift=0., frozen=False, stale=False):
+        # Values describe displacement in robot X of the reported camera pose.
+        # RGB and depth still come from the real camera pose and physical square.
+        physical = tag.copy()
+        physical[0, 3] += drift
+        clock = SimpleNamespace(time=10.)
+        ex = SimpleNamespace(bk=SimpleNamespace(name="sim", d=clock), cfg=cfg, plane_at=lambda _: plane,
+                             log=lambda _: None)
+        closeups = []
+
+        def view(yaw, bias, offset):
+            camera = g.make_T(g.rot_z(yaw) @ np.diag([1, -1, -1]), physical[:3, 3] + offset)
+            frame = frame_for(cfg, physical, camera, stamp=clock.time)
+            reported = camera.copy()
+            reported[0, 3] += bias
+            return frame, reported
+
+        def look(xy, height, yaw, label):
+            closeups.append((xy, yaw))
+            bias = (second_dx, third_dx)[len(closeups) - 1]
+            assert bias is not None, "unexpected extra wrist move"
+            if not (stale and len(closeups) == 2):
+                clock.time += .1
+            return view(yaw, bias, [0., 0., height])
+
+        ex.look = look
+        overview = view(.15, overview_dx, [.04, -.02, .44])
+        result = M.check(ex, reference, view=overview, frozen_frame=plate if frozen else None)
+        if len(closeups) == 2:
+            assert abs(np.sin(closeups[1][1] - closeups[0][1])) >= .45, closeups
+            for xy, _ in closeups:
+                np.testing.assert_allclose(xy, tag[:2, 3], atol=.006)
+        return result, len(closeups)
+
+    aligned, moves = run(.006, 0., 0.)
+    assert aligned["status"] == "aligned" and aligned["views"] == 3 and moves == 2, aligned
+    np.testing.assert_allclose(aligned["T_base_build"], plate, atol=1.e-6)
+    shifted, moves = run(.006, 0., 0., drift=.0032)
+    assert shifted["status"] == "corrected" and moves == 2, shifted
+    assert abs(shifted["T_base_build"][0][3] - plate[0, 3] - .0032) < .001, shifted
+    persistent, moves = run(.006, 0., .006)
+    assert persistent["status"] == "unsafe" and persistent["T_base_build"] is None and moves == 2, persistent
+    assert [p["views"] for p in persistent["pair_checks"]] == [[1, 2], [2, 3]], persistent
+    assert all(p["max_corner_mm"] > 1.8 for p in persistent["pair_checks"]), persistent
+    assert all(abs(p["heading_separation_deg"] - 60.) < .01 for p in persistent["pair_checks"]), persistent
+    assert "mm" in persistent["message"] and "yaw" in persistent["message"], persistent["message"]
+    blocked, moves = run(.006, 0., None, frozen=True)
+    assert blocked["status"] == "unsafe" and blocked["T_base_build"] is None and moves == 1, blocked
+    stale, moves = run(.006, 0., 0., stale=True)
+    assert stale["status"] == "unsafe" and stale["T_base_build"] is None and moves == 2, stale
+    print("PASS: an inconsistent overview gets one fresh centred retry on an empty plate; "
+          "persistent disagreement, stale retries and occupied plates hold the frame")
+
+
 if __name__ == "__main__":
     cfg = Config.load(calib=None)
     measurements(cfg)
     physical_plate(cfg)
     free_marker(cfg)
     offset_marker_overview(cfg)
+    check_heading_disagreement(cfg)
     print("PASS: four corners, rotated prints, dual markers on a tilted table, noise, wrong/hidden ID, "
           "stale frames, planar correction, frozen frames and significant drift")

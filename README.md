@@ -50,11 +50,11 @@ cd eecs206a-final-project && git pull && ./run.sh                        # C：�
 | **1 Connect** | 点 `Connect`，状态全 ✓，左侧出现相机画面。 |
 | **2 Observe pose** | `ros2 run ur7e_utils tuck`，夹爪朝正下方、离桌面 35–45 cm → `Save current pose`。 |
 | **3 Gripper** | pill 与真实夹爪开合状态一致（不一致就点 pill）。看着夹爪回答手指方向：`Side by side`（一左一右）或 `One behind the other`（一近一远）。 |
-| **4 Camera calibration** | 将纸标平贴在搭建台面上，放在相机正下方 35–45 cm，露出四个角和纸外至少三侧桌面。量黑色正方形的边长，按实测毫米数填写（可填小数）→ `Calibrate camera`。机械臂从多个距离测量相机位姿和深度。最后用新画面核对桌面与标记，允许高度差 ±4 mm。证据不足时最多额外换两处视角，可靠的高度差会显示在按钮下方。失败后即可 `Pack lab data` 导出这次校准的深度帧和判定。 |
-| **5 Fingertip touch-off** | `① Approach` → `② Auto touch`（腕部力传感器感到桌面即停）。没有力信号就展开 *Manual*：垫一张纸逐步下降到刚好压住 → `Set`。每次做完第 4 步都要重做。 |
+| **4 Camera calibration** | 将纸标平贴在搭建台面上，放在相机正下方 35–45 cm，露出四个角和纸外至少三侧桌面。量黑色正方形的边长，按实测毫米数填写（可填小数）→ `Calibrate camera`。机械臂从多个距离测量相机位姿和深度。最后用新画面核对桌面与标记，允许高度差 ±4 mm。证据不足时最多额外换两处视角，可靠的高度差会显示在按钮下方。失败后即可用 `Pack latest task (ZIP)` 导出这次校准的深度帧和判定。 |
+| **5 Fingertip touch-off** | 点 `Auto touch` 自动接近桌面并用腕力确认两次接触。手动测量时点 `Approach only`，在 *Manual* 中逐步下降到刚好压住薄纸，再点 `Set`。每次做完第 4 步都要重做。 |
 | **6 Work areas** | 点 `Edit areas on camera image`，在当前相机快照中拖框平移，拖 `+X` 圆柄绕中心旋转。点空桌面可把选中框的中心移过去并保留角度。也可以按毫米和角度输入 Base X、Base Y、Yaw，用 ±5° 微调。`Save areas` 保存，`Cancel` 放弃。 |
 | **7 Build** | 拿走 150 mm 主标记，保留已登记的小角标 → 选真机速度（默认 30%）、腕力和逐块核对 → `① Scan the table` → `② Simulate with the scanned blocks` → `③ EXECUTE ON THE ROBOT`。右上角 **■ STOP** 随时可停。 |
-| **Lab data** | `📦 Pack lab data`：把本次所有相机帧（彩色 + 深度）、日志、标定打包成 `runs/lab_data_<时间>.zip`。 |
+| **Lab data** | 扫描、模拟或搭建失败后点 `Pack latest task (ZIP)` 导出最近任务。分析多次尝试或指尖触碰时点 `Pack current session (ZIP)` 导出当前录制会话。 |
 
 换结构只需重做第 7 步。保护性停止后 `ros2 run ur7e_utils reset_state`，然后直接再点 Execute：已经搭好的积木会被认出来，从断的地方继续。
 

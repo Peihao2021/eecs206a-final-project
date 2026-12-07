@@ -160,15 +160,25 @@ async def check_calib_status(pg):
     assert (await started.value).post_data_json["tag_size_mm"] == 148.4
     await pg.wait_for_function("document.querySelector('#calibInfo').textContent.includes('Checking the tabletop')")
     job.update(state="failed", error=reason)
-    await pg.wait_for_function("document.querySelector('#calibInfo').textContent.includes('Pack lab data')")
+    await pg.wait_for_function("document.querySelector('#calibInfo').textContent.includes('Pack latest task')")
     note = pg.locator('#calibInfo')
     assert await note.is_visible() and reason in await note.inner_text()
     assert await note.evaluate("""n => {
       const b = document.querySelector('#calibBtn');
       return n.closest('.sec') === b.closest('.sec') && n.getBoundingClientRect().top >= b.getBoundingClientRect().bottom;
     }""")
-    assert await pg.locator('#bundleBtn').is_visible()
-    print("PASS: Step 4 sends a 148.4 mm black edge and shows measured failure plus Pack lab data beneath its button")
+    async def bundle(route):
+        scope = route.request.post_data_json["scope"]
+        await route.fulfill(json={"url": "/runs/test.zip", "path": "/runs/test.zip", "size_mb": 1.2,
+                                  "session": "session-test", "job": "calib-test" if scope == "latest_job" else None})
+    await pg.route('**/api/real/bundle', bundle)
+    for button, scope, label in (('#bundleBtn', 'latest_job', 'calib-test'),
+                                 ('#sessionBundleBtn', 'session', 'session-test')):
+        async with pg.expect_request('**/api/real/bundle') as packed:
+            await pg.click(button)
+        assert (await packed.value).post_data_json == {"scope": scope}
+        await pg.wait_for_function("s => document.querySelector('#bundleInfo a')?.textContent.includes(s)", arg=label)
+    print("PASS: Step 4 shows the measured failure and the two ZIP buttons request their displayed scope")
 
 
 async def main():

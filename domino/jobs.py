@@ -49,13 +49,15 @@ class Job:
 
 
 class Jobs:
-    def __init__(self, on_finished=None):
+    def __init__(self, on_finished=None, on_started=None):
         self.current: Job | None = None
         self._lock = threading.Lock()
         self.on_finished = on_finished
+        self.on_started = on_started
 
     def busy(self) -> bool:
-        return self.current is not None and self.current.state == "running"
+        job = self.current
+        return job is not None and (job.state == "running" or (job.thread is not None and job.thread.is_alive()))
 
     def start(self, kind: str, fn, title: str = "", sink=None) -> Job:
         with self._lock:
@@ -64,6 +66,8 @@ class Jobs:
             job = Job(kind, title)
             job.sink = sink
             self.current = job
+            if self.on_started is not None:
+                self.on_started(job)
         job.log(f"== {job.title} ==") if sink is not None else None
 
         def run():

@@ -668,7 +668,7 @@ async function tickJob() {
           toast($('#calibInfo').textContent, false, 6000);
         } else {
           const detail = j.error || 'The calibration was interrupted.';
-          $('#calibInfo').textContent = `Calibration ${j.state}. ${detail} You can save this run now with Pack lab data.`;
+          $('#calibInfo').textContent = `Calibration ${j.state}. ${detail} Use Pack latest task (ZIP) to save this run.`;
           toast(detail, true, 8000);
         }
       }
@@ -882,14 +882,29 @@ $('#tApproach').addEventListener('click', () => touch('#tApproach', { action: 'a
 $('#tAuto').addEventListener('click', () => touch('#tAuto', { action: 'auto' }));
 $$('.jog button').forEach((b) => b.addEventListener('click', () => act('/api/real/calib/touch', { action: 'jog', dz_mm: +b.dataset.dz })));
 $('#tSet').addEventListener('click', () => touch('#tSet', { action: 'set' }));
-$('#bundleBtn').addEventListener('click', async () => {
-  const b = $('#bundleBtn'); b.disabled = true; $('#bundleInfo').textContent = 'packing…';
+async function packLabData(scope) {
+  const buttons = [$('#bundleBtn'), $('#sessionBundleBtn')];
+  const info = $('#bundleInfo');
+  for (const button of buttons) button.disabled = true;
+  info.textContent = 'Packing…';
   try {
-    const r = await api('/api/real/bundle', {});
-    $('#bundleInfo').innerHTML = `<a href="${r.url}" download>download ${r.url.split('/').pop()}</a> (${r.size_mb.toFixed(1)} MB)<br>saved on this computer as <code>${r.path}</code>`;
-  } catch (e) { $('#bundleInfo').textContent = ''; toast(e.message, true, 8000); }
-  b.disabled = false;
-});
+    const r = await api('/api/real/bundle', { scope });
+    const link = document.createElement('a');
+    link.href = r.url;
+    link.download = '';
+    link.textContent = `Download ${r.job || r.session} (${r.size_mb.toFixed(1)} MB)`;
+    const path = document.createElement('code');
+    path.textContent = r.path;
+    info.replaceChildren(link, document.createElement('br'), 'Saved on this computer as ', path);
+  } catch (e) {
+    info.textContent = e.message;
+    toast(e.message, true, 8000);
+  } finally {
+    for (const button of buttons) button.disabled = false;
+  }
+}
+$('#bundleBtn').addEventListener('click', () => packLabData('latest_job'));
+$('#sessionBundleBtn').addEventListener('click', () => packLabData('session'));
 const workEditor = bindWorkspaceEditor({ api, act, toast, defaultSupplySize: () => CFG.default_supply_size });
 $('#simTwin').onchange = () => { $('#simStockPose').disabled = $('#simTwin').checked; };
 $('#markerClear').onclick = () => act('/api/real/workspace/marker', { action: 'clear' }, 'Corner marker disabled.');

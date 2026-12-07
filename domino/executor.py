@@ -965,7 +965,9 @@ class Executor:
                  + ("; retaining the build frame and checking blocks with depth" if entry["fallback"] else ""))
         if entry["status"] not in ("aligned", "corrected", "unavailable"):
             raise UncertainPlacement(f"build corner check stopped the run: {entry['message']}. "
-                                     "Check the tag and build plate, then repeat registration or calibration.")
+                                     "Keep the marker flat and fixed to the build plate. If either moved, repeat "
+                                     "Step 6 registration. For repeated disagreement with both fixed, export "
+                                     "the latest task in Lab data.")
         return entry
 
     def refresh_supply(self, remaining=()):

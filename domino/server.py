@@ -47,7 +47,7 @@ class AppState:
         self.lock = threading.RLock()
         self.cfg = Config.load()
         self.gw = GripperWorld(self.cfg, max(12, sum(self.cfg.inventory.values())))
-        self.jobs = Jobs(on_finished=self.record_job_time)
+        self.jobs = Jobs(on_finished=self.record_job_time, on_started=self.record_job_start)
         self.sim_feed = LiveFeed()
         self.cam_feed = LiveFeed()
         self.bridge = BridgeProcess(self.cfg)
@@ -65,6 +65,10 @@ class AppState:
         self.last_sim_ok: str | None = None    # structure fingerprint of the last successful sim rollout
         self.fk_err_mm: float | None = None    # |our FK - TF(base_link -> wrist_3_link)| measured at connect
 
+    def record_job_start(self, job: Job):
+        if self.rec is not None:
+            self.rec.start_job(job.id)
+
     def record_job_time(self, job: Job):
         if self.rec is not None:
             self.rec.note("job_timing", job=job.id, operation=job.kind, state=job.state,
@@ -72,6 +76,7 @@ class AppState:
             if job.kind == "calib" and job.progress.get("table_check"):
                 self.rec.note("calibration_table_check", job=job.id, state=job.state,
                               table_check=_native(job.progress["table_check"]))
+            self.rec.finish_job(job.id)
 
     def reload(self, *, keep_scan=False):
         with self.lock:
@@ -281,6 +286,8 @@ def _progress_hook(job: Job, feed: LiveFeed | None = None):
             job.set(build_marker=check)
             if job.kind in ("real", "scan"):
                 ST.last_marker_check = check
+                if ST.rec is not None:
+                    ST.rec.note("build_marker", job=job.id, **check)
         elif t == "stage":
             job.set(stage=e["stage"])
         elif t == "inventory":
@@ -417,7 +424,7 @@ def api_sim_start(data: dict = Body(...)):
             job.error = rep.error
 
     try:
-        job = ST.jobs.start("sim", run, "simulation rollout")
+        job = ST.jobs.start("sim", run, "simulation rollout", sink=_sink())
     except RuntimeError as e:
         _bad(str(e), 409)
     return {"job": job.id}
@@ -1169,14 +1176,24 @@ def api_real_execute(data: dict = Body(...)):
 
 
 @app.post("/api/real/bundle")
-def api_real_bundle():
-    """Zip the calibration files, logs and every recorded camera frame of the lab sessions."""
+def api_real_bundle(data: dict | None = None):
+    """Export this connection's recording, optionally restricted to its latest job."""
+    session = ST.rec
+    if session is None:
+        _bad("No active recording. Connect to the robot to start a lab session.", 409)
+    scope = (data or {}).get("scope", "session")
+    if scope not in ("session", "latest_job"):
+        _bad("Choose session or latest_job.")
     try:
         status = _status()
     except Exception as e:  # noqa: BLE001
         status = {"error": str(e)}
-    path = pack_bundle({"robot": robot_name(), "status": _native(status)})
-    return {"ok": True, "url": f"/runs/{path.name}", "path": str(path), "size_mb": path.stat().st_size / 1e6}
+    try:
+        path, job = pack_bundle(session, robot_name(), scope, {"status": _native(status)})
+    except ValueError as e:
+        _bad(str(e), 409)
+    return {"ok": True, "url": f"/runs/{path.name}", "path": str(path), "size_mb": path.stat().st_size / 1e6,
+            "session": session.root.name, "scope": scope, "job": job}
 
 
 # ============================================================================= static
