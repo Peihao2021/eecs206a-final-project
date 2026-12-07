@@ -14,7 +14,7 @@ import struct
 import time
 
 
-BRIDGE_PROTOCOL = 2   # scoped STOP, confirmed action termination, gripper result receipts
+BRIDGE_PROTOCOL = 3   # guarded motion checks freshness against the clock after receiving feedback
 
 
 class RequestError(ConnectionError):

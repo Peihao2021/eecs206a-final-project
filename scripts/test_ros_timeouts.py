@@ -9,7 +9,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -196,6 +196,33 @@ class TestTimeouts(unittest.TestCase):
         hdr = node.op_execute(command(guard_force=8))[0]
         self.assertFalse(hdr["ok"])
         self.assertIn("wrist force feedback stale", hdr["error"])
+
+    def test_guard_feedback_age_after_acquiring_the_sensor_lock(self):
+        for wrench_age, joint_age, error in (
+                (0., 0., None),
+                (.251, 0., "fixture_force: sample age 251 ms, limit 250 ms"),
+                (0., .121, "joint feedback stale")):
+            with self.subTest(wrench_age=wrench_age, joint_age=joint_age):
+                node, handle = bridge_fixture(), Goal()
+                node.traj.future.set_result(handle)
+                node._force_baseline = lambda: ([0., 0., 0.], 0.)
+                with patch("bridge.ros2_bridge.time.time", return_value=100.) as clock:
+                    def publish_before_lock_acquisition():
+                        # The callbacks win the lock and deliver samples while the guard waits.
+                        clock.return_value = 100.01
+                        node.wrench = (100.01 - wrench_age, [12., 0., 0., 0., 0., 0.], 1)
+                        node.joint = (100.01 - joint_age, [.01] * 6, [0.] * 6)
+
+                    node.lock = MagicMock()
+                    node.lock.__enter__.side_effect = publish_before_lock_acquisition
+                    hdr = node.op_execute(command(guard_force=8, guard_count=1))[0]
+                self.assertEqual(handle.cancels, 1)
+                if error is None:
+                    self.assertTrue(hdr["ok"] and hdr["contact"], hdr)
+                    self.assertEqual(hdr["q_contact"], [.01] * 6)
+                else:
+                    self.assertFalse(hdr["ok"], hdr)
+                    self.assertIn(error, hdr["error"])
 
     def test_camera_pair_regression_and_genuine_skew(self):
         def exposure(receipt, stamp):

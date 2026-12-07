@@ -502,10 +502,11 @@ class Bridge(Node):
         while not motion.terminal.wait(.003 if guard is not None else .05):
             if motion.cancel_reason:
                 break
-            now = time.monotonic()
-            wall = time.time()
             with self.lock:
                 w, j = self.wrench, self.joint
+                # Callbacks stamp under this lock; sample the clock after their timestamps.
+                wall = time.time()
+            now = time.monotonic()
             if now >= next_check:
                 progress.observe(j, wall, now)
                 next_check = now + .1
@@ -516,7 +517,9 @@ class Bridge(Node):
                 break
             if guard is not None:
                 if w is None or not 0 <= wall - w[0] <= .25:
-                    self._cancel_motion(motion, "wrist force feedback stale during guarded motion")
+                    detail = "no sample" if w is None else f"sample age {(wall - w[0]) * 1000:.0f} ms"
+                    self._cancel_motion(motion, f"wrist force feedback stale during guarded motion "
+                                        f"({self.args.wrench}: {detail}, limit 250 ms)")
                     break
                 if w[2] != last_force:
                     last_force = w[2]

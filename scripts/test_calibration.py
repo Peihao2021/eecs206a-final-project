@@ -12,6 +12,7 @@ real block is.
     python scripts/test_calibration.py            # all cases
     python scripts/test_calibration.py --case 3   # one case, verbose
     python scripts/test_calibration.py --table-check  # 150 mm final RGB-D validation and retries
+    python scripts/test_calibration.py --auto-touch   # retry the interrupted Step 5 through the web API
 """
 import argparse
 import sys
@@ -205,6 +206,100 @@ def check_saved_calibration():
             sim.close()
 
 
+def check_auto_touch_retry():
+    """Interrupt a real API touch trajectory partway through its descent in the digital twin."""
+    import os
+    from tempfile import TemporaryDirectory
+    from unittest import TestCase
+    from unittest.mock import patch
+    from fastapi import HTTPException
+    from domino import config, server
+    from domino.backends.base import RobotError
+
+    with TemporaryDirectory() as tmp, patch.object(config, "CALIB_DIR", Path(tmp)), \
+            patch.dict(os.environ, {"DOMINO_ROBOT": "touch_retry"}):
+        Config.write_calibration("touch_retry", {}, step="handeye")
+        app = server.AppState()
+        sim = app.robot = SimRobot(app.cfg, [])
+        ex = Executor(app.cfg, sim)
+        execute, guarded = sim.execute, sim.execute_guarded
+        trajectories, refs = [], []
+        prepare = C.touch_prepare
+        xy = [.50, 0.]
+
+        def prepared(*args, **kwargs):
+            ref = prepare(*args, **kwargs)
+            refs.append(ref)
+            return ref
+
+        def moving(traj):
+            trajectories.append(("move", np.array([ex.world.fk(q)[:3, 3] for q in traj.q])))
+            return execute(traj)
+
+        def probing(traj, force):
+            trajectories.append(("probe", np.array([ex.world.fk(q)[:3, 3] for q in traj.q])))
+            if sum(kind == "probe" for kind, _ in trajectories) == 1:
+                with tc.assertRaises(HTTPException) as duplicate:
+                    server.api_calib_touch({"action": "auto"})
+                assert duplicate.exception.status_code == 409
+                end = max(2, len(traj.t) // 3)
+                execute(P.Trajectory(traj.t[:end], traj.q[:end], traj.qd[:end], traj.label))
+                raise RobotError("wrist force feedback stale during guarded motion; final controller status 5")
+            return guarded(traj, force)
+
+        try:
+            start, _ = ex.look_q(xy, .42)
+            ex.move_joint(start, "observe table")
+            tc = TestCase()
+            with patch.object(server, "ST", app), patch.object(C, "touch_prepare", side_effect=prepared), \
+                    patch.object(sim, "execute", side_effect=moving), patch.object(sim, "execute_guarded", side_effect=probing):
+                with patch.object(sim, "has_force", return_value=False), tc.assertRaises(HTTPException):
+                    server.api_calib_touch({"action": "auto", "xy": xy})
+                assert not refs and not trajectories, "Auto touch moved before checking for a force stream"
+                with tc.assertRaisesRegex(HTTPException, "wrist force feedback stale"):
+                    server.api_calib_touch({"action": "auto", "xy": xy})
+                assert "touch" not in Config.read_calibration("touch_retry")["done"]
+                surface = refs[-1]["z_surf"]
+                stopped = ex.world.fk(sim.get_q())[:3, 3]
+                assert surface < stopped[2] < surface + .04, stopped
+                n = len(trajectories)
+                with patch.object(sim, "has_force", return_value=False), tc.assertRaises(HTTPException):
+                    server.api_calib_touch({"action": "auto"})
+                assert all(kind != "probe" for kind, _ in trajectories[n:])
+                n = len(trajectories)
+                assert server.api_calib_touch({"action": "auto"})["ok"]
+                retry = trajectories[n:]
+                first_probe = next(i for i, (kind, _) in enumerate(retry) if kind == "probe")
+                assert first_probe > 0, "retry descended from the interrupted pose"
+                lift = retry[0][1]
+                assert np.max(np.linalg.norm(lift[:, :2] - stopped[:2], axis=1)) < .002, lift[[0, -1]]
+                assert abs(lift[-1, 2] - (surface + .05)) < .002, lift[[0, -1]]
+                probes = [path for kind, path in retry if kind == "probe"]
+                assert len(probes) == 2 and abs(probes[0][-1, 2] - (surface - .035)) < .00025, probes[0][-1]
+                assert Config.read_calibration("touch_retry")["info"]["touch"]["how"] == "auto"
+                print("PASS: direct Auto touch starts from a fresh hover after interruption and saves both contacts")
+
+                for shifted, tilt in ((.03, 0.), (0., np.radians(15))):
+                    server.api_calib_touch({"action": "approach", "xy": xy})
+                    pose = ex.world.fk(sim.get_q())
+                    pose[0, 3] += shifted
+                    pose[:3, :3] = pose[:3, :3] @ g.rotvec_to_R([tilt, 0., 0.])
+                    q = ex.world.ik(pose, seed=sim.get_q())[0]
+                    sim.sc.set_arm(sim.d, q)
+                    sim.d.ctrl[sim.sc.act_pos] = q
+                    sim.wait(.25)
+                    n, count = len(trajectories), len(refs)
+                    try:
+                        server.api_calib_touch({"action": "auto"})
+                    except HTTPException:
+                        assert all(kind != "probe" for kind, _ in trajectories[n:])
+                    else:
+                        assert len(refs) > count, "used an old touch reference after the wrist moved"
+                print("PASS: interrupted force or a changed XY/tool angle cannot start an unchecked descent")
+        finally:
+            sim.close()
+
+
 def check_table_validation():
     """Exercise the whole 150 mm hand-eye job, including previously unseen RGB-D frames."""
     from unittest.mock import patch
@@ -390,6 +485,7 @@ if __name__ == "__main__":
     ap.add_argument("--case", type=int, default=None)
     ap.add_argument("--api-state", action="store_true", help="check calibration persistence and failure through the web job")
     ap.add_argument("--table-check", action="store_true", help="check 150 mm table validation and bounded recapture")
+    ap.add_argument("--auto-touch", action="store_true", help="check Step 5 automatic recovery after a force dropout")
     a = ap.parse_args()
     if a.api_state:
         check_saved_calibration()
@@ -397,6 +493,9 @@ if __name__ == "__main__":
     if a.table_check:
         check_print_size_diagnostic()
         check_table_validation()
+        sys.exit(0)
+    if a.auto_touch:
+        check_auto_touch_retry()
         sys.exit(0)
     ids = range(len(CASES)) if a.case is None else [a.case]
     ok = True

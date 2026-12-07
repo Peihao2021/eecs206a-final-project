@@ -58,6 +58,7 @@ class AppState:
         self.tag_cache: dict | None = None
         self.last_marker_check: dict | None = None
         self.plane: pc.Plane | None = None
+        self.touch_lock = threading.Lock()
         self.touch_ref: dict | None = None     # surface measured for the fingertip touch-off (calibration.touch_prepare)
         self.rec: Recorder | None = None       # records every frame / log line of the real-robot session
         self.llm_key: str | None = None
@@ -856,25 +857,26 @@ def api_calib_touch(data: dict = Body(...)):
         logs.append(str(m))
         _rlog("[touch] " + str(m))
 
+    if not ST.touch_lock.acquire(blocking=False):
+        _bad("a fingertip touch-off action is already running", 409)
     try:
         ex = _executor(log)
         q = ex.q()
         T = ex.world.fk(q)
         free = dict(clearance=-1.0, finger_clearance=-1.0)       # we are deliberately going to touch the table
-        if act == "approach":
+        if act == "approach" or (act == "auto" and ST.touch_ref is None):
             if "handeye" not in Config.calibration_status(robot_name())["done"]:
                 _bad("calibrate the camera first (step 4): the touch-off is measured against the depth image")
+            if act == "auto" and not ex.bk.has_force():
+                _bad("Auto touch needs fresh wrist force. Check the wrist force topic and try again.", 409)
+            ST.touch_ref = None
             ex.bk.set_gripper(True)             # closed fingers touch at one spot, right on the tool axis
             ST.touch_ref = C.touch_prepare(ex, data.get("xy") or T[:2, 3], log)
-            return {"ok": True, "log": logs, "force": ex.bk.has_force(),
-                    "msg": "The fingertips are about 50 mm above the table. Now press 'Auto touch' "
-                           "(or jog down until they just touch and press Set)."}
+            if act == "approach":
+                return {"ok": True, "log": logs, "force": ex.bk.has_force(),
+                        "msg": "The fingertips are about 50 mm above the table. Now press 'Auto touch' "
+                               "(or jog down until they just touch and press Set)."}
         if act == "auto":
-            if ST.touch_ref is None:
-                if "handeye" not in Config.calibration_status(robot_name())["done"]:
-                    _bad("calibrate the camera first (step 4): the touch-off is measured against the depth image")
-                ex.bk.set_gripper(True)
-                ST.touch_ref = C.touch_prepare(ex, data.get("xy") or T[:2, 3], log)
             res = C.auto_touch(ex, ST.touch_ref["xy"], log, force=float(data.get("force_n", 8.0)), ref=ST.touch_ref)
             out = _save_touch(ex, res, "auto")
             ex.bk.set_gripper(False)
@@ -908,6 +910,8 @@ def api_calib_touch(data: dict = Body(...)):
         _bad(str(e), 500)
     except Stopped:
         _bad("stopped", 409)
+    finally:
+        ST.touch_lock.release()
 
 
 def _workspace_version():

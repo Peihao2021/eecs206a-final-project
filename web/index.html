@@ -168,10 +168,10 @@
       <div class="sec" id="sec-touch">
         <h3><span class="tick" id="tk-touch"></span>5 · Fingertip touch-off</h3>
         <p class="muted small">Ties the gripper length to what the depth camera calls “the table”, so blocks are released on the surface instead of being dropped. Repeat it after every camera calibration. The tag may stay where it is.</p>
-        <div class="row"><button id="tApproach">① Approach</button><button id="tAuto" class="primary">② Auto touch</button></div>
-        <p class="muted small" id="forceNote">② lowers the closed fingertips at 5 mm/s until the wrist force sensor feels the table.</p>
+        <div class="row"><button id="tAuto" class="primary">Auto touch</button><button id="tApproach">Approach only</button></div>
+        <p class="muted small" id="forceNote">Auto touch measures the table, approaches it and checks contact twice using wrist force.</p>
         <details><summary>Manual (no force sensor)</summary>
-          <p class="muted small">After ①, step down until a sheet of paper is just pinched between the fingertips and the table, then press Set.</p>
+          <p class="muted small">Press Approach only, step down until a sheet of paper is just pinched between the fingertips and the table, then press Set.</p>
           <div class="row jog">
             <button data-dz="-5">↓ 5</button><button data-dz="-1">↓ 1</button><button data-dz="-0.2">↓ 0.2</button>
             <button data-dz="0.2">↑ 0.2</button><button data-dz="1">↑ 1</button><button data-dz="5">↑ 5</button>
@@ -223,7 +223,7 @@
         <div class="row"><button id="twinBtn">② Simulate with the scanned blocks</button></div>
         <label>Robot speed <span id="realSpeedLbl">30%</span><input type="range" id="realSpeed" min="10" max="60" step="5" value="30"></label>
         <label class="check" title="After every block the camera looks at the build area. The log says how far the block is from its target; a block that moved, fell over or is missing is picked up and placed again."><input type="checkbox" id="realVerify" checked> check every block after placing it and put it right if needed</label>
-        <label class="check"><input type="checkbox" id="realGuard"> set blocks down by feel (wrist force sensor) — use it once ② Auto touch has worked</label>
+        <label class="check"><input type="checkbox" id="realGuard"> set blocks down by feel (wrist force sensor) — use it once Auto touch has worked</label>
         <details id="releaseControls">
           <summary>Adjust release height (mm)</summary>
           <p class="muted small">Negative lowers, positive raises. With wrist force, this adjusts where to probe for support. With force off, it adjusts the opening height down to the predicted surface. For a 10–20 mm drop, repeat Step 5 fingertip touch-off.</p>

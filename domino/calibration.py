@@ -1008,15 +1008,17 @@ def auto_touch(ex, xy, log=print, force: float = 8.0, ref: dict | None = None) -
     force changes by ``force`` N, back off, touch again at 1 mm/s, read the joints at contact."""
     bk = ex.bk
     if not bk.has_force():
-        raise CalibError("no wrist force signal (is /force_torque_sensor_broadcaster/wrench published?) - "
-                         "use the manual jog buttons instead")
+        raise CalibError("Auto touch needs fresh wrist force. Check the wrist force topic and press Auto touch "
+                         "again once it is publishing.")
     ref = ref or touch_prepare(ex, xy, log)
     free = dict(clearance=-1.0, finger_clearance=-1.0)       # we are deliberately going to touch the table
 
-    def descend(depth: float, speed: float):
+    def descend(target_z: float, speed: float):
         q = ex.q()
         Tg = ex.world.fk(q)
-        Tg[2, 3] -= depth
+        if target_z >= Tg[2, 3]:
+            raise CalibError("the fingertips reached the bottom of the contact search. Repeat Approach.")
+        Tg[2, 3] = target_z
         path = P.plan_cartesian(ex.world, q, Tg, step=0.002, **ex._kw(**free))
         tr = _slow(ex, path, speed)
         hit = bk.execute_guarded(tr, force)
@@ -1032,14 +1034,27 @@ def auto_touch(ex, xy, log=print, force: float = 8.0, ref: dict | None = None) -
         bk.execute(tr)
         ex.robot_time += tr.duration
 
+    # A canceled descent or a manual jog leaves the measured surface valid, but
+    # the current fingertips may already be at the table. Recover vertically
+    # only within the original contact column, on a new operator request.
+    hover_z = ref["z_surf"] + ref["hover"]
+    floor_z = ref["z_surf"] - .035
+    tip = ex.world.fk(ex.q())
+    if (np.linalg.norm(tip[:2, 3] - ref["xy"]) > .003 or -tip[2, 2] < np.cos(np.radians(2))
+            or not floor_z - .002 <= tip[2, 3] <= hover_z + .003):
+        raise CalibError("the fingertips have moved outside the measured touch-off path. Press Approach "
+                         "to measure the surface again.")
+    if tip[2, 3] < hover_z - .002:
+        log("returning vertically to the measured hover before restarting Auto touch")
+        rise(hover_z - tip[2, 3])
     bk.annotate("Touch-off", "lowering the fingertips until they touch")
-    hit = descend(ref["hover"] + 0.035, 0.005)
+    hit = descend(floor_z, 0.005)
     if hit is None:
         rise(ref["hover"] + 0.035)
         raise CalibError("no contact within 35 mm below the expected surface - nothing was changed. "
                          "Check the camera calibration (step 4) or use the manual jog.")
     rise(0.003)
-    hit2 = descend(0.007, 0.001)                             # the slow second touch is the measurement
+    hit2 = descend(max(floor_z, ex.world.fk(ex.q())[2, 3] - .007), .001)
     if hit2 is None:
         rise(0.05)
         raise CalibError("the first contact was not confirmed by the slow second touch (force noise, or something "

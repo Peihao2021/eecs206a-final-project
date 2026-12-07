@@ -760,8 +760,8 @@ function renderStatus(st) {
       : 'not answered yet';
   }
   $('#forceNote').textContent = st.connected && !st.force
-    ? 'No wrist force signal found (/force_torque_sensor_broadcaster/wrench) — use the manual steps below.'
-    : '② lowers the closed fingertips at 5 mm/s until the wrist force sensor feels the table.';
+    ? `Waiting for wrist force on ${b.wrench_topic || '/force_torque_sensor_broadcaster/wrench'}. Auto touch needs current readings.`
+    : 'Auto touch measures the table, approaches it and checks contact twice using wrist force.';
   tick('work', done.workspace ? 'ok' : done.table ? 'warn' : '');
   const pill = $('#gripState');
   const gripKnown = typeof st.gripper_closed === 'boolean';
@@ -790,7 +790,7 @@ function renderStatus(st) {
     $('#calibInfo').innerHTML = txt;
   }
   if (info.touch && done.touch) $('#touchInfo').textContent = `gripper length flange → fingertip: ${info.touch.gripper_length_mm.toFixed(1)} mm (${info.touch.how || 'manual'})`;
-  else if (done.handeye) $('#touchInfo').textContent = st.touch_ready ? 'surface measured — now ② Auto touch (or jog + Set)' : 'to do (needed after every camera calibration)';
+  else if (done.handeye) $('#touchInfo').textContent = st.touch_ready ? 'Surface measured. Press Auto touch to check contact.' : 'Press Auto touch to calibrate the fingertips.';
   const ws = st.workspace;
   for (const opt of [$('#realVerify'), $('#simVerify')]) {
     if (ws?.corner_marker) opt.checked = true;
