@@ -42,6 +42,32 @@ def exercise(name, design, cfg, poses, kinds, prepare=None):
 
 def main():
     cfg = Config.load(calib=None, overrides={"block_set": "mixed", "motion": {"step_retries": 1}})
+    # Two upright sources near the lab arm's outer reach. The far one can
+    # turn into the flat base. Keep the near one for a top-down pick of the post.
+    outer = cfg.copy({
+        "robot": {"seed_q": [271, -115.5, -81, -74.3, 90.7, -179.6]},
+        "gripper": {"tcp_z_trim": .022, "closing_axis_deg": 90},
+        "camera": {"mount": {"xyz": [-.028, .134, .021]}},
+        "workspace": {"table_z": -.215, "build": {"center": [-.017, .846], "yaw_deg": -179},
+                      "supply": {"center": [.329, .794], "yaw_deg": -180}},
+    })
+    stack = structure.make([("flat", 0, 0, 0), ("upright", 90, 0, 0)], outer, kinds=["thick"] * 2)
+    near, far = (.375, .719), (.354, .889)
+    stock = [geometry.block_pose("upright", 1.58, p, outer.table_z, outer.dims_for("thick")) for p in (near, far)]
+    closes = []
+
+    def record_closes(sim, ex):
+        toggle = sim.set_gripper
+        def set_gripper(closed):
+            if closed:
+                closes.append(ex.world.fk(sim.get_q())[:2, 3].copy())
+            toggle(closed)
+        sim.set_gripper = set_gripper
+
+    rep, errors = exercise("reserve the last top-down pick", stack, outer, stock, ["thick"] * 2, record_closes)
+    assert rep.ok and all(e["ok"] for e in errors), (rep.error, errors)
+    assert len(closes) == 2 and np.all(np.linalg.norm(closes - np.array([far, near]), axis=1) < .010), closes
+
     floor = structure.make([("upright", 90, -50, 0), ("side", 0, 50, 0)], cfg, kinds=["thin", "thick"])
     # Correct reuse requires distinguishing 50 mm-high uprights by their 10 vs 20 mm footprint.
     targets = assembly.target_poses(floor, cfg)

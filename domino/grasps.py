@@ -14,10 +14,11 @@ kinds
   flat    flat block (after a knock-down), from above, fingers across W    -> flat target
   edge    block already lying on its side, from above                      -> "side" target
   turn    pinch a shared horizontal dimension, rotate the held block       -> another resting face
+  angled_upright  pinch a standing block with a pitched wrist             -> upright target
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -96,7 +97,7 @@ def edge_grasps(cfg: Config) -> list[Grasp]:
     return out
 
 
-def turning_grasps(cfg: Config, source: str, target: str) -> list[Grasp]:
+def turning_grasps(cfg: Config, source: str, target: str, *, flat_pad_clearance: float | None = None) -> list[Grasp]:
     """Pitch a held block through 90 degrees about a horizontal closing axis.
 
     Both supported faces must clear the low corner of the angled fingertip.
@@ -111,23 +112,43 @@ def turning_grasps(cfg: Config, source: str, target: str) -> list[Grasp]:
     if dims[close] + 0.004 > cfg["gripper"]["open_width"]:
         return []
     pad_half = cfg["gripper"]["finger_width"] / 2
-    out = []
+    centred, out = [], []
     basis = np.eye(3)
     for low_tilt in (18, 28, 10, 38):
         beta = np.radians(90 - low_tilt if source == "upright" else low_tilt)
-        for upright_height in (0.027, 0.034):
-            hs = upright_height if source == "upright" else pad_half * np.sin(beta) + 0.0027
-            ht = upright_height if target == "upright" else pad_half * np.cos(beta) + 0.0027
+        contacts = [(h if source == "upright" else pad_half * np.sin(beta) + 0.0027,
+                     h if target == "upright" else pad_half * np.cos(beta) + 0.0027, out)
+                    for h in (0.027, 0.034)]
+        if (source, target) == ("upright", "flat") and flat_pad_clearance is not None:
+            ht = pad_half * np.cos(beta) + flat_pad_clearance
+            # The fingers extend BEHIND the tip. Centre the portion of parallel
+            # pad inside the post over its mass to limit pitch slip during the turn.
+            engaged = min(cfg["gripper"]["finger_flat"], (dims[t] - ht) / np.sin(beta))
+            if engaged >= cfg["gripper"]["finger_thickness"]:
+                hs = dims[s] / 2 - engaged * np.cos(beta) / 2
+                contacts.append((hs, ht, centred))
+        for hs, ht, options in contacts:
             for sign_s in (1, -1):
                 for sign_t in (1, -1):
                     up_s, up_t = sign_s * basis[s], sign_t * basis[t]
                     tip = (hs - dims[s] / 2) * up_s + (ht - dims[t] / 2) * up_t
                     approach = -np.cos(beta) * up_s - np.sin(beta) * up_t
                     for sign in (1, -1):
-                        out.append(Grasp("turn", _frame(approach, sign * basis[close], tip),
-                                         width=dims[close], tilt=np.pi / 2 - beta,
-                                         params={"source": source, "target": target, "pick_tilt": beta}))
-    return out
+                        options.append(Grasp("turn", _frame(approach, sign * basis[close], tip),
+                                             width=dims[close], tilt=np.pi / 2 - beta,
+                                             params={"source": source, "target": target, "pick_tilt": beta}))
+    return centred + out
+
+
+def angled_upright_grasps(cfg: Config) -> list[Grasp]:
+    """Pinch the sides of a standing block with a pitched wrist and deliver it still standing.
+
+    Use the same fingertip heights, jaw axes and contact points as the two
+    upright turning grasps. Retain the pick pitch when placing on the short end.
+    """
+    return [replace(gr, kind="angled_upright", tilt=gr.params["pick_tilt"],
+                    params={**gr.params, "target": "upright"})
+            for face in ("flat", "side") for gr in turning_grasps(cfg, "upright", face)]
 
 
 def side_grasps(cfg: Config, tilt_deg: float, height: float, insert: float | None = None) -> list[Grasp]:
@@ -200,6 +221,6 @@ def pick_ok(T_block: np.ndarray, grasp: Grasp) -> bool:
     tol = 0.06                              # the table (hence the block) may be tilted by a degree or two
     if grasp.kind == "side":
         return abs(-T[2, 2] - np.sin(grasp.tilt)) < tol and abs(T[2, 1]) < tol     # tilted approach, level jaws
-    if grasp.kind == "turn":
+    if grasp.kind in ("turn", "angled_upright"):
         return abs(-T[2, 2] - np.cos(grasp.params["pick_tilt"])) < tol and abs(T[2, 1]) < tol
     return -T[2, 2] > 1 - tol ** 2 / 2

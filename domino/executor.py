@@ -59,7 +59,8 @@ class _stage:
         return self
 
     def __exit__(self, et, ev, tb):
-        if et is P.PlanError and not str(ev).startswith(tuple(f"{n}: " for n in ("reach", "pick", "lift", "carry", "place", "retreat", "push"))):
+        phases = ("reach", "pick", "pre-grasp approach", "lift", "carry", "place", "retreat", "push")
+        if et is P.PlanError and not str(ev).startswith(tuple(f"{n}: " for n in phases)):
             raise P.PlanError(f"{self.name}: {ev}") from None
         return False
 
@@ -328,7 +329,8 @@ class Executor:
         """Closest collision-free IK solution; raises PlanError with the reason."""
         sols = self.world.ik(T, seed=seed)
         if not sols:
-            raise P.PlanError("pose out of reach")
+            x, y, z = T[:3, 3]
+            raise P.PlanError(f"pose out of reach at tool XYZ ({x:.3f}, {y:.3f}, {z:.3f}) m for this wrist orientation")
         why = None
         for q in sols:
             why = self.world.violation(q, **kw)
@@ -752,7 +754,11 @@ class Executor:
                 if sb.used or sb.idx in tried_slots or (sb.kind, sb.orient) != alternative:
                     continue
                 q0 = self.q()
-                for gr in G.grasps_for_target(self.cfg.for_kind(kind), orient, orient):
+                material = self.cfg.for_kind(kind)
+                grasps = G.grasps_for_target(material, orient, orient)
+                if orient == "upright":
+                    grasps.extend(G.angled_upright_grasps(material))
+                for gr in grasps:
                     if G.pick_ok(sb.T, gr):
                         try:
                             self._supply_pick_ik(sb, gr, q0, 0.0015)
@@ -1267,13 +1273,15 @@ class Executor:
                            soft=("table",) + source_supports, soft_clearance=0.0008)
         # --- approach
         T_pre = T_pick.copy()
-        if grasp.kind == "side" or (grasp.kind == "turn" and grasp.params["pick_tilt"] > np.radians(45)):
+        angled = grasp.kind in ("turn", "angled_upright")
+        if grasp.kind == "side" or (angled and grasp.params["pick_tilt"] > np.radians(45)):
             T_pre[:3, 3] -= T_pick[:3, 2] * 0.09
         else:
             top = sb.T[2, 3] + (np.abs(sb.T[:3, :3]) @ (dims / 2))[2]
             T_pre[2, 3] = top + mo["pregrasp_up"]
         with _stage("pick"):
             q_grasp = self._ik_free(T_pick, q0, **kw_pick)
+        with _stage("pre-grasp approach"):
             # free-space move: keep clear of everything, the target block included (it is only
             # approached by the straight-line move that follows)
             path, q_pre = self._transit(q0, T_pre, q_grasp, opening=self.open_w)
@@ -1423,7 +1431,7 @@ class Executor:
         axial_exit = rise / max(-T_place[2, 2], 0.5)
         # The open jaws are clear of the part after one fingertip length. For an
         # almost horizontal wrist, continuing axially can run out of workspace.
-        T_out[:3, 3] -= T_place[:3, 2] * (min(axial_exit, 0.047) if grasp.kind == "turn" else axial_exit)
+        T_out[:3, 3] -= T_place[:3, 2] * (min(axial_exit, 0.047) if angled else axial_exit)
         kw_out = dict(opening=self.open_w, ignore=(i,), soft=supports + (("table",) if on_table else ()),
                       soft_clearance=0.0008, finger_clearance=pfc, clearance=0.003)
         acts.append(Action("grip", closed=False, z_ref=float(T_place[2, 3]), grip_width=grasp.width, release_site=release_site,
@@ -1433,10 +1441,10 @@ class Executor:
                 collision = w.violation(q, **dict(kw_out, opening=gap))
                 if collision:
                     raise P.PlanError(f"opening the fingers: {collision}")
-            if grasp.kind == "turn":
+            if angled:
                 kw_out["ignore"] = ()  # protect the freshly released block on the angled exit
             path = P.plan_cartesian(w, q, T_out, **kw_out)
-            if grasp.kind == "turn" and T_out[2, 3] < T_place[2, 3] + rise:
+            if angled and T_out[2, 3] < T_place[2, 3] + rise:
                 T_up = T_out.copy()
                 T_up[2, 3] = T_place[2, 3] + rise
                 path += P.plan_cartesian(w, path[-1], T_up, **kw_out)[1:]
@@ -1480,16 +1488,38 @@ class Executor:
         d = [np.linalg.norm(o.T[:2, 3] - sb.T[:2, 3]) for o in self.supply if o is not sb and not o.used]
         return min(d) if d else 1.0
 
-    def _place_options(self, step: A.Step, supply_orient: str | None = None) -> list[tuple[G.Grasp, np.ndarray, float]]:
+    def _reserved_top_stock(self, step: A.Step, source: str, candidates: list[SupplyBlock]) -> set[int]:
+        """Prefer to turn other stock when a later upright placement may need the last top-down pick."""
+        needed = self._future_orients[step.kind, "upright"]
+        if source != "upright" or step.orient == "upright" or not needed or len(candidates) < 2:
+            return set()
+        top_grasps = G.grasps_for_target(self.cfg.for_kind(step.kind), "upright")
+        reachable = set()
+        for sb in candidates:
+            if any(G.pick_ok(sb.T, gr) and self.world.ik(sb.T @ gr.T_block_tcp) for gr in top_grasps):
+                reachable.add(sb.idx)
+                if len(reachable) > needed:
+                    return set()
+        return reachable
+
+    def _place_options(self, step: A.Step, supply_orient: str | None = None, *,
+                       angled_upright: bool = False) -> list[tuple[G.Grasp, np.ndarray, float]]:
         """(grasp, place pose raised by the release height, finger clearance class) candidates."""
         out = []
         choices = step.options
-        if step.orient == "side" and supply_orient == "side":
+        if angled_upright:
+            choices = [(gr, T, 0.003) for gr in G.angled_upright_grasps(self.cfg.for_kind(step.kind))
+                       for T in G.place_poses(step.T_target, gr)]
+        elif step.orient == "side" and supply_orient == "side":
             # Re-grasp a side block from above (a side grasp of an upright block cannot lift it).
             choices = [(gr, T, 0.003) for gr in G.edge_grasps(self.cfg.for_kind(step.kind))
                        for T in G.place_poses(step.T_target, gr)]
         elif supply_orient is not None and supply_orient != step.orient and (supply_orient, step.orient) != ("upright", "side"):
-            choices = [(gr, T, 0.003) for gr in G.turning_grasps(self.cfg.for_kind(step.kind), supply_orient, step.orient)
+            # On a stack the low pad corner must also clear the wrist's support
+            # search. Keep the original contact options if a centred grip won't fit.
+            pad_clearance = self.mo["place_search"] + 0.0008 if step.supports and self._guard() else 0.0027
+            choices = [(gr, T, 0.003) for gr in G.turning_grasps(self.cfg.for_kind(step.kind), supply_orient,
+                                                                  step.orient, flat_pad_clearance=pad_clearance)
                        for T in G.place_poses(step.T_target, gr)]
         # A low flat pinch can run the fingertips into a bearing before the held
         # beam builds enough wrist force. Move both rigid grasp transforms up
@@ -1516,7 +1546,7 @@ class Executor:
         # against the built structure once before searching every supply block and IK branch.
         slots = list(self.slot_of.values())
         uncertain = any(self.world.block_kinds[i] is None for i in slots)
-        has_turn = any(gr.kind == "turn" for gr, _, _ in out)
+        has_turn = any(gr.kind in ("turn", "angled_upright") for gr, _, _ in out)
         if slots and (uncertain or has_turn) and not any(key[0] == step.block for key in self.release_bias):
             self.gw.set_blocks([self.world.block_T[i] for i in slots],
                                dims=[self.world.block_dims(i) for i in slots])
@@ -1527,7 +1557,7 @@ class Executor:
                                                   self.touch_shift(step), self._guard(), step.block)
             def viable(option):
                 gr, destination, _ = option
-                if not uncertain and gr.kind != "turn":
+                if not uncertain and gr.kind not in ("turn", "angled_upright"):
                     return True
                 release = destination.copy()
                 release[:3, 3] += shift
@@ -1564,12 +1594,13 @@ class Executor:
         return self._ik_free(sb.T @ gr.T_block_tcp, q0, opening=self.open_w, ignore=(sb.idx,),
                              clearance=0.003, finger_clearance=finger_clearance, soft=("table",))
 
-    def do_pick_place(self, step: A.Step, sb_filter: str, label: str, source_slot: int | None = None) -> SupplyBlock:
+    def do_pick_place(self, step: A.Step, sb_filter: str, label: str, source_slot: int | None = None, *,
+                      angled_upright: bool = False) -> SupplyBlock:
         """Find a feasible (supply block, grasp, place pose), take a close-up look at that block, plan
         again with the refined pose and execute the whole cycle."""
         supports = tuple(self.slot_of[s] for s in step.supports)
         on_table = not step.supports
-        opts = self._place_options(step, sb_filter)
+        opts = self._place_options(step, sb_filter, angled_upright=angled_upright)
         if not opts:
             raise NoPickPlan(f"no collision-free {sb_filter} release for block {step.block}")
         disp = self.touch_shift(step)
@@ -1584,8 +1615,9 @@ class Executor:
             stray = {s.idx for s in cands if _inside(bpoly, s.T[:2, 3])}        # standing in the build area: use it first
             # Clear the more crowded upright stock first. This preserves open approaches for the
             # sideways wrist later; used/failed candidates and displaced blocks take priority.
+            reserved_top = self._reserved_top_stock(step, sb_filter, cands)
             cands.sort(key=lambda s: (s.idx not in stray, s.failed, s.idx not in self._side_ok if step.orient == "side" else self._keep(s),
-                                      not s.refined, self._isolation(s)))
+                                      s.idx in reserved_top, not s.refined, self._isolation(s)))
             q0 = self.q()
             t0 = time.time()
             look_at = None
@@ -1596,7 +1628,7 @@ class Executor:
             for self._bias_on, levels in passes:
                 for sb in cands:
                     options = opts
-                    if opts[0][0].kind == "turn" and (sb.refined or not self.refine_on):
+                    if opts[0][0].kind in ("turn", "angled_upright") and (sb.refined or not self.refine_on):
                         options = self._turn_options(sb, opts, q0)
                     for gr, T_place, fc in options:
                         if self.refine_on and not sb.refined:
@@ -1977,11 +2009,15 @@ class Executor:
         material = self.cfg.for_kind(step.kind)
         grasps = (G.grasps_for_target(material, stage_orient, source) if source == stage_orient or (source, stage_orient) == ("upright", "side")
                   else G.turning_grasps(material, source, stage_orient))
+        if source == stage_orient == "upright":
+            grasps.extend(G.angled_upright_grasps(material))
         q = self.q()
         missed = {b.idx for b in sources if not any(G.pick_ok(b.T, gr) and self.world.ik(b.T @ gr.T_block_tcp, seed=q)
                                                     for gr in grasps)}
         if len(missed) == len(sources):
-            raise NoPickPlan(f"all confirmed {source} {step.kind} stock is out of reach for the staging pick")
+            locations = ", ".join(f"#{sb.idx} ({sb.T[0, 3]:.3f}, {sb.T[1, 3]:.3f})" for sb in sources)
+            raise NoPickPlan(f"all confirmed {source} {step.kind} stock is out of reach for the staging pick. "
+                             f"Checked supply {locations} (base XY in metres).")
         last = "no observed patch with room for the gripper and block"
         knock = stage_orient == "upright" and step.orient == "flat"
         for xy, heading, dirs in self._observed_staging_sites(step.kind, knock):
@@ -2712,7 +2748,14 @@ class Executor:
         for _, source, staged_move in sorted(choices):
             try:
                 if not staged_move:
-                    return self.do_pick_place(step, source, f"{source} to {step.orient}")
+                    try:
+                        return self.do_pick_place(step, source, f"{source} to {step.orient}")
+                    except NoPickPlan:
+                        if source != "upright" or step.orient != "upright":
+                            raise
+                    # All ordinary top picks failed. Keep the block standing with
+                    # a side contact if both the approach and the release are reachable.
+                    return self.do_pick_place(step, source, "angled upright pick", angled_upright=True)
                 if source == "upright" and step.orient == "flat":
                     return self.do_flat(step)
                 # Flat and side cannot be rotated into each other within the jaw stroke.

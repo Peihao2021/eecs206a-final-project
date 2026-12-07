@@ -477,6 +477,7 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
 
     dets: list[Detection] = []
     rejected: list[dict] = []
+    merged_components = []
     rims: list[float] = []
     taken = np.zeros((H, W), np.uint8)
     yy, xx = np.mgrid[0:H, 0:W]
@@ -552,7 +553,7 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                         or x_ <= 0 or y_ <= 0 or x_ + w_ >= W or y_ + h_ >= H):
                     why, warn = "cut off", f"a block at ({c0[0]:.3f}, {c0[1]:.3f}) is only partly visible - it is ignored"
                 elif le < 0.55 * long_e or se < 0.45 * short_e or area < pc["min_fill"] * A_exp:
-                    why = "too small"
+                    why = "depth patch too small"
                 elif area * cell**2 / max(le * se, 1e-9) < 0.55:               # a block top is a filled rectangle
                     why = "not solid"
                 else:
@@ -632,6 +633,10 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                         matches.clear()
                         break
             if not matches:
+                if first[1] == "merged" and (colour_edges or stock_overview):
+                    # A colour face can identify one member, but cannot resolve a
+                    # shared depth outline when the gap between two blocks is blind.
+                    merged_components.append((hh, le, area * cell**2, x_, y_, sub))
                 rejected.append({"orient": first[0], "x": float(c0[0]), "y": float(c0[1]), "yaw": float(yaw0),
                                  "height": hh, "size_mm": [round(le * 1000, 1), round(se * 1000, 1)], "why": first[1],
                                  "reobserve": bool(alternatives), "candidates": alternatives})
@@ -663,6 +668,16 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
             faces = [face for face in faces if np.linalg.norm(face.xy - target[2]) < .030]
         confirmed = []
         for face in faces:
+            # Only veto a face whose centre lies on the very same foreground
+            # component, too large for a single face even with stereo bleed.
+            # Comparing its longest span with the diagonal also covers noisy PCA headings.
+            fx, fy = np.floor((face.xy - [x0, y0]) / cell).astype(int)
+            largest = np.array(footprints[(face.kind, face.orient)]) + 2 * max_rim + 2 * cell
+            if any(abs(level - face.height) <= pc["h_tol"]
+                   and (length > np.linalg.norm(largest) or area > np.prod(largest))
+                   and 0 <= fy - y < blob.shape[0] and 0 <= fx - x < blob.shape[1] and blob[fy - y, fx - x]
+                   for level, length, area, x, y, blob in merged_components):
+                continue
             near = [d for d in dets if np.linalg.norm(d.xy - face.xy) < .015]
             if len(near) > 1:
                 continue
@@ -697,8 +712,11 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
         if 0 <= px[0] < debug.shape[1] and 0 <= px[1] < debug.shape[0]:
             p_ = (int(px[0]), int(px[1]))
             cv2.drawMarker(debug, p_, (255, 220, 0), cv2.MARKER_TILTED_CROSS, 12, 2, cv2.LINE_AA)
-            cv2.putText(debug, r["why"], (p_[0] + 8, p_[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
-            cv2.putText(debug, r["why"], (p_[0] + 8, p_[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 220, 0), 1, cv2.LINE_AA)
+            label = r["why"]
+            if label == "depth patch too small":
+                label = f"small depth patch {r['size_mm'][0]:.0f} x {r['size_mm'][1]:.0f} mm"
+            cv2.putText(debug, label, (p_[0] + 8, p_[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(debug, label, (p_[0] + 8, p_[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 220, 0), 1, cv2.LINE_AA)
     return dets, debug, table, info
 
 

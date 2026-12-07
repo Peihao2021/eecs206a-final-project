@@ -71,6 +71,14 @@ def classify(cfg, cam, plane):
     merged = render(cfg, cam, plane, [([0.5, 0], 0, 0.05, 0.050, 0.020)])
     dets, _, _, info = pc.detect_blocks(merged, cam, cfg, roi=roi)
     assert not dets and info["rejected"] and not any(r["reobserve"] for r in info["rejected"]), info
+    # The Baymax overview showed a roughly 12 x 9 mm patch at upright height.
+    # With no colour boundary to recover the rest of the top, keep it as an obstacle.
+    fragment = render(cfg, cam, plane, [([0.5, 0], 0, 0.05, 0.012, 0.010)])
+    dets, _, _, info = pc.detect_blocks(fragment, cam, cfg, roi=roi, stock_overview=True)
+    assert not dets and len(info["rejected"]) == 1, info
+    patch = info["rejected"][0]
+    assert patch["why"] == "depth patch too small" and not patch["reobserve"], patch
+    np.testing.assert_allclose(patch["size_mm"], [12, 10], atol=2)
 
 
 def verify(cfg, cam, plane):

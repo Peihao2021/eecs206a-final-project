@@ -7,10 +7,11 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from domino import assembly, geometry as g, simsetup, structure
+from domino import assembly, geometry as g, grasps, simsetup, structure
 from domino.backends.sim import SimRobot
 from domino.config import Config
 from domino.executor import Executor
+from domino.perception import Plane
 
 
 ORIENTS = ("upright", "side", "flat")
@@ -107,6 +108,71 @@ def blocked_turn(cfg):
         sim.close()
 
 
+def far_upright(cfg, verbose):
+    # One measured gray post at the far side of the Baymax supply tray. Keep the
+    # field joint window, hand-eye mount and tool length; the top pinch has no IK.
+    cfg = cfg.copy({
+        "workspace": {"table_z": -.2126, "supply": {"center": [.329, .794], "yaw_deg": -180},
+                      "build": {"center": [-.017, .846], "yaw_deg": -179}},
+        "robot": {"seed_q": [271.073, -115.499, -80.983, -74.332, 90.728, -179.574]},
+        "camera": {"width": 1280, "height": 720, "fx": 923.54, "fy": 923.88, "cx": 634.35, "cy": 366.29,
+                   "mount": {"xyz": [-.02824, .13369, .02073], "rpy": [-.00308, -.00695, -.00715]}},
+        "gripper": {"closing_axis_deg": 90, "tcp_z_trim": .02209},
+        "motion": {"guarded_place": True},
+    })
+    plane = Plane(np.array([.00540, .03101, .99950]), .18831)
+    material = cfg.for_kind("thick")
+    xy, heading = [.35345, .88842], np.radians(106.3)
+    src = g.block_pose_on(plane.frame(xy, heading), "upright", material.dims)
+    design = structure.make([("upright", 0, 0, 0)], cfg, kinds=["thick"])
+    sim = SimRobot(cfg, [src], block_kinds=["thick"], table_plane=plane)
+    try:
+        logs = []
+        ex = Executor(cfg, sim, log=logs.append, verify=True)
+        top = grasps.grasps_for_target(material, "upright")
+        assert not any(ex.world.ik(src @ gr.T_block_tcp) for gr in top if grasps.pick_ok(src, gr))
+        ex.set_speed(.30)
+        report = ex.run(design)
+        sim.wait(.5)
+        truth = assembly.target_poses(design, cfg, simsetup.true_build_frame(cfg, plane))
+        errors = simsetup.placement_errors(truth, sim.block_poses())
+        if verbose:
+            print("\n".join(logs))
+        assert report.ok and errors[0]["ok"] and any("'angled_upright'" in line for line in logs), (report.error, logs, errors)
+        # Moving the same post beyond even the pitched IK envelope must still be rejected.
+        far = g.block_pose_on(plane.frame([.55, 1.04], heading), "upright", material.dims)
+        assert not any(ex.world.ik(far @ gr.T_block_tcp) for gr in grasps.angled_upright_grasps(material)
+                       if grasps.pick_ok(far, gr))
+        print(f"Far upright stock placed with a pitched wrist, {errors[0]['pos_mm']:.2f} mm centre error.", flush=True)
+    finally:
+        sim.close()
+
+    # The same tray with six measured upright posts. A high pinch on the first
+    # thick turnover lets it pivot in the jaws and hit the table before touch-down.
+    plane = Plane(np.array([.00470661, .03116418, .9995032]), .18845611)
+    stock = [("thick", .376655, .716809, .092531), ("thick", .375337, .799197, 1.716061),
+             ("thin", .262820, .875662, 1.756834), ("thick", .353348, .888574, 1.869896),
+             ("thin", .289663, .789580, 1.808472), ("thin", .281816, .691427, -1.616882)]
+    design = structure.make([("flat", 0, 80, 20), ("upright", 0, 70, -20),
+                             ("flat", 90, 80, 20), ("upright", 90, 82.5, 7.5),
+                             ("flat", 0, -20, 0), ("upright", 90, -20, 0)], cfg,
+                            kinds=["thick", "thin", "thick", "thick", "thin", "thin"])
+    poses = [g.block_pose_on(plane.frame([x, y], angle), "upright", cfg.dims_for(kind)) for kind, x, y, angle in stock]
+    kinds = [r[0] for r in stock]
+    sim = SimRobot(cfg, poses, block_kinds=kinds, table_plane=plane)
+    try:
+        ex = Executor(cfg, sim, log=print if verbose else lambda _: None, verify=True)
+        ex.set_speed(.30)
+        report = ex.run(design)
+        sim.wait(.6)
+        truth = assembly.target_poses(design, cfg, simsetup.true_build_frame(cfg, plane))
+        errors = simsetup.placement_errors(truth, sim.block_poses(), [b.kind for b in design.blocks], kinds)
+        assert report.ok and all(e["ok"] for e in errors), (report.error, errors)
+        print(f"Six upright field poses, guarded turnovers on table and stack: {max(e['pos_mm'] for e in errors):.2f} mm worst.")
+    finally:
+        sim.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--kind", choices=("thin", "thick"))
@@ -115,9 +181,13 @@ def main():
     ap.add_argument("--seed", type=int, default=13)
     ap.add_argument("--mixed-only", action="store_true")
     ap.add_argument("--crowded-only", action="store_true")
+    ap.add_argument("--reach-only", action="store_true")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
     cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    if args.reach_only:
+        far_upright(cfg, args.verbose)
+        return
     if args.crowded_only:
         blocked_turn(cfg)
         crowded(cfg, args.seed, args.verbose)
@@ -146,6 +216,7 @@ def main():
         msg, _ = run(cfg, design, poses, kinds, args.verbose)
         print(f"6 mixed arbitrary-yaw parts, 4-block structure: {msg}", flush=True)
         if not args.mixed_only:
+            far_upright(cfg, args.verbose)
             blocked_turn(cfg)
             crowded(cfg, args.seed, args.verbose)
             # Three touching supports under a pyramid must be filled from the centre

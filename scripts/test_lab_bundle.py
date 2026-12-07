@@ -15,7 +15,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fastapi import HTTPException
-from domino import config, recorder, server
+from domino import config, perception, recorder, server, simsetup, structure
 
 
 class LabBundleTest(unittest.TestCase):
@@ -150,6 +150,32 @@ class LabBundleTest(unittest.TestCase):
         files, _, _ = self.entries(server.api_real_bundle({"scope": "latest_job"}))
         self.assertIn(f"jobs/{job.id}/result.json", files)
         self.assertEqual(list(self.runs.glob("*.part")), [])
+
+    def test_latest_twin_contains_its_exact_input(self):
+        self.app.rec = recorder.Recorder()
+        source = self.new_job("previous real scan")
+        cfg = self.app.cfg
+        design = structure.make([("flat", 0, 0, 0)], cfg)
+        plane = perception.Plane.level(cfg.table_z)
+        kinds = [cfg.default_kind] * 2
+        poses = [T.tolist() for T in simsetup.random_supply(cfg, 2, 7, kinds=kinds, plane=plane)]
+        self.app.scan = {"job": source.id, "poses": poses, "kinds": kinds, "plane": plane}
+        # Even a failure before the first rendered view needs the input to replay it.
+        with patch.object(server, "RUNS_DIR", self.runs), patch.object(server.S, "gl_available", return_value=False):
+            server.api_sim_start({"source": "scan", "structure": design.to_json(), "speed": .3,
+                                  "verify": False, "guard": True, "record_video": False})
+            sim = self.app.jobs.current
+            sim.thread.join(4)
+        files, rows, _ = self.entries(server.api_real_bundle({"scope": "latest_job"}))
+        twin, = (r for r in rows if r["kind"] == "twin_input")
+        self.assertEqual((twin["job"], twin["source_scan_job"]), (sim.id, source.id))
+        self.assertEqual((twin["poses"], twin["kinds"]), (poses, kinds))
+        self.assertEqual(twin["plane"], {"n": plane.n.tolist(), "d": plane.d})
+        self.assertEqual(twin["build_frame"], simsetup.true_build_frame(cfg, plane).tolist())
+        self.assertEqual((twin["speed"], twin["guarded"], twin["verify"], twin["marker_visible"]),
+                         (.3, True, False, False))
+        self.assertIn(f"jobs/{sim.id}/structure.json", files)
+        self.assertFalse(any(key.startswith(f"jobs/{source.id}/") for key in files))
 
 
 if __name__ == "__main__":

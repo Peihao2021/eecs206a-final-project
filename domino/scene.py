@@ -144,11 +144,11 @@ def _camera_quat(R_opt: np.ndarray) -> np.ndarray:
 
 
 def sim_intrinsics(cfg: Config) -> tuple[np.ndarray, float]:
-    """(K, fovy_deg) of the simulated wrist camera: square pixels, centred principal point."""
-    c = cfg["camera"]
-    w, h, f = c["width"], c["height"], c["fy"]
-    K = np.array([[f, 0, (w - 1) / 2], [0, f, (h - 1) / 2], [0, 0, 1.0]])
-    return K, float(np.degrees(2 * np.arctan(h / 2 / f)))
+    """Calibrated optical intrinsics and vertical field of view of the rendered wrist camera."""
+    K = cfg.K
+    top = (K[1, 2] + 0.5) / K[1, 1]
+    bottom = (cfg["camera"]["height"] - K[1, 2] - 0.5) / K[1, 1]
+    return K, float(np.degrees(np.arctan(top) + np.arctan(bottom)))
 
 
 def make_tag_png(tag_id: int = 7, dictionary: str = "DICT_5X5_250", px: int = 600) -> Path:
@@ -228,8 +228,15 @@ def build(cfg: Config, n_blocks: int = 10, mode: str = "sim", T_flange_cam: np.n
         cam_body.gravcomp = 1.0
         cam_body.add_geom(name="camera_housing", type=G.mjGEOM_BOX, size=[0.045, 0.0125, 0.0125], pos=[0, 0, -0.014],
                           rgba=[0.75, 0.76, 0.78, 1], mass=0.07, contype=3, conaffinity=3, group=2)
-        K, fovy = sim_intrinsics(cfg)
-        cam_body.add_camera(name="wrist", pos=[0, 0, 0], quat=_camera_quat(np.eye(3)), fovy=fovy)
+        K = cfg.K
+        width, height = cfg["camera"]["width"], cfg["camera"]["height"]
+        # MuJoCo takes the principal offset from the centre of the raster, in the
+        # opposite direction to the optical image coordinates. Sensor units cancel
+        # when the focal length and the principal offset are both supplied in pixels.
+        cam_body.add_camera(name="wrist", pos=[0, 0, 0], quat=_camera_quat(np.eye(3)),
+                            resolution=[width, height], sensor_size=[width / height, 1],
+                            focal_pixel=[K[0, 0], K[1, 1]],
+                            principal_pixel=[(width - 1) / 2 - K[0, 2], (height - 1) / 2 - K[1, 2]])
         spec.add_exclude(bodyname1="wrist_camera", bodyname2="hande")
         spec.add_exclude(bodyname1="wrist_camera", bodyname2="finger_l")
         spec.add_exclude(bodyname1="wrist_camera", bodyname2="finger_r")

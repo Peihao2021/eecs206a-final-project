@@ -366,16 +366,22 @@ def api_sim_start(data: dict = Body(...)):
         else:
             supply = simsetup.random_supply(cfg, n_supply, seed, kinds=kinds, orients=orients, plane=plane)
             job.log(f"supply (seed {seed}): " + ", ".join(f"{orients.count(o)} {o}" for o in g.ORIENTS))
-        ST.sim_feed.clear()
-        if not S.gl_available():
-            job.log("no OpenGL backend: running the physics without video / simulated camera is impossible")
-            raise RuntimeError("MuJoCo could not create an offscreen OpenGL context (tried egl, glfw, osmesa)")
-        video = VideoSink(run_dir / "rollout.mp4", cfg["sim"]["video_fps"], feed=ST.sim_feed) if record_video else None
         target_frame = simsetup.true_build_frame(cfg, plane)
         corner_tag = M.tag_from_reference(reference) if reference else None
         if reference and scan and "build_frame" in scan:
             target_frame = np.array(scan["build_frame"])
             corner_tag = M.tag_from_reference(reference, build_frame=target_frame) if scan["marker_visible"] else None
+        if scan is not None and ST.rec is not None:
+            ST.rec.note("twin_input", job=job.id, source_scan_job=scan.get("job"),
+                        poses=[T.tolist() for T in supply], kinds=kinds,
+                        plane={"n": plane.n.tolist(), "d": float(plane.d)} if plane is not None else None,
+                        build_frame=target_frame.tolist(), marker_visible=corner_tag is not None,
+                        speed=speed, guarded=guard, verify=bool(data.get("verify", True)))
+        ST.sim_feed.clear()
+        if not S.gl_available():
+            job.log("no OpenGL backend: running the physics without video / simulated camera is impossible")
+            raise RuntimeError("MuJoCo could not create an offscreen OpenGL context (tried egl, glfw, osmesa)")
+        video = VideoSink(run_dir / "rollout.mp4", cfg["sim"]["video_fps"], feed=ST.sim_feed) if record_video else None
         sim = SimRobot(cfg, supply, video=video, block_kinds=kinds, table_plane=plane,
                        corner_tag=corner_tag)
         sim.stop_event = job.stop_event
@@ -1106,13 +1112,14 @@ def api_real_scan(data: dict = Body(default={})):
         ex._report_inventory(need)
         scanned = ex.supply
         ex.go_home()
-        ST.scan = {"poses": [b.T.tolist() for b in scanned], "kinds": [b.kind for b in scanned],
+        ST.scan = {"job": job.id, "poses": [b.T.tolist() for b in scanned], "kinds": [b.kind for b in scanned],
                    "build_frame": ex.T_base_build.tolist(),
                    "marker_visible": any(m["status"] in ("aligned", "corrected") for m in ex.marker_checks),
                    "detections": [d.to_json() for d in dets], "inventory": ex.inventory,
                    "unconfirmed_existing": dict(ex.unconfirmed_existing), "plane": ex.table, "time": time.time()}
         if ST.rec is not None:
-            ST.rec.note("scan", speed=speed, detections=ST.scan["detections"], table={"n": ex.table.n.tolist(), "d": float(ex.table.d)})
+            ST.rec.note("scan", job=job.id, speed=speed, detections=ST.scan["detections"],
+                        table={"n": ex.table.n.tolist(), "d": float(ex.table.d)})
         job.result = {"ok": True, "speed": speed, "count": len(dets), "upright": sum(d.orient == "upright" for d in dets),
                       "inventory": ex.inventory, "unconfirmed_existing": dict(ex.unconfirmed_existing)}
 
