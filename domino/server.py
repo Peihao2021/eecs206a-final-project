@@ -1069,15 +1069,18 @@ def main():
     import uvicorn
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--port", type=int, default=0)
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args()
-    url = f"http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:{args.port}"
+    config = uvicorn.Config(app, host=args.host, port=args.port, log_level="warning")
+    sock = config.bind_socket()
+    port = sock.getsockname()[1]
+    url = f"http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:{port}"
     print(f"\n  Domino assembly UI:  {url}\n  OpenGL backend: {os.environ.get('MUJOCO_GL')}   ROS 2: "
           f"{'found' if ros_available() else 'not found (simulation only)'}   robot: {robot_name()}\n", flush=True)
     if not args.no_browser:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    uvicorn.Server(config).run(sockets=[sock])
 
 
 if __name__ == "__main__":
