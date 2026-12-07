@@ -58,7 +58,8 @@ def main():
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
     cfg = Config.load(calib=None, overrides={"block_set": "mixed", "motion": {"guarded_place": args.guarded}})
-    cases = args.mass_g or [(11, 22), (16.5, 33), (22, 44), (22, 33), (16.5, 44)]
+    configured_masses = tuple(1000 * cfg.block_spec(kind)["mass"] for kind in ("thin", "thick"))
+    cases = args.mass_g or [configured_masses, (16.5, 33), (22, 44), (22, 33), (16.5, 44)]
     if not all(np.isfinite(g) and g > 0 for pair in cases for g in pair):
         parser.error("each block mass must be finite and positive")
     print("Controller masses " + ", ".join(f"{k} {1000 * cfg.block_spec(k)['mass']:g} g"

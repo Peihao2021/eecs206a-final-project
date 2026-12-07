@@ -99,7 +99,7 @@ def _clock(ex):
     return float(ex.bk.d.time) if ex.bk.name == "sim" else time.time()
 
 
-def _measure(frame, Tbc, marker_id, now, after, size_mm=DEFAULT_SIZE_MM):
+def _measure(frame, Tbc, marker_id, now, after, size_mm=DEFAULT_SIZE_MM, *, framing=None):
     if not np.isfinite(frame.stamp) or frame.stamp <= after or not 0 <= now - frame.stamp <= 3.0:
         raise C.CalibError("no fresh, distinct RGB-D frame")
     if not np.isfinite(Tbc).all() or not np.isfinite(frame.K).all() or np.min(frame.K.diagonal()[:2]) <= 0:
@@ -116,6 +116,9 @@ def _measure(frame, Tbc, marker_id, now, after, size_mm=DEFAULT_SIZE_MM):
     # Decode the ID over the full image. The plane, size and neighbouring table
     # checks only sample the square and a narrow ring of pixels around it.
     pixel_side = np.mean(np.linalg.norm(np.roll(uv, -1, axis=0) - uv, axis=1))
+    if framing is not None:
+        edge_margin = min(uv[:, 0].min(), w - 1 - uv[:, 0].max(), uv[:, 1].min(), h - 1 - uv[:, 1].max())
+        framing["edge_margin_sides"] = float(edge_margin / pixel_side)
     radius = int(round(pixel_side * 0.24))
     x0, y0 = np.maximum(0, np.floor(uv.min(axis=0)).astype(int) - radius - 1)
     # Even offsets preserve round-to-even for corners that lie on half pixels.
@@ -143,13 +146,26 @@ def _measure(frame, Tbc, marker_id, now, after, size_mm=DEFAULT_SIZE_MM):
     ring = cv2.dilate(mask, np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)) > 0
     ring &= cv2.dilate(mask, np.ones((7, 7), np.uint8)) == 0
     around, _ = pc.deproject(np.where(ring, depth, 0), K)
-    if len(around) < 100 or (np.abs((around - pts.mean(0)) @ normal) < 0.0025).mean() < 0.55:
+    coplanar = np.abs((around - pts.mean(0)) @ normal) < 0.0025
+    if len(around) < 100 or coplanar.mean() < 0.55:
         raise C.CalibError("corner marker is not flush with the surrounding tabletop")
+    if (Tbc[:3, :3] @ normal)[2] < np.cos(np.radians(8)):
+        raise C.CalibError("corner marker is not flat on the work surface")
     sides = np.linalg.norm(pts - np.roll(pts, -1, axis=0), axis=1) * 1000
     if np.max(np.abs(sides - size_mm)) > 2.0 or abs(sides.mean() - size_mm) > 1.5:
         measured = ", ".join(f"{v:.2f}" for v in sides)
         raise C.CalibError(f"corner marker expected {size_mm:g} mm, observed sides [{measured}] mm "
                            f"(mean {sides.mean():.2f} mm). Check the black square side and re-register.")
+    # Small errors in a normal fitted on a 47 mm square can move the predicted
+    # plate centre by millimetres. Extend its normal fit to validated coplanar
+    # neighbours, while keeping the plane height anchored to the print itself.
+    support = np.concatenate([P[residual < .0025], around[coplanar]])
+    centred = support - support.mean(axis=0)
+    surface_normal = np.linalg.eigh(centred.T @ centred)[1][:, 0]
+    if abs(surface_normal @ normal) < np.cos(np.radians(1.5)):
+        raise C.CalibError("corner marker and adjacent tabletop disagree in slope")
+    rays = pts / pts[:, 2, None]
+    pts = rays * (np.median(P @ surface_normal) / (rays @ surface_normal))[:, None]
     # The decoded ArUco corners run top-left, top-right, bottom-right,
     # bottom-left. Printed +x is rightwards and +y towards the top edge.
     corners = pts @ Tbc[:3, :3].T + Tbc[:3, 3]
@@ -281,25 +297,43 @@ def check(ex, reference, *, frozen_frame=None, view=None):
     marker_id = reference["marker_id"]
     after = getattr(ex, "_corner_marker_last_stamp", 0.0)
     first = None
+    framing = {}
     if view is not None:
         try:
-            first = _measure(view[0], view[1], marker_id, _clock(ex), after, size_mm)
+            first = _measure(view[0], view[1], marker_id, _clock(ex), after, size_mm, framing=framing)
         except C.CalibError:
             pass
+    overview_delta = (_difference(first[0] @ tag_to_build, target, size)
+                      if first is not None and not frozen and framing["edge_margin_sides"] < 0.5 else None)
+    peripheral = overview_delta is not None and not _quiet(overview_delta)
+    if peripheral:
+        # A quiet overview needs no movement. A marginal overview can flag drift
+        # but cannot vote for a coordinate change: check a centered registration
+        # heading, and require another centered heading before any correction.
+        after = first[1]
+        overview_heading = first[2]
+        yaw = overview_heading + np.pi / 3
+        result.update(views=1, stamp=after, overview_edge_margin_sides=framing["edge_margin_sides"],
+                      overview_difference=overview_delta)
+        ex._corner_marker_last_stamp = after
+        ex.log("corner marker is near the edge of the build overview; centering it for a metric check")
+        first = None
     first_from_overview = first is not None
     try:
         if first is None:
             first = _look(ex, spot, yaw, marker_id, after, size_mm)
         ex._corner_marker_last_stamp = first[1]
         delta = _difference(first[0] @ tag_to_build, target, size)
-        result.update(delta, stamp=first[1], views=1)
+        result.update(delta, stamp=first[1], views=result["views"] + 1)
         if _quiet(delta):
             return {**result, "status": "aligned", "T_base_build": aligned_frame.tolist(), "message": "corner marker agrees with the build frame"}
-        second = _look(ex, spot, first[2] + np.pi / 3, marker_id, first[1], size_mm)
+        second = _look(ex, spot, overview_heading if peripheral else first[2] + np.pi / 3,
+                       marker_id, first[1], size_mm)
         ex._corner_marker_last_stamp = second[1]
-        result.update(stamp=second[1], views=2)
+        result.update(stamp=second[1], views=result["views"] + 1)
         try:
-            tag = _pair(first, second, size, tag_to_build, result["pair_checks"])
+            tag = _pair(first, second, size, tag_to_build, result["pair_checks"],
+                        views=(result["views"] - 1, result["views"]))
         except C.CalibError as exc:
             if frozen or not first_from_overview:
                 return {**result, "status": "unsafe", "message": str(exc)}

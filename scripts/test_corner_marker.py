@@ -209,7 +209,7 @@ def check_heading_disagreement(cfg):
                  "build_size_m": cfg["workspace"]["build"]["size"], "T_base_build": plate.tolist(),
                  "T_base_tag": tag.tolist()}
 
-    def run(overview_dx, second_dx, third_dx=None, *, drift=0., frozen=False, stale=False):
+    def run(overview_dx, second_dx, third_dx=None, *, drift=0., frozen=False, stale=False, edge=False):
         # Values describe displacement in robot X of the reported camera pose.
         # RGB and depth still come from the real camera pose and physical square.
         physical = tag.copy()
@@ -235,7 +235,13 @@ def check_heading_disagreement(cfg):
             return view(yaw, bias, [0., 0., height])
 
         ex.look = look
-        overview = view(.15, overview_dx, [.04, -.02, .44])
+        offset = [.04, -.02, .44]
+        if edge:
+            # Project the tag just over half a side from the top border, modelling
+            # the 13:57 and 14:08 scan overviews without retaining any lab imagery.
+            ray = np.array([0., .95 * .05 - cfg.K[1, 2] * .44 / cfg.K[1, 1], .44])
+            offset = -g.rot_z(.15) @ np.diag([1., -1., -1.]) @ ray
+        overview = view(.15, overview_dx, offset)
         result = M.check(ex, reference, view=overview, frozen_frame=plate if frozen else None)
         if len(closeups) == 2:
             assert abs(np.sin(closeups[1][1] - closeups[0][1])) >= .45, closeups
@@ -259,8 +265,41 @@ def check_heading_disagreement(cfg):
     assert blocked["status"] == "unsafe" and blocked["T_base_build"] is None and moves == 1, blocked
     stale, moves = run(.006, 0., 0., stale=True)
     assert stale["status"] == "unsafe" and stale["T_base_build"] is None and moves == 2, stale
+    marginal, moves = run(.0045, 0., edge=True)
+    assert marginal["overview_edge_margin_sides"] < .5 and marginal["status"] == "aligned" and moves == 1, marginal
+    np.testing.assert_allclose(marginal["T_base_build"], plate, atol=1.e-6)
+    unchanged, moves = run(0., None, edge=True)
+    assert unchanged["status"] == "aligned" and moves == 0, unchanged
+    shifted, moves = run(.0045, 0., 0., edge=True, drift=.0032)
+    assert shifted["status"] == "corrected" and moves == 2, shifted
+    assert [p["views"] for p in shifted["pair_checks"]] == [[2, 3]], shifted
+    persist, moves = run(.0045, .0045, 0., edge=True)
+    assert persist["status"] == "unsafe" and persist["T_base_build"] is None and moves == 2, persist
     print("PASS: an inconsistent overview gets one fresh centred retry on an empty plate; "
           "persistent disagreement, stale retries and occupied plates hold the frame")
+
+
+def check_small_tag_surface_normal(cfg):
+    tag = g.make_T(p=[.52, .02, cfg.table_z])
+    cam = g.make_T(np.diag([1., -1., -1.]), tag[:3, 3] + [0., 0., .38])
+    side = .047
+    frame = frame_for(cfg, tag, cam, size_mm=side * 1000, noise=.00015)
+    uv = C.find_tags(frame.color, [M.DICTIONARY])[0]["corners"]
+    mask = np.zeros(frame.depth.shape, np.uint8)
+    cv2.fillConvexPoly(mask, uv.round().astype(np.int32), 1)
+    rows, cols = np.nonzero(mask)
+    x = (cols - frame.K[0, 2]) / frame.K[0, 0] * frame.depth[rows, cols]
+    frame.depth[rows, cols] += np.tan(np.radians(.85)) * x
+    _, normal = C.tag_plane_from_depth(uv, frame.depth, frame.K)
+    # A square-only slope gives the wrong height at a plate centre 217 mm away.
+    assert abs(.217 * normal[0] / normal[2]) > .002, normal
+    measured, _, _ = M._measure(frame, cam, 23, frame.stamp, 0., side * 1000)
+    plate_offset = g.make_T(p=[-.217, 0., 0.])
+    assert abs((measured @ plate_offset)[2, 3] - (tag @ plate_offset)[2, 3]) < .002
+    # A physically raised print must still fail the independent surrounding-depth gate.
+    frame.depth[rows, cols] -= .006
+    rejects(lambda: M._measure(frame, cam, 23, frame.stamp, 0., side * 1000))
+    print("PASS: 47 mm measured print anchors its own height and validates its normal against adjacent depth")
 
 
 if __name__ == "__main__":
@@ -270,5 +309,6 @@ if __name__ == "__main__":
     free_marker(cfg)
     offset_marker_overview(cfg)
     check_heading_disagreement(cfg)
+    check_small_tag_surface_normal(cfg)
     print("PASS: four corners, rotated prints, dual markers on a tilted table, noise, wrong/hidden ID, "
           "stale frames, planar correction, frozen frames and significant drift")

@@ -73,7 +73,7 @@ def run(port):
                 new = server.api_real_workspace({"action":"set","build":{"yaw_deg":35}})
                 assert new["workspace"]["corner_marker"] is None and new["workspace"]["build"]["yaw_deg"]==35
                 area = new["workspace"]["build"]
-                register = {"action": "register", "mode": "saved_area", "corner": "+x+y", "size_mm": 47}
+                register = {"action": "register", "mode": "saved_area", "corner": "+x+y"}
                 wrist.close()   # let the job thread own a fresh simulated-camera GL context
                 server.api_workspace_marker(register)
                 app.jobs.current.thread.join(30)

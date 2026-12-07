@@ -4,9 +4,9 @@ Pipeline:  depth -> 3D points in base_link -> robust table plane -> orthographic
 (1 mm cells) -> one height layer per resting orientation (upright 50 mm / side 25 mm / flat 10 mm)
 -> connected components -> PCA rectangle fit -> metric size check -> block pose.
 
-Working in a metric top-down height map makes the footprint tests independent of perspective and
-of the table colour (white PLA on a light desk has almost no RGB contrast, but 10 mm of height
-is easy for a depth camera at 40 cm).
+Stock scans also fit aligned colour edges to known faces when stereo rounds or truncates an
+outline. The four edge lengths, top height and depth drop around the perimeter establish the pose
+and stock type. Colour contrast is measured locally.
 """
 from __future__ import annotations
 
@@ -190,32 +190,73 @@ def _stock_components(mask, flat_areas, min_fill, heights, ix, iy, local_floor):
     return cv2.connectedComponentsWithStats(mask, connectivity=8) if split else components
 
 
-def _colour_stock(frame, camera, table, roi, shapes, height_image, floor_map, origin, cell, known):
+def _face_quads(colour, height_image, edges):
+    """Propose closed edges and locally uniform faces, independent of the filament's RGB value."""
+    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        if cv2.contourArea(contour) >= 36:
+            quad = cv2.approxPolyDP(contour, 0.025 * cv2.arcLength(contour, True), True)
+            if len(quad) == 4 and cv2.isContourConvex(quad):
+                yield quad[:, 0].astype(np.float32)
+
+    # Speckle, a reflection or a low-contrast side face can break a Canny contour.
+    # Grow from measured foreground pixels inside faces, first sampling the most
+    # uniform interiors so a highlight cannot claim an entire face.
+    smooth = cv2.cvtColor(cv2.GaussianBlur(colour, (5, 5), 1.05), cv2.COLOR_RGB2LAB)
+    lab_edges = cv2.Canny(smooth, 12, 36, L2gradient=True)
+    interior = cv2.distanceTransform((lab_edges == 0).astype(np.uint8), cv2.DIST_L2, 3)[4::8, 4::8]
+    seeds = np.argwhere((height_image[4::8, 4::8] > .005) & (interior > 3))
+    seeds = seeds[np.argsort(-interior[seeds[:, 0], seeds[:, 1]])] * 8 + 4
+    for tolerance in (4, 6, 9, 15):
+        mask = np.zeros((edges.shape[0] + 2, edges.shape[1] + 2), np.uint8)
+        delta = (tolerance,) * 3
+        for y, x in seeds:
+            if mask[y + 1, x + 1]:
+                continue
+            area, _, _, (left, top, w, h) = cv2.floodFill(
+                smooth, mask, (int(x), int(y)), 0, delta, delta,
+                cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE | (2 << 8) | 4)
+            region = mask[top + 1:top + h + 1, left + 1:left + w + 1]
+            component = region == 2
+            region[component] = 1
+            if area < 48 or area > .08 * edges.size or min(w, h) < 6:
+                continue
+            rows, cols = np.nonzero(component)
+            points = np.column_stack((cols + left, rows + top)).astype(np.float32)
+            box = cv2.minAreaRect(points)
+            if min(box[1]) >= 5 and area >= .80 * np.prod(box[1]):
+                yield cv2.boxPoints(box)
+
+
+def _median_chroma(rgb_pixels):
+    rgb = np.median(rgb_pixels, axis=0).astype(np.uint8).reshape(1, 1, 3)
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[0, 0, 1:].astype(float)
+
+
+def _colour_stock(frame, camera, table, roi, shapes, height_image, floor_map, origin, cell, overview, depth_dets):
     """Recover a closed top outline in aligned RGB. Raw depth must support its height and exterior."""
     colour = frame.color
     if colour.shape[:2] != frame.depth.shape or colour.ndim != 3 or colour.shape[2] != 3:
-        return []
+        return [], []
     origin_cam = camera[:3, 3]
     # Local contrast works for differently coloured prints, including equally bright hues.
     blur = cv2.GaussianBlur(colour, (3, 3), 0)
     noise = float(np.median(cv2.absdiff(colour, blur)[::4, ::4]))
     low = max(8., 5 * noise)
     edges = cv2.Canny(blur, low, 2.5 * low, L2gradient=True)
-    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     possible = []
+    chroma = {}
+    needs_material = set()
+    kinds = {kind for kind, _ in shapes}
+    flat_heights = {kind: g.block_height(orient, dims) for (kind, orient), dims in shapes.items() if orient == "flat"}
     roi_cv = roi.astype(np.float32)
     channels = frame.K.diagonal()[:2]
     principal = frame.K[:2, 2]
-    for contour in contours:
-        if cv2.contourArea(contour) < 36:
-            continue
-        quad = cv2.approxPolyDP(contour, 0.025 * cv2.arcLength(contour, True), True)
-        if len(quad) != 4 or not cv2.isContourConvex(quad):
-            continue
+    for quad in _face_quads(colour, height_image, edges):
         x, y, w, h = cv2.boundingRect(quad)
         if x < 2 or y < 2 or x + w >= edges.shape[1] - 2 or y + h >= edges.shape[0] - 2:
             continue
-        px = quad[:, 0, :].astype(float)
+        px = quad.astype(float)
         rays = np.column_stack(((px - principal) / channels, np.ones(4))) @ camera[:3, :3].T
         denom = rays @ table.n
         if np.any(denom >= -0.1):
@@ -226,19 +267,33 @@ def _colour_stock(frame, camera, table, roi, shapes, height_image, floor_map, or
         if cv2.pointPolygonTest(roi_cv, tuple(approx_xy), True) < -0.035:
             continue
         inside = np.zeros((h, w), np.uint8)
-        cv2.fillConvexPoly(inside, quad[:, 0] - [x, y], 1)
-        inside = cv2.erode(inside, np.ones((3, 3), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+        cv2.fillConvexPoly(inside, np.rint(px - [x, y]).astype(np.int32), 1)
+        inside = cv2.erode(inside, np.ones((5, 5), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
         heights = height_image[y:y + h, x:x + w][inside]
         valid = heights[np.isfinite(heights)]
-        if len(valid) < max(24, 0.30 * len(heights)):
+        if len(valid) < max(24, (.60 if overview else .30) * len(heights)):
             continue
-        top = float(np.median(valid))
-        if np.mean(abs(valid - top) < 0.0035) < 0.85:
+        # Invalid stereo correspondences at a foreground edge tend towards the
+        # lower background. Read the upper supported top and require a spatially
+        # distributed band of returns, so a few high speckles cannot set the height.
+        # Upright faces are narrow and can lose stereo returns on one long edge.
+        # Flat faces share a footprint, so their depth needs stronger corroboration.
+        high_face = np.median(valid) > .035
+        top = float(np.percentile(valid, 70 if high_face else 90))
+        support = abs(valid - top) < .0035
+        if np.mean(support) < (.35 if high_face else .50):
+            continue
+        rows, cols = np.nonzero(inside)
+        offsets = np.column_stack((cols + x, rows + y)) - px.mean(axis=0)
+        quadrants = 2 * (offsets @ (px[1] - px[0]) > 0) + (offsets @ (px[2] - px[1]) > 0)
+        counts = np.bincount(quadrants, minlength=4)
+        supported = np.bincount(quadrants[abs(heights - top) < .0035], minlength=4)
+        if np.count_nonzero(supported >= np.maximum(3, counts * .10)) < (3 if overview else 2):
             continue
         corners = origin_cam + ((distances + top / denom)[:, None] * rays)
         feet = corners - top * table.n
         xy = feet.mean(axis=0)[:2]
-        if cv2.pointPolygonTest(roi_cv, tuple(xy), False) < 0 or any(np.linalg.norm(d.xy - xy) < 0.015 for d in known):
+        if cv2.pointPolygonTest(roi_cv, tuple(xy), False) < 0:
             continue
         ix, iy = ((xy - origin) / cell).astype(int)
         local = float(floor_map[iy, ix])
@@ -258,7 +313,8 @@ def _colour_stock(frame, camera, table, roi, shapes, height_image, floor_map, or
             long, short = g.block_footprint(orient, dims)
             size_error = np.max(abs(ordered - [long, short, long, short]))
             height_error = abs(top - local - g.block_height(orient, dims))
-            if size_error <= 0.0028 and height_error <= 0.0035:
+            height_tol = .007 if orient == "upright" else .0035
+            if size_error <= 0.0028 and height_error <= height_tol:
                 fits.append((kind, orient, dims, size_error + height_error))
         if len(fits) != 1:
             continue
@@ -290,20 +346,69 @@ def _colour_stock(frame, camera, table, roi, shapes, height_image, floor_map, or
             size = (float(ordered[::2].mean()), float(ordered[1::2].mean()))
             det = Detection(orient, xy, yaw, top - local, size, 1.0 - error / 0.01,
                             g.block_pose_on(F, orient, dims), kind, "rgb+depth")
+            # Both flat materials have the same 50 x 25 mm outline. If stereo puts
+            # the median between their heights, the upper band alone cannot assign
+            # a material. Learn its appearance from other well-measured faces.
+            middle = np.median(valid) - local
+            if orient == "flat" and abs(middle - flat_heights[kind]) > .0035:
+                toward = [height for other, height in flat_heights.items()
+                          if other != kind and (height - flat_heights[kind]) * (middle - flat_heights[kind]) > 0]
+                if any(abs(middle - height) <= .0035 for height in toward):
+                    continue
+                if toward:
+                    needs_material.add(det)
+            chroma[det] = _median_chroma(colour[y:y + h, x:x + w][inside])
             possible.append(det)
-    # Canny may return both the inside and outside contours of the same 1 px edge.
+    # Multiple thresholds can describe the same face. Discard conflicting dimensions or jaw headings.
     recovered = []
     for det in sorted(possible, key=lambda d: -d.score):
         near = [d for d in possible if np.linalg.norm(d.xy - det.xy) < 0.015]
-        if all((d.kind, d.orient) == (det.kind, det.orient) and np.linalg.norm(d.xy - det.xy) < 0.003 for d in near):
+        if all((d.kind, d.orient) == (det.kind, det.orient) and np.linalg.norm(d.xy - det.xy) < 0.003
+               and abs(g.wrap_pi(2 * (d.yaw - det.yaw))) <= np.radians(30) for d in near):
             if all(np.linalg.norm(d.xy - det.xy) >= 0.015 for d in recovered):
                 recovered.append(det)
-    return recovered
+    references = [d for d in recovered if d not in needs_material]
+
+    def material_supported(ab, kind):
+        same = sorted(np.linalg.norm(ab - chroma[d]) for d in references if d.kind == kind)
+        other = [np.linalg.norm(ab - chroma[d]) for d in references if d.kind != kind]
+        return len(same) >= 2 and bool(other) and same[1] <= 10 and min(other) >= same[1] + 6
+
+    uncertain = [d for d in recovered if d in needs_material and not material_supported(chroma[d], d.kind)]
+    faces = [d for d in recovered if d not in uncertain]
+    disputed = []
+    for det in depth_dets:
+        if any(np.linalg.norm(det.xy - d.xy) < .015 for d in faces):
+            continue
+        if any(np.linalg.norm(det.xy - d.xy) < .015 for d in uncertain):
+            disputed.append((det, kinds))
+            continue
+        # Stereo can report half a grey upright as a complete thin top. Sample
+        # well inside the depth outline. A conflicting same-frame material is
+        # reason to reobserve the region, never proof of the missing outer edge.
+        if len(references) < 3:
+            continue
+        dims = shapes[(det.kind, det.orient)]
+        long, short = g.block_footprint(det.orient, dims)
+        if (np.max(abs(np.array(det.size) - [long, short])) < .002
+                and abs(det.height - g.block_height(det.orient, dims)) < .002):
+            continue
+        px = project(_top_corners(table, det.xy, det.yaw, long * .45, short * .45, det.height), camera, frame.K)
+        x, y, w, h = cv2.boundingRect(px.astype(np.float32))
+        if x < 0 or y < 0 or x + w > colour.shape[1] or y + h > colour.shape[0]:
+            continue
+        patch = np.zeros((h, w), np.uint8)
+        cv2.fillConvexPoly(patch, np.rint(px - [x, y]).astype(np.int32), 1)
+        ab = _median_chroma(colour[y:y + h, x:x + w][patch > 0])
+        alternatives = {kind for kind in kinds if kind != det.kind and material_supported(ab, kind)}
+        if alternatives:
+            disputed.append((det, alternatives))
+    return faces, disputed
 
 
 def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | None = None,
                   orients=("upright", "side", "flat"), table: Plane | None = None, *, colour_edges=False,
-                  target=None) -> tuple[list[Detection], np.ndarray, Plane | None, dict]:
+                  target=None, stock_overview=False) -> tuple[list[Detection], np.ndarray, Plane | None, dict]:
     """Returns (detections, debug RGB image, table plane, info)."""
     pc = cfg["perception"]
     shapes = {(kind, orient): cfg.dims_for(kind)
@@ -541,15 +646,46 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
             grow = max(int(round(0.005 / cell)), 1)
             taken |= cv2.dilate(comp.astype(np.uint8), np.ones((2 * grow + 1, 2 * grow + 1), np.uint8))
 
-    # During normal pre-grasp refinement a clean depth outline already supplies the pose.
-    # Sector re-observation looks for all omitted blocks, including previously unseen ones.
-    have_target = target is not None and any((d.kind, d.orient) == target[:2] and
-                                              np.linalg.norm(d.xy - target[2]) < 0.03 for d in dets)
-    if colour_edges and not have_target:
+    if colour_edges or stock_overview:
         height_image = np.full(frame.depth.shape, np.nan, np.float32)
-        height_image[pixels[:, 0], pixels[:, 1]] = h
-        dets.extend(_colour_stock(frame, T_base_cam, table, roi, shapes, height_image, local_floor,
-                                  np.array([x0, y0]), cell, dets))
+        height_image[pixels[inbox, 0], pixels[inbox, 1]] = h[inbox]
+        faces, disputed = _colour_stock(frame, T_base_cam, table, roi, shapes, height_image, local_floor,
+                                         np.array([x0, y0]), cell, stock_overview, dets)
+        for det, alternatives in disputed:
+            dets.remove(det)
+            rejected.append({"orient": det.orient, "x": float(det.xy[0]), "y": float(det.xy[1]), "yaw": det.yaw,
+                             "height": det.height, "size_mm": np.round(np.array(det.size) * 1000, 1).tolist(),
+                             "why": "uncertain material", "reobserve": True,
+                             "candidates": [{"kind": kind, "orient": det.orient} for kind in sorted(alternatives)]})
+        # A close-up only refines its intended jaw target. Sector searches and the
+        # overview also use independently supported outlines to correct stock types.
+        if target is not None:
+            faces = [face for face in faces if np.linalg.norm(face.xy - target[2]) < .030]
+        confirmed = []
+        for face in faces:
+            near = [d for d in dets if np.linalg.norm(d.xy - face.xy) < .015]
+            if len(near) > 1:
+                continue
+            confirmed.append(face)
+            if not near:
+                dets.append(face)
+            else:
+                d = near[0]
+                yaw_error = abs(g.wrap_pi(2 * (d.yaw - face.yaw))) / 2
+                if ((d.kind, d.orient) != (face.kind, face.orient)
+                        or np.linalg.norm(d.xy - face.xy) > .002 or yaw_error > np.radians(6)):
+                    dets[dets.index(d)] = face
+        # A partial depth top and the lower stereo skirt can belong to the same
+        # confirmed cuboid. Keep merged, cut-off or larger regions as collision obstacles.
+        def explained(fragment, face):
+            if fragment["why"] in ("merged", "cut off") or np.linalg.norm(face.xy - [fragment["x"], fragment["y"]]) >= .012:
+                return False
+            dims = shapes[(face.kind, face.orient)]
+            footprint = np.array(g.block_footprint(face.orient, dims))
+            return (fragment["height"] <= g.block_height(face.orient, dims) + .008
+                    and np.all(np.array(fragment["size_mm"]) / 1000 <= footprint + 4 * max_rim))
+
+        rejected = [r for r in rejected if not any(explained(r, face) for face in confirmed)]
     info["rejected"] = [r for r in rejected]
     info["rim_mm"] = float(np.median(rims) * 1000) if rims else None
     info["valid_depth"] = float((frame.depth > 0).mean())

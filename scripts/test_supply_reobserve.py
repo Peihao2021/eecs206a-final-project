@@ -284,6 +284,80 @@ def damaged_prints(palette, mode="printed"):
     return count
 
 
+def skewed_stock_edges():
+    """Stereo loses the edges towards one mismatched depth stripe on the measured PLA stock."""
+    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    centre = np.array(cfg["workspace"]["supply"]["center"])
+    plane = pc.Plane.level(cfg.table_z)
+    sites = centre + [[-.045, -.038], [.038, -.035], [-.04, .045], [.043, .039]]
+    spec = [("thin", "upright", .63), ("thick", "upright", -.48),
+            ("thin", "flat", -.29), ("thick", "flat", .42)]
+    tops = [(xy, yaw, g.block_height(pose, cfg.dims_for(kind)), *g.block_footprint(pose, cfg.dims_for(kind)))
+            for xy, (kind, pose, yaw) in zip(sites, spec)]
+    for tilt, gain in ((0.0, .75), (.07, 1.15)):
+        camera = g.make_T(g.rot_y(tilt) @ np.diag([1, -1, -1]), [*centre, cfg.table_z + .36])
+        frame = render(cfg, camera, plane, tops)
+        points, pixels = pc.deproject(frame.depth, frame.K)
+        world = points @ camera[:3, :3].T + camera[:3, 3]
+        height = plane.height(world)
+        frame.color[:] = [47, 100, 154]
+        for (xy, yaw, h, _, _), (kind, orient, _) in zip(tops, spec):
+            face = (abs(height - h) < .0005) & (np.linalg.norm(world[:, :2] - xy, axis=1) < .036)
+            rows, cols = pixels[face].T
+            frame.color[rows, cols] = np.asarray([134, 90, 58] if kind == "thin" else [109, 103, 88]) * gain
+            along, across = ((world[face, :2] - xy) @ g.rot_z(yaw)[:2, :2]).T
+            if orient == "upright":
+                # A diagonal island survives at top height, and the rest reports the visible side.
+                lost = abs(across - .33 * along) > (.003 if kind == "thin" else .006)
+                frame.depth[rows[lost], cols[lost]] += .017
+                frame.depth[rows[~lost], cols[~lost]] += .003
+            else:
+                # The broad top transitions toward its lower/background band across a long edge.
+                lost = across > .002
+                frame.depth[rows[lost], cols[lost]] += .006
+                frame.depth[rows[~lost], cols[~lost]] += .0015
+        raw, _, _, _ = pc.detect_blocks(frame, camera, cfg, roi=cfg.supply_polygon())
+        dets, _, _, _ = pc.detect_blocks(frame, camera, cfg, roi=cfg.supply_polygon(), stock_overview=True)
+        assert len(dets) == 4 and (len(raw) < 4 or any(
+            abs(g.wrap_pi(2 * (d.yaw - spec[np.argmin(np.linalg.norm(sites - d.xy, axis=1))][2]))) > np.radians(16)
+            for d in raw)), ([d.to_json() for d in raw], [d.to_json() for d in dets])
+        for xy, (kind, orient, yaw) in zip(sites, spec):
+            det = min(dets, key=lambda d: np.linalg.norm(d.xy - xy))
+            assert (det.kind, det.orient) == (kind, orient) and np.linalg.norm(det.xy - xy) < .002, det
+            assert abs(g.wrap_pi(2 * (det.yaw - yaw))) < np.radians(8), det
+
+
+def uncertain_flat_stock():
+    """The upper tail of a noisy 15 mm return cannot by itself prove a 20 mm material."""
+    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    centre = np.array(cfg["workspace"]["supply"]["center"])
+    table = pc.Plane.level(cfg.table_z)
+    camera = g.make_T(np.diag([1, -1, -1]), [*centre, cfg.table_z + .36])
+    gray, bronze = [108, 105, 100], [134, 90, 58]
+    offsets = [[-.06, .055], [.055, .06], [.045, -.045]]
+    for palette, expected in (([], False), ([gray, gray, gray], False),
+                              ([gray, bronze, bronze], False), ([gray, gray, bronze], True)):
+        tops = [(centre, .13, .015, .050, .025)]
+        for i in range(len(palette)):
+            kind = "thick" if i < 2 else "thin"
+            tops.append((centre + offsets[i], .23*i, .050, *g.block_footprint("upright", cfg.dims_for(kind))))
+        frame = render(cfg, camera, table, tops)
+        points, pixels = pc.deproject(frame.depth, frame.K)
+        world = points @ camera[:3, :3].T + camera[:3, 3]
+        height = table.height(world)
+        frame.color[:] = [32, 70, 142]
+        for (xy, _, h, _, _), colour in zip(tops, [gray, *palette]):
+            face = (abs(height - h) < .0005) & (np.linalg.norm(world[:, :2] - xy, axis=1) < .036)
+            y, x = pixels[face].T
+            frame.color[y, x] = colour
+            if h == .015:
+                rng = np.random.default_rng(47)
+                frame.depth[y, x] += rng.uniform(-.003, .003, len(y)).astype(np.float32)
+        dets, _, _, _ = pc.detect_blocks(frame, camera, cfg, roi=cfg.supply_polygon(), stock_overview=True)
+        found = [d for d in dets if np.linalg.norm(d.xy - centre) < .010]
+        assert [d.kind for d in found] == (["thick"] if expected else []), (palette, found)
+
+
 def tilted_colour_outlines():
     cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
     centre = np.array([.50, 0])
@@ -421,6 +495,8 @@ if __name__ == "__main__":
         damaged_prints("hue", mode)
     local_floor()
     tilted_colour_outlines()
+    skewed_stock_edges()
+    uncertain_flat_stock()
     pregrasp_tracking()
     if "--sim" in sys.argv:
         rendered_stereo_prints()

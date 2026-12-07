@@ -643,7 +643,8 @@ class Executor:
                 self.log(f"  close-up of ambiguous stock unavailable: {e}")
                 continue
             roi = xy + np.array([[-0.06, -0.06], [0.06, -0.06], [0.06, 0.06], [-0.06, 0.06]])
-            observed, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=roi)
+            observed, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=roi,
+                                                       colour_edges=item["why"] == "uncertain material")
             if view is not None and not _distinct_wrist_view(view, (frame, Tbc)):
                 continue
             allowed = {(h["kind"], h["orient"]) for h in item["candidates"]}
@@ -829,7 +830,7 @@ class Executor:
         self.table_build = None
         self.note("Scanning the supply area", "wrist RGB-D -> height map -> block poses")
         frame, Tbc = self.look(sup["center"], self.cfg.supply_observe_height, long_axis, "scan supply")
-        dets, dbg, table, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=self.cfg.supply_polygon())
+        dets, dbg, table, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=self.cfg.supply_polygon(), stock_overview=True)
         pc.draw_polygon(dbg, self.cfg.supply_polygon(), table.z_at(sup["center"]) if table else self.cfg.table_z,
                         Tbc, frame.K, (90, 160, 255), 1, "supply")
         self.bk.show_debug(dbg, 2.5)
@@ -978,7 +979,8 @@ class Executor:
         long_axis = np.radians(sup.get("yaw_deg", 0.0)) + (0.0 if sup["size"][0] >= sup["size"][1] else np.pi / 2)
         self.note(self._label, "re-scanning the supply area")
         frame, Tbc = self.look(sup["center"], self.cfg.supply_observe_height, long_axis, "re-scan supply")
-        dets, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=self.cfg.supply_polygon(), table=self.table)
+        dets, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=self.cfg.supply_polygon(), table=self.table,
+                                             stock_overview=True)
         self.bk.show_debug(dbg, 1.5)
         self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
         poly = self.cfg.supply_polygon(0.02)

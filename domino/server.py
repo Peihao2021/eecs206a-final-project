@@ -1039,7 +1039,10 @@ def api_workspace_marker(data: dict = Body(...)):
     if mode not in ("saved_area", "printed_corner"):
         _bad("select a build marker registration method")
     try:
-        size_mm = M.validate_size_mm(data.get("size_mm", M.DEFAULT_SIZE_MM))
+        workspace = ST.cfg["workspace"]
+        saved = workspace.get("corner_marker") or {}
+        default_size = saved.get("size_mm", workspace.get("corner_marker_size_mm", M.DEFAULT_SIZE_MM))
+        size_mm = M.validate_size_mm(data.get("size_mm", default_size))
     except C.CalibError as exc:
         _bad(str(exc))
     done = Config.calibration_status(robot_name())["done"]

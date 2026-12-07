@@ -54,7 +54,10 @@ class MixedDesignTest(unittest.TestCase):
                                    width / 2 - cfg["motion"]["flat_tip_clearance"])
         # On one support the transmitted weight must act at the upper block's COM, y=10 mm.
         spec = [("flat", 0, 0, 0), ("flat", 0, 0, 10)]
-        for upper, fraction in (("thin", 0.5), ("thick", 2 / 3)):
+        thin_mass = self.cfg.block_spec("thin")["mass"]
+        for upper in ("thin", "thick"):
+            upper_mass = self.cfg.block_spec(upper)["mass"]
+            fraction = upper_mass / (thin_mass + upper_mass)
             s = structure.make(spec, self.cfg, kinds=["thin", upper])
             self.assertAlmostEqual(s.validate(self.cfg, 15)["margins"][0], 12.5 - fraction * 10)
 

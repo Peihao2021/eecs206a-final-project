@@ -207,8 +207,8 @@
             <option value="printed_corner">Locate a plate from an aligned corner</option>
           </select></label>
           <p id="markerSetupHint" class="muted small">Save the build area first. Fix the marker flat near the selected corner, with the whole square visible. The wrist measures its offset and angle. Keep it fixed relative to the build area.</p>
-          <p><a href="/corner-marker-23.pdf" target="_blank" rel="noopener">Print ID 23 · 50 mm at 100% scale</a></p>
-          <label class="inl">Black square side [mm] <input id="markerSize" type="number" step="any" min="0" required value="50"></label>
+          <p><a href="/corner-marker-23.pdf" target="_blank" rel="noopener">Print ID 23 template · nominal black edge 50 mm at 100% scale</a></p>
+          <label class="inl">Measured black edge [mm] <input id="markerSize" type="number" step="any" min="0" required placeholder="e.g. 47"></label>
           <p class="muted small">Measure the black square without its white margin. Enter the measured side, then register.</p>
           <label>Look near corner <select id="markerCorner"><option>+x+y</option><option>+x-y</option><option>-x+y</option><option>-x-y</option></select></label>
           <div class="row"><button id="markerRegister">Register marker for saved area</button><button id="markerClear">Disable marker</button></div>

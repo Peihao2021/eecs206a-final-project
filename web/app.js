@@ -804,12 +804,14 @@ function renderStatus(st) {
   $('#markerClear').disabled = busy || !st.connected || !ws?.corner_marker;
   // Status is polled repeatedly. Restore the saved values only when registration changes.
   const marker = ws?.corner_marker;
-  const markerKey = marker ? JSON.stringify([marker.stamp, marker.corner, marker.size_mm, marker.mode]) : null;
-  if (marker && markerKey !== S.markerKey) {
-    $('#markerSize').value = marker.size_mm;
-    $('#markerCorner').value = marker.corner;
-    $('#markerMode').value = marker.mode || 'printed_corner';
-    showMarkerMethod();
+  const markerKey = marker ? JSON.stringify([marker.stamp, marker.corner, marker.size_mm, marker.mode]) : ws?.corner_marker_size_mm;
+  if (ws && markerKey !== S.markerKey) {
+    $('#markerSize').value = marker?.size_mm ?? ws.corner_marker_size_mm;
+    if (marker) {
+      $('#markerCorner').value = marker.corner;
+      $('#markerMode').value = marker.mode || 'printed_corner';
+      showMarkerMethod();
+    }
   }
   S.markerKey = markerKey;
   if (busy || !st.connected) workEditor.close();
@@ -1058,7 +1060,7 @@ setInterval(() => { if (S.tab === 'robot' && S.connected && S.jobState !== 'runn
   DIM = CFG.block_mm; PLATE = CFG.build_size_mm;
   S.kind = CFG.default_kind;
   for (const [kind, spec] of Object.entries(CFG.block_sets)) {
-    COLORS[kind] = new THREE.Color().setRGB(...spec.color.map(v => Math.min(1, v * 1.25))).getHex();
+    COLORS[kind] = new THREE.Color().setRGB(...spec.color, THREE.SRGBColorSpace).getHex();
   }
   if (CFG.block_set === 'mixed') {
     $('#materialRow').classList.remove('hidden');

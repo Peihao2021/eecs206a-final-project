@@ -6,10 +6,10 @@
 
 # Which blocks are on the table.  Switch in the web UI (Design tab) - the choice is stored in
 # config/local.yaml - or set the environment variable DOMINO_BLOCKS=thin|thick|mixed.
-block_set: thick
+block_set: mixed
 block_sets:
-  thin:                 # assets/domino.stl, white PLA
-    {L: 0.050, W: 0.025, T: 0.010, mass: 0.011, max_count: 10, color: [0.96, 0.96, 0.94]}
+  thin:                 # assets/domino.stl, Anycubic bronze / coffee-brown print, weighed at 15.47 g
+    {L: 0.050, W: 0.025, T: 0.010, mass: 0.01547, max_count: 10, color: [0.525, 0.353, 0.227]}
   thick:                # assets/thick_domino.stl, dark grey PLA
     {L: 0.050, W: 0.025, T: 0.020, mass: 0.022, max_count: 5, color: [0.40, 0.41, 0.44]}
 block:                  # (the selected set is merged in here; anything written here overrides it)
@@ -69,6 +69,7 @@ robot:
 # Everything below is expressed in the robot `base_link` frame (same as `tf2_echo base_link ...`).
 workspace:
   table_z: 0.0                 # height of the table top
+  corner_marker_size_mm: 47.0  # measured black edge of the station's ID 23 print
   observe_height: 0.42         # camera height above the table for scans
   build:
     center: [0.50, 0.19]
