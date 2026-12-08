@@ -123,7 +123,6 @@ motion:
   touch_gap: 0.0020            # gap left to a neighbour the design says is touching (absorbs placement error)
   slide_height: 0.0025         # slide towards a touching neighbour this far above the support, then lower
   step_retries: 2              # a step that went wrong is tried again this often (after looking at the tables again)
-  build_resurveys: 2           # placed blocks knocked over or not localisable: survey both areas again and rebuild (per run)
   check_tol: 0.005             # after a placement the block may be this far off [m] ...
   check_tol_deg: 7.0           # re-grasp before the 8 degree final placement limit
   learn_release: true          # compensate corroborated horizontal drag on a retry of this block only

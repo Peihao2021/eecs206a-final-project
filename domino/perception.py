@@ -123,45 +123,6 @@ def _pca_rect(pts: np.ndarray) -> tuple[np.ndarray, float, float, float]:
     return c, float(np.arctan2(ax[1], ax[0])), float(hi_a - lo_a), float(hi_b - lo_b)
 
 
-def _split_flat_pair(pts, hmap, origin, cell, dims, max_rim):
-    """Two flat blocks that lie end to end share one depth outline (typically after a fall, one end
-    may rest on the other block). Returns [(centre, inward unit axis, slope)] for both members, or
-    None if the outline is not one block wide and two blocks long. The inward axis points from the
-    member's outer end towards the junction; slope is the rise of its top along that axis."""
-    L, W, _ = dims
-    c0, yaw0, le, se = _pca_rect(pts)
-    if not (1.7 * L <= le <= 2 * L + 2 * max_rim + 0.004 and 0.7 * W <= se <= W + 2 * max_rim + 0.003):
-        return None
-    ax = np.array([np.cos(yaw0), np.sin(yaw0)])
-    rim = float(np.clip((se - W) / 2, 0.0, max_rim))
-    H, Wd = hmap.shape
-    members = []
-    for sign in (-1.0, 1.0):
-        half = pts[sign * ((pts - c0) @ ax) > 0.006]           # the junction itself belongs to neither
-        if len(half) < 20:
-            return None
-        c, yaw, length, _ = _pca_rect(half)
-        if abs(g.wrap_pi(2 * (yaw - yaw0))) / 2 > np.radians(12) or length < 0.6 * L:
-            return None
-        out = np.array([np.cos(yaw), np.sin(yaw)])
-        out = out if out @ ax * sign > 0 else -out                 # towards this member's outer end
-        far = c + out * length / 2
-        centre = far - out * (L / 2 + rim)
-        across = np.array([-out[1], out[0]])
-        # Top height profile along the member, over its middle half width, from every height layer.
-        s = np.linspace(0.15, 0.85, 8) * L
-        w = np.linspace(-0.25, 0.25, 5) * W
-        tops = []
-        for si in s:
-            xy = far - out * (rim + si) + w[:, None] * across
-            ix = np.clip(((xy[:, 0] - origin[0]) / cell).astype(int), 0, Wd - 1)
-            iy = np.clip(((xy[:, 1] - origin[1]) / cell).astype(int), 0, H - 1)
-            tops.append(float(np.median(hmap[iy, ix])))
-        slope = float(np.polyfit(s, tops, 1)[0])
-        members.append((centre, -out, slope))
-    return members
-
-
 def _fit_rect(pts: np.ndarray, c0: np.ndarray, yaw0: float, L: float, S: float, iters: int = 12):
     """Robust fit of the outline of a rectangle of KNOWN size (L x S, grown by an unknown rim ``f``
     on every side) to boundary points.  Much steadier than measuring the extents of a noisy blob:
@@ -938,43 +899,6 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                         alternatives = [{"kind": kind, "orient": candidate.orient} for kind in cfg.block_kinds]
                         matches.clear()
                         break
-            if not matches and first[1] == "merged" and top_count == 1 and not uniform and not (colour_edges or stock_overview):
-                # Blocks knocked over in the build area often end up end to end, one leaning on the
-                # other. Split such an outline; only an unobstructed member can be picked.
-                nearest = min(grp, key=lambda s_: abs(hh - heights[s_]))
-                flat = [nearest] if nearest[1] == "flat" and abs(hh - heights[nearest]) <= tols[nearest] else []
-                pair = (_split_flat_pair(pts, hmap, (x0, y0), cell, shapes[flat[0]], max_rim)
-                        if len(flat) == 1 else None)
-                if pair is not None and sum(m[2] > 0.08 for m in pair) <= 1:
-                    kind, orient = flat[0]
-                    dims = shapes[flat[0]]
-                    floor = float(np.median(local_floor[comp]))
-                    leaning = any(m[2] > 0.08 for m in pair)
-                    for centre, inward, slope in pair:
-                        yaw = float(np.arctan2(inward[1], inward[0]))
-                        if leaning and slope <= 0.08:
-                            rejected.append({"orient": orient, "x": float(centre[0]), "y": float(centre[1]), "yaw": yaw,
-                                             "height": hh, "size_mm": [round(float(dims[0]) * 1000, 1), round(float(dims[1]) * 1000, 1)],
-                                             "why": "under another block", "reobserve": False, "candidates": []})
-                            continue
-                        F = table.frame(centre, yaw)
-                        F[:3, 3] += table.n * floor
-                        T = g.block_pose_on(F, orient, dims)
-                        if slope > 0.08:
-                            # Pivot about the bottom edge of its outer end, which still rests on the table.
-                            tilt = np.arctan(slope)
-                            u, up = F[:3, 0], F[:3, 2]
-                            k = np.cross(u, up)
-                            K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
-                            R = np.eye(3) + np.sin(tilt) * K + (1 - np.cos(tilt)) * K @ K
-                            pivot = T[:3, 3] - u * dims[0] / 2 - up * dims[2] / 2
-                            T[:3, :3] = R @ T[:3, :3]
-                            T[:3, 3] = pivot + R @ (T[:3, 3] - pivot)
-                        dets.append(Detection(orient, np.asarray(T[:2, 3]), yaw, hh, (dims[0], dims[1]), 0.5, T, kind,
-                                              outline_source="depth split"))
-                    grow = max(int(round(0.005 / cell)), 1)
-                    taken |= cv2.dilate(comp.astype(np.uint8), np.ones((2 * grow + 1, 2 * grow + 1), np.uint8))
-                    continue
             if not matches:
                 if first[1] == "merged" and (colour_edges or stock_overview):
                     # A colour face can identify one member, but cannot resolve a

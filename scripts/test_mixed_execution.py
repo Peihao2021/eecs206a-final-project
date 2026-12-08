@@ -85,67 +85,9 @@ def test_fallen_thin_post(cfg):
             assert report.steps[0]["state"] == "unconfirmed", report.steps
 
 
-def test_toppled_row(cfg):
-    """The third post falls and takes the first two with it; one ends up leaning on another. The
-    build area is surveyed again, loose blocks are moved away (the leaning one first) and all
-    three posts are rebuilt instead of stopping on an unidentified placement."""
-    design = structure.make([("upright", 90, -60, 0), ("upright", 90, 0, 0), ("upright", 90, 60, 0)],
-                            cfg, kinds=["thin"] * 3)
-    targets = assembly.target_poses(design, cfg)
-    dims = cfg.dims_for("thin")
-    L, _, thickness = dims
-    Rb = cfg.T_base_build[:3, :3]
-    yaw = np.arctan2(Rb[1, 0], Rb[0, 0])
-    lying = [geometry.block_pose("flat", yaw, T[:2, 3] + Rb[:2, 1] * 0.02, cfg.table_z, dims) for T in targets]
-    lying[0] = geometry.block_pose("flat", yaw, targets[0][:2, 3] + Rb[:2, 1] * 0.02 - Rb[:2, 0] * 0.01,
-                                   cfg.table_z, dims)
-    # The last one rests with one end on the end of the middle one (about 11.5 degrees).
-    ex, ez = Rb[:, 0], Rb[:, 2]
-    inner = lying[1][:3, 3] - ez * thickness / 2 + ex * (L / 2 - 0.003) + ez * thickness
-    tilt = np.arcsin(thickness / L)
-    u = -ex
-    outer = inner - (u * np.cos(tilt) + ez * np.sin(tilt)) * L
-    lean = geometry.block_pose("flat", yaw, (outer + u * L / 2)[:2], cfg.table_z, dims)
-    k = np.cross(u, ez)
-    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
-    R = np.eye(3) + np.sin(tilt) * K + (1 - np.cos(tilt)) * K @ K
-    lean[:3, :3] = R @ lean[:3, :3]
-    lean[:3, 3] = outer + R @ (lean[:3, 3] - outer)
-    lying[2] = lean
-    stock = simsetup.random_supply(cfg, 6, 7, kinds=["thin"] * 6)
-
-    def topple(sim, ex):
-        move = sim.execute
-        retreats = 0
-
-        def execute(traj):
-            nonlocal retreats
-            move(traj)
-            if traj.label != "retreat":
-                return
-            retreats += 1
-            if retreats == 3:
-                for T, pose in zip(targets, lying):
-                    i = min(range(sim.n), key=lambda j: np.linalg.norm(sim.block_pose(j)[:2, 3] - T[:2, 3]))
-                    assert np.linalg.norm(sim.block_pose(i)[:2, 3] - T[:2, 3]) < .012
-                    sim.sc.set_block(sim.d, i, pose)
-                sim.mj.mj_forward(sim.m, sim.d)
-                sim.wait(.8)
-                assert sum(sim.block_pose(i)[2, 3] - cfg.table_z > thickness * .8 for i in range(sim.n)
-                           if np.linalg.norm(sim.block_pose(i)[:2, 3] - targets[1][:2, 3]) < .1) == 1
-
-        sim.execute = execute
-
-    report, errors = exercise("toppled row with a leaning block", design, cfg, stock, ["thin"] * 6, topple)
-    assert report.ok, report.error
-    assert [s["state"] for s in report.steps if "state" in s] == ["disturbed"], report.steps
-    assert all(e["ok"] for e in errors), errors
-
-
 def main():
     cfg = Config.load(calib=None, overrides={"block_set": "mixed", "motion": {"step_retries": 1}})
     test_fallen_thin_post(cfg)
-    test_toppled_row(cfg)
     # Two upright sources near the lab arm's outer reach. The far one can
     # turn into the flat base. Keep the near one for a top-down pick of the post.
     outer = cfg.copy({
@@ -199,14 +141,9 @@ def main():
 
         sim.capture = capture
 
-    # Blind release views alone never authorise touching the block again ...
-    rep, _ = exercise("depth lost after release", side, cfg.copy({"motion": {"build_resurveys": 0}}),
+    rep, _ = exercise("depth lost after release", side, cfg,
                       simsetup.random_supply(cfg, 1, 8, orients=["side"], kinds=["thin"]), ["thin"], blind)
     assert not rep.ok and "two depth views" in rep.error, rep.error
-    # ... but a fresh survey of both areas finds the block standing at its target.
-    rep, errors = exercise("depth lost after release, surveyed again", side, cfg,
-                           simsetup.random_supply(cfg, 1, 8, orients=["side"], kinds=["thin"]), ["thin"], blind)
-    assert rep.ok and [s["state"] for s in rep.steps] == ["disturbed"] and errors[0]["ok"], (rep.error, rep.steps)
 
     floor = structure.make([("upright", 90, -50, 0), ("upright", 90, 50, 0)], cfg, kinds=kinds)
     first = assembly.plan_assembly(floor, cfg)[0].block
