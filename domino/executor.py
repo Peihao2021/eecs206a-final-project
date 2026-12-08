@@ -1131,9 +1131,25 @@ class Executor:
                 raise TaskError("no space in the planning world for a newly seen supply block")
             self.supply.append(SupplyBlock(slot, dt.orient, dt.T, kind=dt.kind))
             self.world.set_block(slot, dt.T, dt.kind)
-        self._reobserve_supply(dets, info.get("rejected", []), view=(frame, Tbc))
+        # The overview can break a block that is still there into pieces it rejects. Keep such a
+        # track as ONE obstacle, its last confirmed volume, so that two agreeing close views can
+        # restore it. Its own pieces stacked on top would make that association ambiguous.
+        held = []
         for dt in obscured:
+            known = set(self._unidentified)
             self._merge_stock(dt, dets, confirmed=False)
+            if self._unidentified - known:
+                held.append(dt)
+
+        def own_piece(r):
+            xy = np.array([r["x"], r["y"]])
+            return r["why"] not in ("merged", "cut off") and any(
+                np.all(abs((xy - dt.T[:2, 3]) @ dt.T[:2, :3]) <= self.cfg.dims_for(dt.kind) / 2 + 0.010) for dt in held)
+
+        self._reobserve_supply(dets, [r for r in info.get("rejected", []) if not own_piece(r)], view=(frame, Tbc))
+        for dt in obscured:
+            if all(dt is not h for h in held):
+                self._merge_stock(dt, dets, confirmed=False)
         if remaining:
             need = Counter(st.kind for st in remaining if st.block not in self.slot_of)
             self._search_stock(need, dets)
