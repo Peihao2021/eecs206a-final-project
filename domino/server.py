@@ -955,10 +955,6 @@ def api_calib_handeye(data: dict = Body(default={})):
             _bad("enter a positive black square side in millimetres, or leave it blank")
         if isinstance(entered, bool) or not np.isfinite(size) or size <= 0:
             _bad("enter a positive black square side in millimetres, or leave it blank")
-    # Quick (default): ~15 views and one robust fit. The thorough procedure adds the spin check, the
-    # independent table view and its stricter acceptance limits (about 30 views).
-    quick = data.get("quick", True) is not False
-
     def run(job: Job):
         previous_marker = ST.cfg["workspace"].get("corner_marker")
         before = Config.read_calibration(robot_name())
@@ -992,7 +988,7 @@ def api_calib_handeye(data: dict = Body(default={})):
         ex.bk.stop_event = job.stop_event
         ex.set_speed(min(ST.cfg["real"].get("calib_speed", 0.8), ST.cfg["real"]["max_speed"]))
         res = C.run_handeye(ex, job.log, tag_size=size, progress=lambda **k: (invalidate(), job.set(**k)),
-                            exclude_marker=previous_marker, quick=quick)
+                            exclude_marker=previous_marker)
         invalidate()
         K, X, B = res["K"], res["X"], res["B"]
         dfit = res["depth_fit"]
@@ -1012,7 +1008,7 @@ def api_calib_handeye(data: dict = Body(default={})):
         info = {"handeye": {"rms_px": res["rms_px"], "spread_mm": res["spread_mm"], "views": res["views"],
                             "tag": res["tag"], "depth_ratio": res["depth_ratio"], "depth_fit": dfit,
                             "depth_info": res["depth_info"], "lateral": res["lateral"], "camera_xyz_mm": X[:3, 3] * 1000,
-                            "quick": bool(res.get("quick")), "median_px": res.get("median_px"), "p90_px": res.get("p90_px")},
+                            "median_px": res.get("median_px"), "p90_px": res.get("p90_px")},
                 "table": {"z_mm": ws["table_z"] * 1000, "tilt_deg": plane.tilt_deg,
                           "downhill_deg": float(np.degrees(np.arctan2(plane.n[1], plane.n[0]))),
                           "tag_z_mm": z_tag * 1000, "depth_at_tag_mm": z_depth * 1000,
@@ -1022,10 +1018,10 @@ def api_calib_handeye(data: dict = Body(default={})):
         ST.reload()
         job.log(f"table at marker: depth {z_depth * 1000:.1f} mm, marker geometry {z_tag * 1000:.1f} mm; "
                 f"tilt {plane.tilt_deg:.2f} deg")
-        touch_carried = quick and _carry_touch(job, previous_touch, previous_trim)
+        touch_carried = _carry_touch(job, previous_touch, previous_trim)
         if not touch_carried:
             job.log("next: 5 - fingertip touch-off (has to be repeated after every camera calibration)")
-        job.result = _native({"ok": True, "quick": bool(res.get("quick")), "median_px": res.get("median_px"),
+        job.result = _native({"ok": True, "median_px": res.get("median_px"),
                               "touch_carried": bool(touch_carried),
                               "rms_px": res["rms_px"], "spread_mm": res["spread_mm"], "views": res["views"],
                               "tag": res["tag"], "table_z_mm": ws["table_z"] * 1000, "depth_fit": patch["camera"]["depth_fit"],

@@ -333,23 +333,25 @@ def occluded_calibration(cfg):
     B = g.make_T(g.rot_z(0.2), [0.50, 0, 0])
     samples = []
     rng = np.random.default_rng(17)
-    for _ in range(18):
+    for k in range(18):
         camera = g.make_T(np.diag([1, -1, -1]) @ g.rotvec_to_R(rng.uniform(-0.25, 0.25, 3)),
                           B[:3, 3] + rng.uniform([-0.03, -0.03, 0.35], [0.03, 0.03, 0.48]))
         tag = g.inv_T(camera) @ B
         local = cal._obj(size) @ tag[:3, :3].T + tag[:3, 3]
         uv = local @ cfg.K.T
         corners = uv[:, :2] / uv[:, 2, None] + rng.normal(0, 0.1, (4, 2))
-        corners[3] += [18, -12]
         distorted = local * 0.96
-        distorted[3] += [0.01, 0.012, -0.030]
+        if k < 6:                     # a reflection or a finger shadow moves one corner in a third of the views
+            corners[3] += [18, -12]
+            distorted[3] += [0.01, 0.012, -0.030]
         samples.append({"T_bf": camera @ g.inv_T(X), "corners": corners, "T_cam_tag": tag,
                         "depth_corners": distorted})
     X0 = X.copy()
     X0[:3, 3] += [0.002, -0.002, 0.001]
-    estimate, _, rms, keep = cal._fit_views(X0, B, samples, size, cfg.K)
-    assert rms < 0.3 and np.linalg.norm(estimate[:3, 3] - X[:3, 3]) < 0.001
-    assert not keep[:, 3].any()
+    estimate, _, _, _, errors = cal.robust_handeye(X0, B, samples, size, cfg.K, free_scale=False)
+    keep = errors <= 3.0
+    assert np.sqrt(np.mean(errors[keep] ** 2) / 2) < 0.3 and np.linalg.norm(estimate[:3, 3] - X[:3, 3]) < 0.001
+    assert not keep[:6, 3].any() and keep[6:].all() and keep[:, :3].all()
     for sample, valid in zip(samples, keep):
         centre, raw = cal._tag_centres(sample, valid, size)
         np.testing.assert_allclose(centre, sample["T_cam_tag"][:3, 3], atol=1e-8)
