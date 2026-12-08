@@ -164,13 +164,34 @@ class LabBundleTest(unittest.TestCase):
         plane = perception.Plane.level(cfg.table_z)
         kinds = [cfg.default_kind] * 2
         poses = [T.tolist() for T in simsetup.random_supply(cfg, 2, 7, kinds=kinds, plane=plane)]
-        self.app.scan = {"job": source.id, "poses": poses, "kinds": kinds, "plane": plane}
+        self.app.scan = {"job": source.id, "time": 1234., "poses": poses, "kinds": kinds, "plane": plane}
+        req = {"source": "scan", "structure": design.to_json(), "speed": .3, "verify": False,
+               "guard": True, "record_video": False}
+        with self.assertRaises(HTTPException) as exc:
+            server.api_sim_start(dict(req, scan_job="replaced-snapshot"))
+        self.assertEqual(exc.exception.status_code, 409)
+        self.assertIs(self.app.jobs.current, source)
+        # A new scan can also arrive during request validation.
+        snapshot = self.app.scan
+        fingerprint = server._fingerprint
+
+        def replace_scan(*args):
+            self.app.scan = dict(snapshot, job="new-scan")
+            return fingerprint(*args)
+
+        with patch.object(server, "_fingerprint", side_effect=replace_scan), self.assertRaises(HTTPException) as exc:
+            server.api_sim_start(dict(req, scan_job=source.id))
+        self.assertEqual(exc.exception.status_code, 409)
+        self.assertIs(self.app.jobs.current, source)
+        self.app.scan = snapshot
+
         # Even a failure before the first rendered view needs the input to replay it.
         with patch.object(server, "RUNS_DIR", self.runs), patch.object(server.S, "gl_available", return_value=False):
-            server.api_sim_start({"source": "scan", "structure": design.to_json(), "speed": .3,
-                                  "verify": False, "guard": True, "record_video": False})
+            server.api_sim_start(dict(req, scan_job=source.id, seed="unused", blocks=-8, stock_pose="unused"))
             sim = self.app.jobs.current
             sim.thread.join(4)
+        self.assertEqual(sim.progress["stock_source"], {"source": "scan", "scan_job": source.id,
+                                                       "scanned_at": 1234., "count": 2})
         files, rows, _ = self.entries(server.api_real_bundle({"scope": "latest_job"}))
         twin, = (r for r in rows if r["kind"] == "twin_input")
         self.assertEqual((twin["job"], twin["source_scan_job"]), (sim.id, source.id))
@@ -181,6 +202,15 @@ class LabBundleTest(unittest.TestCase):
                          (.3, True, False, False))
         self.assertIn(f"jobs/{sim.id}/structure.json", files)
         self.assertFalse(any(key.startswith(f"jobs/{source.id}/") for key in files))
+
+        # A generated simulation may run while this exact scan remains loaded.
+        with patch.object(server, "RUNS_DIR", self.runs), patch.object(server.S, "gl_available", return_value=False):
+            server.api_sim_start(dict(req, source="random", seed=19, blocks=3, stock_pose="side"))
+            generated = self.app.jobs.current
+            generated.thread.join(4)
+        self.assertEqual(generated.progress["stock_source"], {"source": "random", "seed": 19,
+                                                              "count": 3, "starting_poses": "side"})
+        self.assertEqual(self.app.scan["job"], source.id)
 
 
 if __name__ == "__main__":

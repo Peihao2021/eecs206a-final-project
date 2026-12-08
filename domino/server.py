@@ -327,13 +327,17 @@ def _progress_hook(job: Job, feed: LiveFeed | None = None):
 @app.post("/api/sim/start")
 def api_sim_start(data: dict = Body(...)):
     s = _structure(data["structure"])
+    source = data.get("source", "random")
     with ST.lock:
-        verdict = Gn.check(s, ST.cfg, ST.gw)
+        cfg = ST.cfg
+        scan = ST.scan if source == "scan" else None
+        expected_scan = data.get("scan_job")
+        if source == "scan" and expected_scan is not None and (scan or {}).get("job") != expected_scan:
+            _bad("The Step 7 scan changed. Review the latest snapshot before starting the simulation.", 409)
+        verdict = Gn.check(s, cfg, ST.gw)
     if not verdict["ok"]:
         _bad(verdict["errors"][0]["msg"])
-    cfg = ST.cfg
-    scan = ST.scan if data.get("source") == "scan" else None
-    if data.get("source") == "scan" and scan is None:
+    if source == "scan" and scan is None:
         _bad("scan the work areas before starting a simulation with scanned blocks")
     if scan and scan.get("unconfirmed_existing"):
         blocks = ", ".join(f"#{i}" for i in scan["unconfirmed_existing"])
@@ -345,19 +349,24 @@ def api_sim_start(data: dict = Body(...)):
     if scan is None:
         seed = int(data.get("seed", cfg["sim"]["supply_seed"]))
         n_supply = int(data.get("blocks", sum(cfg.inventory.values())))
+        stock_pose = data.get("stock_pose", "upright")
         try:
             kinds = simsetup.supply_kinds(cfg, n_supply, seed, target_kinds)
-            orients = simsetup.supply_orients(n_supply, seed, data.get("stock_pose", "upright"))
+            orients = simsetup.supply_orients(n_supply, seed, stock_pose)
         except ValueError as e:
             _bad(str(e))
+        stock_source = {"source": "random", "seed": seed, "count": n_supply, "starting_poses": stock_pose}
     else:
         kinds = scan["kinds"]
+        stock_source = {"source": "scan", "scan_job": scan.get("job"),
+                        "scanned_at": scan.get("time"), "count": len(kinds)}
     guard = cfg["motion"]["guarded_place"] if data.get("guard") is None else bool(data["guard"])
     record_video = bool(data.get("record_video", True))
     fp = _fingerprint(s, cfg, guard)
 
     def run(job: Job):
         ST.last_sim_ok = None
+        job.set(stock_source=stock_source)
         run_dir = RUNS_DIR / job.id
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "structure.json").write_text(json.dumps(s.to_json(), indent=1))
@@ -453,7 +462,8 @@ def api_sim_start(data: dict = Body(...)):
         job.result = {"ok": ok, "report": rep.to_json(), "placement": errs,
                       "video": f"/runs/{job.id}/rollout.mp4" if video and video.frames else None, "image": image,
                       "gl_renderer": renderer, "record_video": record_video,
-                      "twin": scan is not None, "release_trim_mm": cfg.release_trim_mm, "guarded": guard}
+                      "twin": scan is not None, "stock_source": stock_source,
+                      "release_trim_mm": cfg.release_trim_mm, "guarded": guard}
         (run_dir / "result.json").write_text(json.dumps(job.result, indent=1, default=float))
         if ok:
             if cfg is ST.cfg:
@@ -465,7 +475,12 @@ def api_sim_start(data: dict = Body(...)):
             job.error = rep.error
 
     try:
-        job = ST.jobs.start("sim", run, "simulation rollout", sink=_sink())
+        with ST.lock:
+            if cfg is not ST.cfg:
+                _bad("The station configuration changed. Review the simulation settings and try again.", 409)
+            if scan is not None and scan is not ST.scan:
+                _bad("The Step 7 scan changed. Review the latest snapshot before starting the simulation.", 409)
+            job = ST.jobs.start("sim", run, "simulation rollout", sink=_sink())
     except RuntimeError as e:
         _bad(str(e), 409)
     return {"job": job.id}
@@ -591,7 +606,8 @@ def _status() -> dict:
            "last_marker_check": ST.last_marker_check,
            "calibration": Config.calibration_status(robot_name()), "workspace": cfg["workspace"],
            "gripper": cfg["gripper"], "scan_error": ST.scan_error, "scan": None if scan is None else
-           {"count": len(scan["detections"]), "age": time.time() - scan["time"], "detections": scan["detections"],
+           {"job": scan.get("job"), "time": scan["time"], "count": len(scan["detections"]),
+            "age": time.time() - scan["time"], "detections": scan["detections"],
             "counts": None if scan.get("unconfirmed_existing") else dict(Counter(scan["kinds"])),
             "inventory": scan.get("inventory")},
            "sim_ok": ST.last_sim_ok is not None, "max_speed": cfg["real"]["max_speed"],
@@ -1158,7 +1174,8 @@ def api_real_scan(data: dict = Body(default={})):
                       "inventory": ex.inventory, "unconfirmed_existing": dict(ex.unconfirmed_existing)}
 
     try:
-        job = ST.jobs.start("scan", run, "scan the table", sink=_sink())
+        with ST.lock:
+            job = ST.jobs.start("scan", run, "scan the table", sink=_sink())
     except RuntimeError as e:
         _bad(str(e), 409)
     return {"job": job.id}

@@ -49,6 +49,11 @@ class NoPickPlan(TaskError):
     """No pick-and-place could be planned. No grasp or release was attempted."""
 
 
+def _route_summary(examples: dict[str, str], fallback: str) -> str:
+    """Each named strategy or leg contributes one representative rejection."""
+    return " | ".join(f"{route}: {reason}" for route, reason in examples.items()) or fallback
+
+
 class _stage:
     """Prefix planning errors with the phase they came from ('place: fingers hit block 3')."""
 
@@ -1604,12 +1609,15 @@ class Executor:
         if not opts:
             raise NoPickPlan(f"no collision-free {sb_filter} release for block {step.block}")
         disp = self.touch_shift(step)
-        last = "no candidates"
+        last = f"no {sb_filter} grasp fits the observed resting pose"
         missed = set()
         for _ in range(len(self.supply) + 1):
             cands = [s for s in self.supply if not s.used and s.orient == sb_filter and s.kind == step.kind
                      and s.idx not in missed and (source_slot is None or s.idx == source_slot)]
             if not cands:
+                if missed:
+                    slots = ", ".join(f"#{i}" for i in sorted(missed))
+                    raise NoPickPlan(f"close-up could not confirm {sb_filter} {step.kind} supply {slots}")
                 raise NoPickPlan(f"no confirmed {step.kind} {sb_filter} block available for block {step.block}")
             bpoly = self.cfg.build_polygon(0.03)
             stray = {s.idx for s in cands if _inside(bpoly, s.T[:2, 3])}        # standing in the build area: use it first
@@ -1638,7 +1646,7 @@ class Executor:
                             try:
                                 self._supply_pick_ik(sb, gr, q0, min(levels))
                             except P.PlanError as e:
-                                last = str(e)
+                                last = f"supply #{sb.idx} pick: {e}"
                                 continue
                             look_at = sb
                             break
@@ -1648,7 +1656,7 @@ class Executor:
                                                       fc, disp, levels, release_site=step.block)
                         except P.PlanError as e:
                             if "resting pose" not in str(e):
-                                last = str(e)
+                                last = f"supply #{sb.idx}: {e}"
                             self._restore(snap)
                             continue
                         tight = self._pick_fc < 0.006
@@ -1815,40 +1823,41 @@ class Executor:
                 clear.append(d)
         return clear
 
-    def _observed_staging_sites(self, kind, knock):
-        """Check the swept region against the layout, obstacles and up to three fresh camera views."""
-        width, back, front = bounds = self._staging_bounds(kind, knock)
+    def _observed_staging_sites(self, kind, knock, *, allow_turn=False):
+        """Certify turn clearance and push directions independently with up to three wrist views."""
+        bounds = self._staging_bounds(kind, knock)
+        turn_bounds = self._staging_bounds(kind, False) if allow_turn and knock else None
         supply = self.cfg.supply_polygon()
         build = self.cfg.build_polygon()  # the working rectangle already includes finger clearance
         build_axes = np.diff(build[:3], axis=0)
+
+        def fits(xy, across, d, size, inside_supply):
+            width, back, front = size
+            rect = xy + np.array([width * across - back * d, -width * across - back * d,
+                                  -width * across + front * d, width * across + front * d])
+            if inside_supply and not all(_inside(supply, pt) for pt in rect):
+                return False
+            # Separating axes of the two rectangles. Reserve the entire footprint from the build area.
+            axes = np.array([across, d, *build_axes]).T
+            rp, bp = rect @ axes, build @ axes
+            if not np.any((rp.max(0) < bp.min(0)) | (bp.max(0) < rp.min(0))):
+                return False
+            for slot, pose in self.world.block_T.items():
+                delta = (pose[:2, 3] - xy) @ axes[:, :2]
+                half = self.world.block_dims(slot) @ abs(pose[:2, :3].T @ axes[:, :2]) / 2
+                if abs(delta[0]) <= width + half[0] and -back - half[1] <= delta[1] <= front + half[1]:
+                    return False
+            return True
+
         candidates = []
         for xy, u, v in self._staging_sites():
             inside_supply = _inside(supply, xy)
             for across, along in ((u, v), (v, -u)):
-                dirs = []
-                for d in ((along, -along) if knock else (along,)):
-                    rect = xy + np.array([width * across - back * d, -width * across - back * d,
-                                          -width * across + front * d, width * across + front * d])
-                    if inside_supply and not all(_inside(supply, pt) for pt in rect):
-                        continue
-                    # Separating axes of the two rectangles. Reserve the entire
-                    # working corridor from the build area, including its corners.
-                    axes = np.array([across, d, *build_axes]).T
-                    rp, bp = rect @ axes, build @ axes
-                    if not np.any((rp.max(0) < bp.min(0)) | (bp.max(0) < rp.min(0))):
-                        continue
-                    # Include the extents of tilted blocks and unidentified obstacles.
-                    blocked = False
-                    for slot, pose in self.world.block_T.items():
-                        delta = (pose[:2, 3] - xy) @ axes[:, :2]
-                        half = self.world.block_dims(slot) @ abs(pose[:2, :3].T @ axes[:, :2]) / 2
-                        if abs(delta[0]) <= width + half[0] and -back - half[1] <= delta[1] <= front + half[1]:
-                            blocked = True
-                            break
-                    if not blocked:
-                        dirs.append(d)
-                if dirs:
-                    candidates.append((xy, across, dirs))
+                dirs = [d for d in ((along, -along) if knock else (along,))
+                        if fits(xy, across, d, bounds, inside_supply)]
+                turn = turn_bounds and fits(xy, across, along, turn_bounds, inside_supply)
+                if dirs or turn:
+                    candidates.append((xy, across, dirs, along if turn else None))
         tried = set()
         origins = []
         plans = 0
@@ -1870,11 +1879,13 @@ class Executor:
             origins.append(origin)
             cloud = self._staging_cloud(origin)
             for i in pending:
-                xy, across, dirs = candidates[i]
-                clear = self._staging_surface(xy, across, dirs, cloud=cloud, bounds=bounds)
-                if clear:
+                xy, across, dirs, turn_axis = candidates[i]
+                clear = self._staging_surface(xy, across, dirs, cloud=cloud, bounds=bounds) if dirs else []
+                turn_clear = (bool(clear) if not knock else turn_axis is not None and bool(
+                    self._staging_surface(xy, across, (turn_axis,), cloud=cloud, bounds=turn_bounds)))
+                if clear or turn_clear:
                     tried.add(i)
-                    yield xy, across, clear
+                    yield xy, across, clear if knock else [], turn_clear
                     plans += 1
                     if plans >= 12:
                         return
@@ -1981,7 +1992,7 @@ class Executor:
                 finally:
                     self._restore(s2)
             else:
-                raise P.PlanError(last)
+                raise P.PlanError(f"re-grasp after landing: {last}")
         finally:
             self._restore(snap)
         if not execute:
@@ -2015,21 +2026,29 @@ class Executor:
         missed = {b.idx for b in sources if not any(G.pick_ok(b.T, gr) and self.world.ik(b.T @ gr.T_block_tcp, seed=q)
                                                     for gr in grasps)}
         if len(missed) == len(sources):
-            locations = ", ".join(f"#{sb.idx} ({sb.T[0, 3]:.3f}, {sb.T[1, 3]:.3f})" for sb in sources)
-            raise NoPickPlan(f"all confirmed {source} {step.kind} stock is out of reach for the staging pick. "
-                             f"Checked supply {locations} (base XY in metres).")
-        last = "no observed patch with room for the gripper and block"
+            reasons = {}
+            for sb in sources:
+                reason = ("pick pose out of reach" if any(G.pick_ok(sb.T, gr) for gr in grasps)
+                          else "no staging grasp fits the observed resting pose")
+                reasons.setdefault(reason, []).append(f"#{sb.idx} ({sb.T[0, 3]:.3f}, {sb.T[1, 3]:.3f})")
+            details = " | ".join(f"{reason}: {', '.join(locations)}" for reason, locations in reasons.items())
+            raise NoPickPlan(f"cannot pick confirmed {source} {step.kind} stock for staging "
+                             f"(supply ID and base XY in metres). {details}")
+        last = ("no observed patch with room for the gripper and block. Leave a visible empty patch "
+                "in the supply area or in the strip between the supply and build areas.")
+        examples = {}
         knock = stage_orient == "upright" and step.orient == "flat"
-        for xy, heading, dirs in self._observed_staging_sites(step.kind, knock):
+        for xy, heading, dirs, turn_clear in self._observed_staging_sites(step.kind, knock, allow_turn=source != "upright"):
             try:
-                return self._stage_at(step, xy, heading, dirs, sources, grasps, stage_orient, missed)
+                return self._stage_at(step, xy, heading, dirs, turn_clear, sources, grasps, stage_orient, missed, examples)
             except P.PlanError as e:
                 last = str(e)
                 if len(missed) == len(sources):
                     break
-        raise NoPickPlan(f"cannot stage a {step.kind} block for {step.orient} placement: {last}")
+        raise NoPickPlan(_route_summary(examples, last))
 
-    def _stage_at(self, step: A.Step, xy, u, dirs, sources, grasps, stage_orient, missed) -> tuple[SupplyBlock, np.ndarray | None]:
+    def _stage_at(self, step: A.Step, xy, u, dirs, turn_clear, sources, grasps, stage_orient, missed,
+                  examples: dict[str, str]) -> tuple[SupplyBlock, np.ndarray | None]:
         source = sources[0].orient
         plane = self.plane_at(xy)
         T_stage = g.block_pose_on(plane.frame(xy, float(np.arctan2(u[1], u[0]))), stage_orient, self.cfg.dims_for(step.kind))
@@ -2047,13 +2066,16 @@ class Executor:
                         Tp = T_place.copy()
                         Tp[2, 3] += self.mo["place_drop"]
                         snap = self._snapshot()
+                        leg = "supply to staging patch"
                         try:
                             acts, q_end = self.plan_cycle(q0, sb, gr, Tp, T_stage, (), True)
                             ghost = SupplyBlock(sb.idx, stage_orient, T_stage, kind=sb.kind)
-                            ok_dir = self._staged_followup(step, ghost, q_end, dirs, prefer_turn=source != "upright")
+                            leg = "staging patch to target"
+                            ok_dir = self._staged_followup(step, ghost, q_end, dirs, turn_clear=turn_clear)
                         except P.PlanError as e:
                             if "resting pose" not in str(e):
                                 last = str(e)
+                                examples.setdefault(leg, f"supply #{sb.idx}, patch XY ({xy[0]:.3f}, {xy[1]:.3f}) m: {e}")
                             self._restore(snap)
                             continue
                         if self.refine_on and not sb.refined:
@@ -2086,13 +2108,14 @@ class Executor:
             if not self.refine(look_at):
                 missed.add(look_at.idx)
                 last = f"could not confirm the {source} {step.kind} staging pick in a close view"
+                examples.setdefault("staging close-up", f"supply #{look_at.idx}: {last}")
         raise P.PlanError(last)
 
-    def _staged_followup(self, step, ghost, q_end, dirs, prefer_turn):
+    def _staged_followup(self, step, ghost, q_end, dirs, turn_clear):
         """Preflight the next operation. A direction is returned only for a required knock-down."""
-        last = "no collision-free re-grasp from this heading"
+        examples = {}
         can_knock = step.orient == "flat" and ghost.orient == "upright"
-        if not can_knock or prefer_turn:
+        if turn_clear:
             supports = tuple(self.slot_of[s] for s in step.supports)
             for gr, T_place, fc in self._place_options(step, ghost.orient):
                 if not G.pick_ok(ghost.T, gr):
@@ -2103,7 +2126,7 @@ class Executor:
                                     step.slide, fc, self.touch_shift(step), release_site=step.block)
                     return None
                 except P.PlanError as e:
-                    last = str(e)
+                    examples.setdefault("re-grasp at patch", str(e))
                 finally:
                     self._restore(snap)
         if can_knock:
@@ -2112,8 +2135,8 @@ class Executor:
                     self._knock(step, ghost, d, q0=q_end, execute=False)
                     return d
                 except P.PlanError as e:
-                    last = str(e)
-        raise P.PlanError(last)
+                    examples.setdefault("knock-down at patch", str(e))
+        raise P.PlanError(_route_summary(examples, "no collision-free re-grasp from this heading"))
 
     def _plan_supply_knock(self, step, sb, mid):
         axis = sb.T[:2, 2] / max(np.linalg.norm(sb.T[:2, 2]), 1.e-9)
@@ -2130,12 +2153,13 @@ class Executor:
         """Flat target.  Preference: a block that already lies flat -> knock one over where it stands
         (only if there is generous room) -> carry one to the staging spot and knock it over there."""
         mode = self.mo.get("knock_mode", "auto")
+        problems = {}
         if any(s.orient == "flat" and s.kind == step.kind and not s.used for s in self.supply):
             try:
                 return self.do_pick_place(step, "flat", "flat block")
             except NoPickPlan as e:
+                problems.setdefault("pick flat stock", str(e))
                 self.log(f"  the flat block on the table is not usable ({e})")
-        last = "no upright block left in the supply area"
         moved_stock = False
         missed = set()
         for attempt in range(4):
@@ -2151,13 +2175,13 @@ class Executor:
                         if self.refine_on and not c.refined:
                             if not self.refine(c):
                                 missed.add(c.idx)
-                                last = f"could not confirm supply #{c.idx} before knock-down"
+                                problems.setdefault("in-place knock-down", f"could not confirm supply #{c.idx} in a close-up")
                                 continue
                             # The closer observation can change both the push axis
                             # and robot joints. Recheck the corridor and entire plan.
                             heading, trial = self._plan_supply_knock(step, c, mid)
                     except P.PlanError as e:
-                        last = str(e)
+                        problems.setdefault("in-place knock-down", f"supply #{c.idx}: {e}")
                         continue
                     sb, d, planned = c, heading, trial
                     break
@@ -2166,7 +2190,7 @@ class Executor:
                     sb, d = self._stage(step)
                     moved_stock = True
                 except NoPickPlan as e:
-                    last = str(e)
+                    problems.setdefault("stage for knock-down", str(e))
             if sb is None:
                 break
             self.log(f"  knocking supply #{sb.idx} over")
@@ -2176,22 +2200,23 @@ class Executor:
                 moved_stock = True
                 landed_flat = self._execute_knock(sb, *planned)
             except P.PlanError as e:
-                last = str(e)
+                problems.setdefault("knock-down", f"supply #{sb.idx}: {e}")
                 sb.failed += 1
                 continue
             if not landed_flat:
                 sb.failed += 1
-                last = "the block did not fall flat"
+                problems.setdefault("landing", f"supply #{sb.idx} did not fall flat")
                 self.log("  the block did not fall flat - trying again")
                 continue
             try:
                 return self.do_pick_place(step, "flat", "after knock-down", source_slot=sb.idx)
             except NoPickPlan as e:
-                last = str(e)
+                problems.setdefault("pick after knock-down", str(e))
                 sb.failed += 1
                 self.log(f"  could not pick the knocked-down block ({e}) - trying another one")
         error = TaskError if moved_stock else NoPickPlan
-        raise error(f"cannot produce a flat block for block {step.block}: {last}")
+        raise error(f"cannot produce a flat block for block {step.block}: "
+                    + _route_summary(problems, "no upright block left in the supply area"))
 
     def _fail(self, msg: str):
         raise TaskError(msg)
@@ -2510,7 +2535,7 @@ class Executor:
             if not observed_only:
                 for xy in self._free_supply_spots()[:8]:
                     yield xy, yaw, "supply area"
-            for xy, heading, _ in self._observed_staging_sites(sb.kind, knock=False):
+            for xy, heading, _, _ in self._observed_staging_sites(sb.kind, knock=False):
                 yield xy, float(np.arctan2(heading[1], heading[0])), "depth-checked staging area"
 
         for xy, heading, destination in destinations():
@@ -2755,19 +2780,28 @@ class Executor:
             for staged in ((False, True) if direct else (True,)):
                 priority = (source not in stray, reserved, staged, source != step.orient, source != "upright", source)
                 choices.append((priority, source, staged))
-        problems = []
+        problems = {}
+
+        def record(route, error):
+            problems[route] = str(error)
+            self.log(f"  block #{step.block}, {route}: {error}")
+
         for _, source, staged_move in sorted(choices):
+            route = f"{'stage' if staged_move else 'direct'} {source} to {step.orient}"
             try:
                 if not staged_move:
                     try:
                         return self.do_pick_place(step, source, f"{source} to {step.orient}")
-                    except NoPickPlan:
+                    except NoPickPlan as e:
                         if source != "upright" or step.orient != "upright":
                             raise
+                        record(route, e)
+                        route = "angled upright pick"
                     # All ordinary top picks failed. Keep the block standing with
                     # a side contact if both the approach and the release are reachable.
                     return self.do_pick_place(step, source, "angled upright pick", angled_upright=True)
                 if source == "upright" and step.orient == "flat":
+                    route = "produce flat stock"
                     return self.do_flat(step)
                 # Flat and side cannot be rotated into each other within the jaw stroke.
                 # High or obstructed structures can also require a top-down final placement.
@@ -2778,10 +2812,12 @@ class Executor:
                 if direction is not None:
                     if not self._knock(step, staged, direction):
                         raise TaskError("could not confirm the staged block after knock-down")
+                route = f"re-grasp after staging {source} stock for {step.orient}"
                 return self.do_pick_place(step, staged.orient, "after staging", source_slot=staged.idx)
             except NoPickPlan as e:
-                problems.append(str(e))
-        raise NoPickPlan(problems[-1])
+                record(route, e)
+        raise NoPickPlan(f"no feasible route for block #{step.block} ({step.kind} {step.orient}). "
+                         + _route_summary(problems, "no matching stock pose"))
 
     # ------------------------------------------------------------------ verification
     def verify(self, structure: Structure, upto: list[int] | None = None, height_offset: float = 0.0) -> dict:

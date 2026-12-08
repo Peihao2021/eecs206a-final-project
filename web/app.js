@@ -535,8 +535,8 @@ function setTab(tab) {
   $$('.tab').forEach((t) => t.classList.toggle('hidden', t.id !== `tab-${tab}`));
   updateView();
   hint();
-  if (tab === 'robot') refreshStatus();
   if (tab === 'sim') showSimulationStock();
+  if (tab === 'robot' || tab === 'sim') refreshStatus();
 }
 function updateView() {
   const sim = S.tab === 'sim', rob = S.tab === 'robot';
@@ -559,18 +559,33 @@ $('#simSpeed').addEventListener('input', () => { $('#simSpeedLbl').textContent =
 async function startSim(twin = false) {
   if (!S.check || !S.check.ok) { toast('The structure is not buildable.', true); setTab('design'); return; }
   if (twin && !releaseTrimSaved()) return;
+  const scanned = twin || $('#simTwin').checked;
+  if (scanned && !S.status?.scan) { showSimulationStock(); return; }
   try {
     S.simVideo = null;
     S.simImage = null;
     $('#simResult').innerHTML = ''; $('#simSteps').innerHTML = ''; $('#toRobotBtn').classList.add('hidden');
-    await api('/api/sim/start', { structure: structure(), speed: +$('#simSpeed').value / 100, seed: +$('#simSeed').value,
-      blocks: +$('#simBlocks').value, stock_pose: $('#simStockPose').value, source: twin || $('#simTwin').checked ? 'scan' : 'random',
+    const stock = scanned ? { source: 'scan', scan_job: S.status.scan.job } : {
+      source: 'random', blocks: +$('#simBlocks').value, seed: +$('#simSeed').value, stock_pose: $('#simStockPose').value
+    };
+    await api('/api/sim/start', { ...stock, structure: structure(), speed: +$('#simSpeed').value / 100,
       guard: $('#simGuard').checked, verify: $('#simVerify').checked, record_video: !twin });
     S.jobKind = 'sim'; S.jobState = 'running';
     $('#simStream').src = `/api/stream/sim?t=${Date.now()}`;
     updateView();
     pollJob();
-  } catch (e) { toast(e.message, true, 6000); }
+  } catch (e) {
+    if (scanned) refreshStatus();
+    if (S.jobState !== 'running') {
+      const status = $('#simStatus');
+      const title = document.createElement('div');
+      title.className = 't';
+      title.textContent = 'Simulation did not start';
+      status.className = 'verdict bad';
+      status.replaceChildren(title, document.createTextNode(e.message));
+    }
+    toast(e.message, true, 6000);
+  }
 }
 $('#simRun').addEventListener('click', () => startSim(false));
 
@@ -602,6 +617,7 @@ function updateSim(j) {
     st.className = 'verdict run';
     const stage = p.steps ? `step ${Math.min((p.current ?? 0) + 1, p.steps.length)} / ${p.steps.length}${p.phase ? ' · ' + p.phase : ''}` : (p.stage || 'starting');
     st.innerHTML = `<div class="t">Simulating… ${stage}</div>`;
+    appendRunStock(st, j);
   }
   renderSteps($('#simSteps'), p.steps, p.current);
 }
@@ -610,7 +626,7 @@ function finishSim(j) {
   const r = j.result;
   if (r && r.ok) {
     st.className = 'verdict ok';
-    st.innerHTML = `<div class="t">✓ Simulation succeeded</div>${r.placement.length} blocks placed · simulation took ${j.elapsed.toFixed(0)} s · simulated robot motion ${r.report.robot_time.toFixed(0)} s` + (r.twin ? ' · digital twin of the real table' : '');
+    st.innerHTML = `<div class="t">✓ Simulation succeeded</div>${r.placement.length} blocks placed · simulation took ${j.elapsed.toFixed(0)} s · simulated robot motion ${r.report.robot_time.toFixed(0)} s`;
     $('#toRobotBtn').classList.remove('hidden');
   } else {
     st.className = 'verdict bad';
@@ -619,6 +635,7 @@ function finishSim(j) {
     title.textContent = `✗ ${j.state === 'stopped' ? 'Stopped' : 'Simulation failed'}`;
     st.replaceChildren(title, document.createTextNode(j.error || r?.report?.error || ''));
   }
+  appendRunStock(st, j);
   if (r && r.placement && r.placement.length) {
     $('#simResult').innerHTML = '<table class="res"><tr><th>block</th><th>position error</th><th>angle error</th></tr>' +
       r.placement.map((e) => e.status === 'no_confirmed_placement'
@@ -688,8 +705,13 @@ $('#stopBtn').addEventListener('click', async () => { try { await api('/api/stop
 async function act(path, body, okMsg) {
   try { const r = await api(path, body); if (okMsg) toast(okMsg); if (r && r.connected !== undefined) renderStatus(r); return r; } catch (e) { toast(e.message, true, 8000); logLine('ERROR: ' + e.message, 'e'); return null; }
 }
+let statusRequest = 0;
 async function refreshStatus() {
-  try { renderStatus(await api('/api/real/status')); } catch (e) { /* server down */ }
+  const request = ++statusRequest;
+  try {
+    const status = await api('/api/real/status');
+    if (request === statusRequest) renderStatus(status);
+  } catch (e) { /* server down */ }
 }
 function tick(id, state) { const t = $(`#tk-${id}`); if (t) t.className = 'tick' + (state ? ` ${state}` : ''); }
 const trimInputs = { table: $('#trimTable'), stack: $('#trimStack') };
@@ -723,6 +745,7 @@ function markerText(check) {
   return `${stage} · ${check.status}${delta} · ${check.message}`;
 }
 function renderStatus(st) {
+  ++statusRequest;
   S.status = st;
   S.connected = !!st.connected;
   const busy = S.jobState === 'running';
@@ -799,7 +822,7 @@ function renderStatus(st) {
     if (ws?.corner_marker) opt.checked = true;
     opt.disabled = !!ws?.corner_marker;
     opt.parentElement.title = ws?.corner_marker
-      ? 'With a registered corner marker, every release checks both the marker and the block.'
+      ? 'After release the wrist checks the marker when visible. Block verification continues using depth when the marker is out of view.'
       : 'Use wrist depth to measure and correct each placement.';
   }
   $('#areaEdit').disabled = busy || !st.connected;
@@ -828,12 +851,9 @@ function renderStatus(st) {
   }
   if (st.scan) {
     $('#scanInfo').textContent = `${snapshotText(st.scan)} · ${st.scan.age.toFixed(0)} s ago`;
-    $('#twinRow').classList.remove('hidden');
   }
   else {
     $('#scanInfo').textContent = st.scan_error ? `Last scan stopped. ${st.scan_error}` : '';
-    $('#twinRow').classList.add('hidden');
-    $('#simTwin').checked = false;
   }
   if (st.release_hold) {
     const info = $('#scanInfo');
@@ -914,6 +934,20 @@ async function packLabData(scope) {
 $('#bundleBtn').addEventListener('click', () => packLabData('latest_job'));
 $('#sessionBundleBtn').addEventListener('click', () => packLabData('session'));
 const workEditor = bindWorkspaceEditor({ api, act, toast, defaultSupplySize: () => CFG.default_supply_size });
+function scanLabel(timestamp) {
+  if (!Number.isFinite(timestamp)) return 'Step 7 table scan';
+  const captured = new Date(timestamp * 1000);
+  return `Step 7 table scan · ${captured.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+}
+function appendRunStock(element, job) {
+  const source = job.result?.stock_source ?? job.progress?.stock_source;
+  const line = document.createElement('div');
+  line.className = 'muted small';
+  if (source?.source === 'scan') line.textContent = `Used ${scanLabel(source.scanned_at)} · ${source.count} blocks`;
+  else if (source?.source === 'random') line.textContent = `Used generated stock · ${source.count} blocks · ${source.starting_poses} starting poses · seed ${source.seed}`;
+  else if (typeof job.result?.twin === 'boolean') line.textContent = job.result.twin ? 'Used the Step 7 table scan' : 'Used generated stock';
+  if (line.textContent) element.append(line);
+}
 function snapshotText(scan) {
   if (!scan.counts) return scan.inventory ? `Scan inventory · ${inventoryText(scan.inventory)}` : `Scanned supply · ${scan.count} blocks`;
   const needed = {};
@@ -924,18 +958,20 @@ function snapshotText(scan) {
   const kinds = new Set([...Object.keys(needed), ...Object.keys(scan.counts)]);
   const totals = [...kinds].map(k => `${k} ${scan.counts[k] || 0} scanned / ${needed[k] || 0} in current design`);
   if (scan.inventory?.unidentified_supply_regions) totals.push(`${scan.inventory.unidentified_supply_regions} unidentified supply regions`);
-  return `Twin snapshot · ${totals.join(' · ') || 'empty table'}`;
+  return `${scanLabel(scan.time)} · ${totals.join(' · ') || 'empty table'}`;
 }
 function showSimulationStock() {
   const scan = S.status?.scan;
-  const twin = $('#simTwin').checked && !!scan;
+  const twin = $('#simTwin').checked;
+  $('#twinRow').classList.toggle('hidden', !scan && !twin);
+  $('#simRun').disabled = twin && !scan;
   $('#simStockPose').disabled = twin;
   $('#simGeneratedStock').classList.toggle('hidden', twin);
   $('#simGeneratedPoses').classList.toggle('hidden', twin);
   const summary = $('#simScanSummary');
   summary.classList.toggle('hidden', !twin);
   if (twin) {
-    summary.textContent = snapshotText(scan);
+    summary.textContent = scan ? snapshotText(scan) : 'This scan is unavailable. Scan again in Step 7 or clear the option to generate a layout.';
   }
 }
 $('#simTwin').onchange = showSimulationStock;
@@ -943,7 +979,7 @@ $('#markerClear').onclick = () => act('/api/real/workspace/marker', { action: 'c
 function showMarkerMethod() {
   const saved = $('#markerMode').value === 'saved_area';
   $('#markerSetupHint').textContent = saved
-    ? 'Save the build area first. Fix the marker flat near the selected corner, with the whole square visible. The wrist measures its offset and angle. Keep it fixed relative to the build area.'
+    ? 'Save the build area first. Fix the marker flat near the selected corner. Registration needs a view of the whole square to measure its offset and angle. Keep it fixed relative to the build area.'
     : 'Place the marker flat outside the selected corner. Align printed +X/+Y with the design axes and leave 5 mm from each black edge to the adjacent plate edge. Registration sets the build area from this fixture.';
   $('#markerRegister').textContent = saved ? 'Register marker for saved area' : 'Locate plate from marker';
 }

@@ -193,7 +193,7 @@ async def main():
             snapshot = {"by_kind": {"thin": {"available": 5, "poses": {"flat": 1, "upright": 4}, "needed": 5}}}
             current = {"by_kind": {"thin": {"available": 4, "poses": {"upright": 4}, "needed": 5}}}
             observed_states = []
-            scan_status = {"scan": {"count": 5, "counts": {"thin": 5, "thick": 2},
+            scan_status = {"scan": {"job": "scan-A", "time": 1796679200, "count": 7, "counts": {"thin": 5, "thick": 2},
                                     "age": 132, "detections": [], "inventory": snapshot}}
             async def status(route):
                 res = await route.fetch()
@@ -282,11 +282,52 @@ async def main():
                 await pg.click('#scanBtn')
             scan = (await scanned.value).post_data_json
             assert scan["speed"] == .25 and scan["structure"]["blocks"], scan
+            job.update(id="twin-test", kind="sim", state="failed", error="No feasible grasp", progress={},
+                       result={"ok": False, "twin": True, "stock_source": {"source": "scan", "count": 7,
+                               "scan_job": "scan-A", "scanned_at": scan_status["scan"]["time"]}})
             async with pg.expect_request('**/api/sim/start') as simulated:
                 await pg.click('#twinBtn')
             twin = (await simulated.value).post_data_json
             assert twin["speed"] == .25 and twin["structure"] == scan["structure"], twin
-            assert twin["source"] == "scan" and twin["record_video"] is False, twin
+            assert twin["source"] == "scan" and twin["scan_job"] == "scan-A" and twin["record_video"] is False, twin
+            assert not {"seed", "blocks", "stock_pose"}.intersection(twin), twin
+            assert not await pg.locator('#simBlocks').is_visible() and not await pg.locator('#simStockPose').is_visible()
+            await pg.wait_for_function("document.querySelector('#simStatus').textContent.includes('Used Step 7 table scan')")
+            await pg.uncheck('#simTwin')
+            assert 'Used Step 7 table scan' in await pg.inner_text('#simStatus')
+            await pg.fill('#simSeed', '19')
+            await pg.fill('#simBlocks', '8')
+            await pg.select_option('#simStockPose', 'side')
+            job.update(id="generated-test", result={"ok": False, "twin": False, "stock_source": {
+                       "source": "random", "count": 8, "starting_poses": "side", "seed": 19}})
+            async with pg.expect_request('**/api/sim/start') as generated:
+                await pg.click('#simRun')
+            params = (await generated.value).post_data_json
+            assert (params["source"], params["stock_pose"], params["seed"], params["blocks"]) == ("random", "side", 19, 8)
+            assert "scan_job" not in params and params["structure"] == twin["structure"]
+            await pg.wait_for_function("document.querySelector('#simStatus').textContent.includes('seed 19')")
+            await pg.check('#simTwin')
+            assert 'Used generated stock' in await pg.inner_text('#simStatus')
+            latest_scan = dict(scan_status["scan"], job="scan-B", time=1796679700, count=8, counts={"thin": 6, "thick": 2})
+            starts = []
+            async def replaced_snapshot(route):
+                starts.append(route.request.post_data_json["scan_job"])
+                if len(starts) == 1:
+                    scan_status["scan"] = latest_scan
+                    await route.fulfill(status=409, json={"detail": "The Step 7 scan changed."})
+                    return
+                job.update(id="twin-retry", result={"ok": False, "twin": True, "stock_source": {
+                           "source": "scan", "count": 8, "scan_job": "scan-B", "scanned_at": latest_scan["time"]}})
+                await route.fulfill(json={"job": "twin-retry"})
+            await pg.route('**/api/sim/start', replaced_snapshot)
+            await pg.click('#simRun')
+            await pg.wait_for_function("document.querySelector('#simStatus').textContent.includes('The Step 7 scan changed.')")
+            await pg.wait_for_function("document.querySelector('#simScanSummary').textContent.includes('thin 6 scanned')")
+            assert starts == ["scan-A"] and await pg.is_checked('#simTwin')
+            await pg.click('#simRun')
+            await pg.wait_for_function("document.querySelector('#simStatus').textContent.includes('Simulation failed')")
+            assert starts == ["scan-A", "scan-B"]
+            errs = [message for message in errs if 'status of 409 (Conflict)' not in message]
             await pg.click('#tabs [data-tab=design]')
             validation = asyncio.Event()
             async def delay_validation(route):
@@ -309,11 +350,18 @@ async def main():
                 assert f"{kind} {scan_status['scan']['counts'][kind]} scanned / {n} in current design" in await pg.inner_text('#simScanSummary')
             reason = "corner-marker measurements from the two wrist headings disagree"
             scan_status.update(scan=None, scan_error=reason)
+            await pg.click('#tabs [data-tab=robot]')
+            await pg.wait_for_function("reason => document.querySelector('#scanInfo').textContent.includes(reason)", arg=reason)
+            await pg.click('#tabs [data-tab=sim]')
+            assert await pg.is_checked('#simTwin') and await pg.is_disabled('#simRun')
+            assert 'unavailable' in await pg.inner_text('#simScanSummary')
+            await pg.uncheck('#simTwin')
+            assert await pg.is_enabled('#simRun') and await pg.input_value('#simSeed') == '19'
             await pg.reload()
             await pg.click('#tabs [data-tab=robot]')
             await pg.wait_for_function("reason => document.querySelector('#scanInfo').textContent.includes(reason)", arg=reason)
             assert not errs, errs
-            print("PASS: lab status, wrist measurements, scan and fast digital twin at the selected 25% speed")
+            print("PASS: lab status, wrist measurements, scanned and generated simulations, changed and unavailable scans")
             await b.close()
             return
         if "--areas" in sys.argv:

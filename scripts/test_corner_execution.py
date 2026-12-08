@@ -7,9 +7,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import cv2
 import numpy as np
 
-from domino import assembly, corner_marker, geometry, perception, server, simsetup, structure
+from domino import assembly, calibration, corner_marker, geometry, perception, server, simsetup, structure
 from domino.backends.sim import SimRobot
 from domino.config import Config
 from domino.executor import Executor
@@ -201,6 +202,34 @@ class CornerExecutionTest(unittest.TestCase):
                             for c in report.marker_checks))
         self.assertTrue(report.verify["ok"])
         self.assertEqual(report.verify["corner_marker"]["status"], "unavailable")
+
+    def test_marker_hidden_at_scan_reappears_after_release(self):
+        look = Executor.look
+        covered = []
+
+        def capture(ex, xy, height, yaw=None, label="look"):
+            frame, Tbc = look(ex, xy, height, yaw, label)
+            if label in ("scan supply", "scan build area", "look at the build corner marker"):
+                tags = calibration.find_tags(frame.color, [corner_marker.DICTIONARY])
+                matching = [t for t in tags if t["id"] == self.reference["marker_id"]]
+                if label == "scan supply":
+                    self.assertFalse(matching, "fixture should leave the build marker outside the supply view")
+                else:
+                    self.assertEqual(len(matching), 1)
+                    # Cover only the ink. The table and RGB-D block observations are still available.
+                    cv2.fillConvexPoly(frame.color, np.rint(matching[0]["corners"]).astype(np.int32), (255, 255, 255))
+                    covered.append(label)
+            return frame, Tbc
+
+        with patch.object(Executor, "look", capture):
+            report, error, _ = self.build()
+        self.assertTrue(report.ok, report.error)
+        self.assertTrue(all(e["ok"] for e in error), error)
+        self.assertEqual(covered, ["scan build area", "look at the build corner marker"])
+        self.assertEqual([(c["phase"], c["status"]) for c in report.marker_checks],
+                         [("preflight", "unavailable"), ("placement", "aligned"), ("placement", "aligned")])
+        self.assertEqual(report.marker_checks[0]["fallback"], "block depth verification")
+        self.assertTrue(report.verify["ok"])
 
 
 if __name__ == "__main__":

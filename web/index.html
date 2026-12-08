@@ -86,10 +86,10 @@
       <h3>Simulation rollout</h3>
       <p class="muted small">The same perception → planning → execution code that drives the real arm runs here against a MuJoCo physics twin (UR7e + Hand-E + wrist depth camera).</p>
       <label>Speed <span id="simSpeedLbl">50%</span><input type="range" id="simSpeed" min="10" max="100" step="5" value="50"></label>
-      <label class="check hidden" id="twinRow"><input type="checkbox" id="simTwin"> use the blocks scanned on the real table (digital twin)</label>
+      <label class="check hidden" id="twinRow"><input type="checkbox" id="simTwin"> Use the latest Step 7 table scan (digital twin)</label>
       <p class="muted small hidden" id="simScanSummary"></p>
       <div class="row" id="simGeneratedStock">
-        <label class="inl">Supply blocks <input type="number" id="simBlocks" min="1" max="12" value="10"></label>
+        <label class="inl">Generated blocks <input type="number" id="simBlocks" min="1" max="12" value="10"></label>
         <label class="inl">Layout seed <input type="number" id="simSeed" value="7"></label>
       </div>
       <label id="simGeneratedPoses">Starting poses <select id="simStockPose"><option value="mixed">Mixed poses</option><option value="upright">All standing</option><option value="side">All on edge</option><option value="flat">All lying flat</option></select></label>
@@ -207,7 +207,7 @@
             <option value="saved_area">Track the saved build area</option>
             <option value="printed_corner">Locate a plate from an aligned corner</option>
           </select></label>
-          <p id="markerSetupHint" class="muted small">Save the build area first. Fix the marker flat near the selected corner, with the whole square visible. The wrist measures its offset and angle. Keep it fixed relative to the build area.</p>
+          <p id="markerSetupHint" class="muted small">Save the build area first. Fix the marker flat near the selected corner. Registration needs a view of the whole square to measure its offset and angle. Keep it fixed relative to the build area.</p>
           <p><a href="/corner-marker-23.pdf" target="_blank" rel="noopener">Print ID 23 template · nominal black edge 50 mm at 100% scale</a></p>
           <label class="inl">Measured black edge [mm] <input id="markerSize" type="number" step="any" min="0" required placeholder="e.g. 47"></label>
           <p class="muted small">Measure the black square without its white margin. Enter the measured side, then register.</p>

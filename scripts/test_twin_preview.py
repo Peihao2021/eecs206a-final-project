@@ -45,6 +45,9 @@ def run_twin(st, design, speed, record, runs, *, should_succeed=True):
     assert not job.thread.is_alive(), "simulation still running"
     assert job.result and job.result["ok"] == should_succeed, job.error
     assert job.result["twin"] and job.result["guarded"] and st.sim_feed.latest()
+    assert job.result["stock_source"] == job.progress["stock_source"] == {
+        "source": "scan", "scan_job": st.scan.get("job"), "scanned_at": st.scan.get("time"),
+        "count": len(st.scan["kinds"])}
     assert job.result["record_video"] == record and "gl_renderer" in job.result
     st.rec.note.assert_any_call("twin_rendering", job=job.id, gl_renderer=job.result["gl_renderer"], record_video=record)
     assert bool(st.last_sim_ok) == should_succeed
