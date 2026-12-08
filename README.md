@@ -48,7 +48,7 @@ cd eecs206a-final-project && git pull && ./run.sh                        # C：�
 | 步骤 | 操作 |
 |---|---|
 | **1 Connect** | 点 `Connect`，状态全 ✓，左侧出现相机画面。 |
-| **2 Observe pose** | `ros2 run ur7e_utils tuck`，夹爪朝正下方、离桌面 35–45 cm → `Save current pose`。 |
+| **2 Observe pose** | `ros2 run ur7e_utils tuck`，夹爪朝正下方、离桌面 35–45 cm → `Save current pose`。相机拍不全桌面时，展开 *Move the arm from here…*：`Point camera down` 先把相机转成朝正下方，再用按钮或勾选 keyboard 后按键微调（W/S/A/D 沿画面上下左右，R/F 升降，Q/E 转动画面，Esc 停止）。每步都做碰撞检查、慢速执行，指尖离桌面至少 12 cm，调到画面最好时再保存。 |
 | **3 Gripper** | pill 与真实夹爪开合状态一致（不一致就点 pill）。看着夹爪回答手指方向：`Side by side`（一左一右）或 `One behind the other`（一近一远）。 |
 | **4 Camera calibration** | 将纸标平贴在搭建台面上，放在相机正下方 35–45 cm，露出四个角和纸外至少三侧桌面。量黑色正方形的边长，按实测毫米数填写（可填小数）→ `Calibrate camera`。机械臂从多个距离测量相机位姿和深度。最后用新画面核对桌面与标记，允许高度差 ±4 mm。证据不足时最多额外换两处视角，可靠的高度差会显示在按钮下方。失败后即可用 `Pack latest task (ZIP)` 导出这次校准的深度帧和判定。 |
 | **5 Fingertip touch-off** | 点 `Auto touch` 自动接近桌面并用腕力确认两次接触。手动测量时点 `Approach only`，在 *Manual* 中逐步下降到刚好压住薄纸，再点 `Set`。每次做完第 4 步都要重做。 |
@@ -117,6 +117,7 @@ cd eecs206a-final-project && git pull && ./run.sh                        # C：�
 .venv/bin/python scripts/batch_test.py                # 预设 + 随机结构
 .venv/bin/python scripts/batch_test.py --stress       # 加入标定残差、深度噪声、摩擦变化、桌面倾斜
 .venv/bin/python scripts/test_calibration.py          # 标定全流程与指尖对准精度
+.venv/bin/python scripts/test_observe_jog.py          # 网页微调观察位姿：方向、原地转动、离桌下限与按键防排队
 .venv/bin/python scripts/test_calibration.py --table-check  # 150 mm 标记的深度、纸边、遮挡与高度差
 .venv/bin/python scripts/test_calibration.py --api-state  # 重标定失败后旧执行资格会失效
 .venv/bin/python scripts/test_planner.py --seeds 6    # RRT 避障，复核轨迹点和插值中点

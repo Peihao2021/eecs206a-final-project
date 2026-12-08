@@ -887,6 +887,50 @@ $('#alignYes').addEventListener('click', async () => { await act('/api/real/grip
 $('#alignNo').addEventListener('click', async () => { await act('/api/real/gripper', { action: 'rotate90' }, 'Closing axis rotated by 90°. Run the motion test again to verify.'); $('#alignAsk').classList.add('hidden'); S.geomFilled = false; });
 $('#obsSave').addEventListener('click', () => act('/api/real/observe', { action: 'save' }, 'Observe pose saved.'));
 $('#obsGo').addEventListener('click', () => act('/api/real/observe', { action: 'goto' }));
+// Jog the arm to a better observe pose from the browser: freedrive is hard on a heavy arm.
+const JOG = { w: { forward_mm: 1 }, s: { forward_mm: -1 }, a: { right_mm: -1 }, d: { right_mm: 1 },
+              r: { up_mm: 1 }, f: { up_mm: -1 }, q: { yaw_deg: 1 }, e: { yaw_deg: -1 } };
+const JOG_TURN = { 5: 3, 20: 10, 50: 15 };
+let jogBusy = false;
+function showView(view) {
+  if (!view) return;
+  const tilt = view.camera_tilt_deg < 3 ? 'looking straight down' : `tilted ${view.camera_tilt_deg.toFixed(0)}° from straight down`;
+  $('#jogInfo').textContent = `Camera ${(view.camera_height_mm / 10).toFixed(1)} cm above the table, ${tilt}.`;
+}
+async function jogMove(body, button) {
+  if (jogBusy) return;           // a held key repeats: drop presses until the current step has finished
+  jogBusy = true;
+  if (button) button.classList.add('active');
+  try {
+    const r = await api('/api/real/observe', body);
+    renderStatus(r);
+    showView(r.view);
+  } catch (e) {
+    if (!/still moving/.test(e.message)) { toast(e.message, true, 6000); logLine('ERROR: ' + e.message, 'e'); }
+  } finally {
+    jogBusy = false;
+    if (button) button.classList.toggle('active', false);
+  }
+}
+function jog(key) {
+  const step = +$('#jogStep').value;
+  const body = { action: 'jog' };
+  for (const [name, sign] of Object.entries(JOG[key])) body[name] = sign * (name === 'yaw_deg' ? JOG_TURN[step] : step);
+  jogMove(body, $(`.jogpad [data-jog="${key}"]`));
+}
+$$('.jogpad button').forEach((b) => b.addEventListener('click', () => jog(b.dataset.jog)));
+$('#jogPointDown').addEventListener('click', () => jogMove({ action: 'point_down' }, $('#jogPointDown')));
+$('#jogKeys').addEventListener('change', (ev) => $('#jogBox').classList.toggle('armed', ev.target.checked));
+window.addEventListener('keydown', (ev) => {
+  if (S.tab !== 'robot' || !$('#jogKeys').checked || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const el = document.activeElement;
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) && el.id !== 'jogKeys') return;
+  const k = ev.key.toLowerCase();
+  if (k === 'escape') { api('/api/stop', {}).then(() => toast('Stop requested.')).catch((e) => toast(e.message, true)); return; }
+  if (!JOG[k]) return;
+  ev.preventDefault();
+  jog(k);
+});
 $('#calibBtn').addEventListener('click', async () => {
   const input = $('#tagSize');
   if (input.validity.badInput || (input.value && !(input.valueAsNumber > 0))) {

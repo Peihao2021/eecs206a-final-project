@@ -118,6 +118,21 @@
       <div class="sec" id="sec-observe">
         <h3><span class="tick" id="tk-observe"></span>2 · Observe pose</h3>
         <p class="muted small">Run <code>ros2 run ur7e_utils tuck</code> (or use freedrive) so that the gripper points straight down, 35–45 cm above the middle of the table, then save. It becomes the home pose that every motion starts from.</p>
+        <details id="jogBox">
+          <summary>Move the arm from here until the camera sees the whole table</summary>
+          <p class="muted small">Steps follow the live image: <b>W/S</b> move the view up/down, <b>A/D</b> left/right, <b>R/F</b> raise/lower the camera, <b>Q/E</b> turn it. Each step is collision-checked and slow; the fingertips stay 12 cm above the table. <b>Esc</b> stops.</p>
+          <div class="row">
+            <button id="jogPointDown">Point camera down</button>
+            <span class="muted small">step</span>
+            <select id="jogStep"><option value="5">5 mm · 3°</option><option value="20" selected>20 mm · 10°</option><option value="50">50 mm · 15°</option></select>
+            <label class="small"><input type="checkbox" id="jogKeys"> keyboard</label>
+          </div>
+          <div class="jogpad">
+            <button data-jog="q" title="Turn the view (Q)">⟲ Q</button><button data-jog="w" title="View up (W)">↑ W</button><button data-jog="e" title="Turn the view (E)">⟳ E</button><button data-jog="r" title="Raise the camera (R)">▲ R</button>
+            <button data-jog="a" title="View left (A)">← A</button><button data-jog="s" title="View down (S)">↓ S</button><button data-jog="d" title="View right (D)">→ D</button><button data-jog="f" title="Lower the camera (F)">▼ F</button>
+          </div>
+          <p class="muted small" id="jogInfo"></p>
+        </details>
         <div class="row"><button id="obsSave">Save current pose</button><button id="obsGo">Go to observe pose</button></div>
       </div>
 

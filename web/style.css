@@ -102,6 +102,10 @@ label.check { display: flex; gap: 8px; align-items: center; }
 .tick.ok { background: var(--ok); border-color: var(--ok); }
 .tick.warn { background: var(--warn); border-color: var(--warn); }
 .jog button { flex: 1; padding: 6px 0; }
+.jogpad { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 8px 0 2px; }
+.jogpad button { padding: 8px 0; }
+.jogpad button.active { background: #2b4a6b; border-color: #4f8ed0; }
+#jogBox.armed summary { color: var(--warn); }
 .seg label { display: inline-flex; gap: 5px; align-items: center; margin: 0; }
 .ask { border: 1px dashed var(--warn); border-radius: 8px; padding: 8px 10px; margin-top: 6px; font-size: 13px; }
 details { margin: 6px 0; } summary { cursor: pointer; color: #c5cfdb; font-size: 13px; }

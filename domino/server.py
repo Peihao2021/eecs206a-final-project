@@ -61,6 +61,7 @@ class AppState:
         self.last_marker_check: dict | None = None
         self.plane: pc.Plane | None = None
         self.touch_lock = threading.Lock()
+        self.jog_lock = threading.Lock()        # one observe-pose jog at a time; key repeats are dropped
         self.touch_ref: dict | None = None     # surface measured for the fingertip touch-off (calibration.touch_prepare)
         self.rec: Recorder | None = None       # records every frame / log line of the real-robot session
         self.llm_key: str | None = None
@@ -788,10 +789,91 @@ def api_real_gripper(data: dict = Body(...)):
     return _status()
 
 
+JOG_MAX_MM = 50.0          # longest single jog step
+JOG_MAX_DEG = 15.0         # largest single turn of the view
+JOG_FLOOR = 0.12           # fingertips stay this far above the table: stock is unknown before the first scan
+
+
+def _view_axes(T_cam: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Horizontal directions that move the live image: (forward = towards the top of the image, right)."""
+    forward = np.r_[-T_cam[:2, 1], 0.0]
+    if np.linalg.norm(forward) < 0.5:
+        # The camera looks sideways (image up is nearly vertical): step along the viewing direction instead.
+        forward = np.r_[T_cam[:2, 2], 0.0]
+    forward /= max(np.linalg.norm(forward), 1e-9)
+    return forward, np.cross(forward, [0.0, 0.0, 1.0])
+
+
+def _view_report(ex: Executor) -> dict:
+    T_cam = ex.T_base_cam(ex.q())
+    tilt = float(np.degrees(np.arccos(np.clip(-T_cam[2, 2], -1.0, 1.0))))
+    return {"camera_height_mm": float((T_cam[2, 3] - ex.z_table(T_cam[:2, 3])) * 1000), "camera_tilt_deg": tilt,
+            "camera_xy_mm": (T_cam[:2, 3] * 1000).tolist()}
+
+
+def _observe_jog(ex: Executor, data: dict) -> None:
+    """Move the camera by one small step relative to the live image. The gripper keeps its orientation
+    apart from an optional turn about the vertical axis through the camera, so the view rotates in place."""
+    q = ex.q()
+    T, T_cam = ex.world.fk(q), ex.T_base_cam(q)
+    forward, right = _view_axes(T_cam)
+
+    def step(key, limit):
+        value = float(data.get(key) or 0.0)
+        if not np.isfinite(value):
+            _bad(f"invalid {key}")
+        return float(np.clip(value, -limit, limit))
+
+    shift = (step("forward_mm", JOG_MAX_MM) * forward + step("right_mm", JOG_MAX_MM) * right
+             + step("up_mm", JOG_MAX_MM) * np.array([0.0, 0.0, 1.0])) / 1000.0
+    yaw = np.radians(step("yaw_deg", JOG_MAX_DEG))
+    if not np.any(shift) and not yaw:
+        _bad("nothing to move")
+    goal = T.copy()
+    goal[:3, 3] += shift
+    if yaw:
+        turn, pivot = g.rot_z(yaw), T_cam[:3, 3] + shift
+        goal[:3, :3] = turn @ goal[:3, :3]
+        goal[:3, 3] = pivot + turn @ (goal[:3, 3] - pivot)
+    floor = ex.z_table(goal[:2, 3]) + JOG_FLOOR
+    if goal[2, 3] < floor and goal[2, 3] < T[2, 3] - 1e-4:
+        _bad(f"the fingertips would come within {JOG_FLOOR * 100:.0f} cm of the table - move up instead "
+             f"(blocks on the table are unknown before the first scan)")
+    path = P.plan_cartesian(ex.world, q, goal, **ex._kw(clearance=ex.mo["clearance"]))
+    ex.run_actions([Action("traj", ex._traj(path, fine=True, label="jog the observe view"))])
+
+
+def _point_camera_down(ex: Executor) -> None:
+    """Turn the camera to look straight down from where it is now (e.g. after `tuck` faces it at a wall)."""
+    q = ex.q()
+    T_cam = ex.T_base_cam(q)
+    heading = float(np.arctan2(T_cam[1, 0], T_cam[0, 0]))       # keep the image's sideways direction
+    height = float(np.clip(T_cam[2, 3] - ex.z_table(T_cam[:2, 3]), 0.30, ex.cfg["workspace"]["observe_height"]))
+    goal, _ = ex.look_q(T_cam[:2, 3], height, long_axis=heading, seed=q)
+    if np.abs(goal - q).max() > 2.6:
+        _bad("pointing the camera down here needs a very large joint motion - bring the arm closer with "
+             "`ros2 run ur7e_utils tuck` first")
+    ex.move_joint(goal, "point the camera down", clearance=ex.mo["clearance"])
+
+
 @app.post("/api/real/observe")
 def api_real_observe(data: dict = Body(...)):
     r = _robot()
     act = data.get("action")
+    if act in ("jog", "point_down"):
+        _idle()
+        if not ST.jog_lock.acquire(blocking=False):
+            _bad("still moving", 409)
+        try:
+            ex = _executor()
+            _observe_jog(ex, data) if act == "jog" else _point_camera_down(ex)
+            return {**_status(), "view": _view_report(ex)}
+        except (RobotError, P.PlanError, TaskError) as e:
+            _bad(str(e), 500)
+        except Stopped:
+            _bad("stopped", 409)
+        finally:
+            ST.jog_lock.release()
     try:
         if act == "save":
             q = r.get_q()
