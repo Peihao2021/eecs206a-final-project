@@ -972,6 +972,15 @@ class Executor:
                 self.log(f"build plate: table z = {tb.z_at(b['center']) * 1000:.1f} mm, tilt {tb.tilt_deg:.2f} deg")
             if ws.get("corner_marker"):
                 self._preflight_marker(frame, Tbc, bool(junk or info.get("rejected")))
+            elif self.table_build is not None:
+                # No registered corner: still record the raised depth on the plate, so that anything
+                # neither adopted nor identified stops the run before a block is carried there.
+                cloud, _ = pc.deproject(frame.depth, frame.K)
+                T = g.inv_T(self.T_base_build) @ Tbc
+                points = cloud @ T[:3, :3].T + T[:3, 3]
+                half = np.array(b["size"]) / 2 + 0.006
+                raised = points[np.all(abs(points[:, :2]) < half, axis=1) & (points[:, 2] > 0.007)]
+                self._raised_build_points = raised @ self.T_base_build[:3, :3].T + self.T_base_build[:3, 3]
             pc.draw_polygon(dbg, self.cfg.build_polygon(), self.z_table(b["center"]), Tbc, frame.K, (120, 255, 140), 1, "build")
             self.bk.show_debug(dbg, 1.5)
             self.emit(type="detect", image=dbg, detections=[], warnings=[])
@@ -1018,10 +1027,21 @@ class Executor:
         points = self._raised_build_points
         if points is None:
             return
+        eye = self._build_view[1][:3, 3] if self._build_view is not None else None
         for slot, pose in self.world.block_T.items():
             local = (points - pose[:3, 3]) @ pose[:3, :3]
             # Account for the stereo rim and small placement error when checking identities.
-            inside = np.all(abs(local) < self.world.block_dims(slot) / 2 + 0.007, axis=1)
+            half = self.world.block_dims(slot) / 2 + 0.007
+            inside = np.all(abs(local) < half, axis=1)
+            if eye is not None and len(points):
+                # Stereo smears the far edge of a standing block down towards the table. A point whose
+                # line of sight from the camera crosses the block is that block or its depth shadow.
+                origin = (eye - pose[:3, 3]) @ pose[:3, :3]
+                ray = local - origin
+                ray = np.where(abs(ray) < 1e-9, 1e-9, ray)
+                t1, t2 = (-half - origin) / ray, (half - origin) / ray
+                enter, leave = np.minimum(t1, t2).max(axis=1), np.maximum(t1, t2).min(axis=1)
+                inside |= (enter <= leave) & (leave >= 0) & (enter <= 1)
             points = points[~inside]
         if len(points) >= 8:
             _, counts = np.unique(np.floor(points[:, :2] / 0.005).astype(int), axis=0, return_counts=True)
@@ -2816,6 +2836,13 @@ class Executor:
             self.log(f"  existing block #{i} on the build plate: {' / '.join(v['state'] for v in views)} -> {state}")
             if state in ("ok", "absent"):
                 res[i] = {**chosen["surface"], "status": "ok" if state == "ok" else "missing"}
+                if state == "ok" and self._raised_build_points is not None:
+                    # The scan image showed this block displaced and the closer views overruled it.
+                    # Its depth in that image is the block itself, not an unidentified object.
+                    seen = (self._raised_build_points - self.T_base_build[:3, 3]) @ self.T_base_build[:3, :3] * 1000
+                    seen -= np.r_[r["offset_mm"], r.get("top_dz_mm", 0)]
+                    known = np.all((seen > np.asarray(lo) - 7) & (seen < np.asarray(hi) + 7), axis=1)
+                    self._raised_build_points = self._raised_build_points[~known]
                 continue
             volume = self._release_volume(views, kind, b.orient)
             if volume is None:
