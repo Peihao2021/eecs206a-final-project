@@ -52,6 +52,12 @@ PRESETS.update({
     "steps": {"title": "Steps", "only": "thick", "blocks": [("flat", 0, -25, 0), ("flat", 0, 25, 0), ("flat", 0, 25, 0)]},
 })
 
+# A six-block build for the mixed stock in which every block is picked as it will rest: three thick
+# posts, two thin lintels that share the middle post, and a thin cap across both lintels.
+PRESETS["capped_bridge"] = {"title": "Capped double bridge", "only": "mixed",
+                            "blocks": [("upright", 90, -40, 0), ("upright", 90, 0, 0), ("upright", 90, 40, 0),
+                                       ("flat", 0, -25, 0), ("flat", 0, 25, 0), ("flat", 90, 0, 0)]}
+
 # Kinds follow the preset's drop order. Spanning beams have level supports.
 MIXED_PRESETS = {
     "bridge": ("thick", "thick", "thin"),
@@ -66,6 +72,7 @@ MIXED_PRESETS = {
     "double_bridge3": ("thick", "thick", "thick", "thin", "thin"),
     "arch": ("thick", "thick", "thin", "thick"),
     "steps": ("thick", "thick", "thin"),
+    "capped_bridge": ("thick", "thick", "thick", "thin", "thin", "thin"),
 }
 
 # Thin posts under heavy lintels need more bearing area. These x centres bring the posts
