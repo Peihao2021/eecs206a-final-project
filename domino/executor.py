@@ -528,7 +528,33 @@ class Executor:
                 if a.detail:
                     self.log(a.detail)
 
+    def _rise_clear(self, limits: dict):
+        """A stop, a failed step or a withheld grip can leave the empty fingers within the transfer
+        clearance of the table or a block, where no free-space plan may start.  Rise straight up, slowly,
+        until the start satisfies ``limits``.  The transfer that follows is planned with them unchanged."""
+        q = self.q()
+        why = self.world.violation(q, **limits)
+        if why is None or self.world.held is not None:
+            return
+        T = self.world.fk(q)
+        body = self.mo["clearance"] if limits.get("clearance") is None else limits["clearance"]
+        finger = body if limits.get("finger_clearance") is None else limits["finger_clearance"]
+        # 2 mm more than the transfer needs: the measured end of the rise is its start state
+        reached = dict(limits, clearance=body + 0.002, finger_clearance=finger + 0.002)
+        for dz in np.arange(1, 21) * 0.005:
+            Tg = T.copy()
+            Tg[2, 3] += dz
+            try:
+                path = P.plan_cartesian(self.world, q, Tg, step=0.002, **dict(limits, clearance=-1.0, finger_clearance=-1.0))
+            except P.PlanError:
+                return                                   # plan_joint reports the blocked start
+            if self.world.violation(path[-1], **reached) is None:
+                self.log(f"  starting within the transfer clearance ({why}): rising {dz * 1000:.0f} mm straight up first")
+                self.run_actions([Action("traj", self._traj(path, fine=True, label="rise clear"))])
+                return
+
     def move_joint(self, q_goal, label: str = "", carry: bool = False, **kw):
+        self._rise_clear(self._kw(**kw))
         path = P.plan_joint(self.world, self.q(), q_goal, **self._kw(**kw))
         self.run_actions([Action("traj", self._traj(path, carry=carry, label=label))])
 
