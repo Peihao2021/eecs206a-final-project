@@ -50,6 +50,7 @@ main { display: grid; grid-template-columns: 1fr 390px; min-height: 0; }
 h3 { margin: 14px 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: #b9c4d2; }
 .tab > h3:first-child { margin-top: 2px; }
 button, select, input, textarea { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: 7px; padding: 6px 10px; }
+select { max-width: 100%; }
 button { cursor: pointer; }
 button:hover { border-color: #47566a; }
 button:disabled { opacity: .45; cursor: not-allowed; }

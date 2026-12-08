@@ -34,7 +34,7 @@ from .backends.base import RobotError, Stopped  # noqa: E402
 from .backends.ros import BridgeProcess, RosRobot, ros_available  # noqa: E402
 from .backends.sim import SimRobot  # noqa: E402
 from .config import RELEASE_TRIM_LIMIT_MM, RUNS_DIR, WEB_DIR, Config, checked_release_trim_mm, robot_name  # noqa: E402
-from .executor import Action, Executor, TaskError  # noqa: E402
+from .executor import ROUTES, Action, Executor, TaskError  # noqa: E402
 from .jobs import Job, Jobs  # noqa: E402
 from .kinematics import UR  # noqa: E402
 from .recorder import Recorder, SOFTWARE_REVISION, pack_bundle  # noqa: E402
@@ -165,9 +165,19 @@ def _structure(data: dict) -> Structure:
         _bad(f"bad structure: {e}")
 
 
-def _fingerprint(s: Structure, cfg: Config, guarded: bool) -> str:
+def _fingerprint(s: Structure, cfg: Config, guarded: bool, routes: list[str]) -> str:
     blocks = [[b.kind or cfg.default_kind, b.orient, b.yaw, b.x, b.y, b.z] for b in s.blocks]
-    return json.dumps([blocks, cfg.release_trim_mm, guarded], sort_keys=True)
+    return json.dumps([blocks, cfg.release_trim_mm, guarded, routes], sort_keys=True)
+
+
+def _routes(data: dict, cfg: Config) -> list[str]:
+    """Permitted pick routes of a request (list or comma-separated names); the configured ones if it names none."""
+    chosen = data.get("routes") or cfg["motion"].get("routes") or ROUTES
+    if isinstance(chosen, str):
+        chosen = [name.strip() for name in chosen.split(",") if name.strip()]
+    if not isinstance(chosen, (list, tuple)) or not chosen or any(name not in ROUTES for name in chosen):
+        _bad(f"pick routes must be chosen from {', '.join(ROUTES)}")
+    return [name for name in ROUTES if name in chosen]
 
 
 # ============================================================================= design
@@ -352,8 +362,13 @@ def api_sim_start(data: dict = Body(...)):
         n_supply = int(data.get("blocks", sum(cfg.inventory.values())))
         stock_pose = data.get("stock_pose", "upright")
         try:
-            kinds = simsetup.supply_kinds(cfg, n_supply, seed, target_kinds)
-            orients = simsetup.supply_orients(n_supply, seed, stock_pose)
+            if stock_pose == "design":
+                # every block already rests as in the structure, in rows, with one spare of each sort
+                stock = simsetup.design_stock(cfg, s.blocks)
+                kinds, orients, n_supply = [k for k, _ in stock], [o for _, o in stock], len(stock)
+            else:
+                kinds = simsetup.supply_kinds(cfg, n_supply, seed, target_kinds)
+                orients = simsetup.supply_orients(n_supply, seed, stock_pose)
         except ValueError as e:
             _bad(str(e))
         stock_source = {"source": "random", "seed": seed, "count": n_supply, "starting_poses": stock_pose}
@@ -362,8 +377,9 @@ def api_sim_start(data: dict = Body(...)):
         stock_source = {"source": "scan", "scan_job": scan.get("job"),
                         "scanned_at": scan.get("time"), "count": len(kinds)}
     guard = cfg["motion"]["guarded_place"] if data.get("guard") is None else bool(data["guard"])
+    routes = _routes(data, cfg)
     record_video = bool(data.get("record_video", True))
-    fp = _fingerprint(s, cfg, guard)
+    fp = _fingerprint(s, cfg, guard, routes)
 
     def run(job: Job):
         ST.last_sim_ok = None
@@ -384,6 +400,10 @@ def api_sim_start(data: dict = Body(...)):
             unknown = (scan.get("inventory") or {}).get("unidentified_supply_regions", 0)
             if unknown:
                 job.log(f"  twin includes confirmed blocks only; real planning also avoids {unknown} unidentified supply regions")
+        elif stock_pose == "design":
+            supply = simsetup.design_supply(cfg, list(zip(kinds, orients)), seed, plane=plane)
+            job.log("supply laid out as the design needs it: "
+                    + ", ".join(f"{orients.count(o)} {o}" for o in g.ORIENTS if orients.count(o)))
         else:
             supply = simsetup.random_supply(cfg, n_supply, seed, kinds=kinds, orients=orients, plane=plane)
             job.log(f"supply (seed {seed}): " + ", ".join(f"{orients.count(o)} {o}" for o in g.ORIENTS))
@@ -425,7 +445,7 @@ def api_sim_start(data: dict = Body(...)):
             ex = Executor(sim_cfg, sim, log=job.log, on_event=_progress_hook(job, None if video else ST.sim_feed))
             _show_supply_summary(sim, job, kinds, supply, scan)
             ex.set_speed(speed)
-            ex.mo = dict(ex.mo, guarded_place=guard)
+            ex.mo = dict(ex.mo, guarded_place=guard, routes=routes)
             ex.verify_each = bool(data.get("verify", True))
             rep = ex.run(s)
             targets = A.target_poses(s, cfg, target_frame)
@@ -1254,6 +1274,7 @@ def api_real_scan(data: dict = Body(default={})):
     if robot.release_hold:
         _bad(str(robot.release_hold), 409)
     speed = _real_speed(data, ST.cfg["motion"]["speed"])
+    routes = _routes(data, ST.cfg)
     design = _structure(data["structure"]) if "structure" in data else None
     if design is not None:
         with ST.lock:
@@ -1265,16 +1286,23 @@ def api_real_scan(data: dict = Body(default={})):
         ex = _executor(job.log, _progress_hook(job))
         ex.bk.stop_event = job.stop_event
         ex.set_speed(speed)
+        ex.mo = dict(ex.mo, routes=routes)
         job.log(f"scanning the table at {speed * 100:.0f} % speed")
         ex.bk.set_gripper(False)
         dets = ex.scan(need=0, check_build=True)
         ST.plane = ex.table
         # Include work already standing on the build plate in a resumed digital twin.
         need = None
+        shortfall = None
         if design is not None:
             placed = ex._adopt_existing(design)
             need = ex.complete_supply_scan(design, placed, dets)
-        ex._report_inventory(need)
+            open_targets = set(range(len(design.blocks))) - placed - ex._blocked_by_existing(design)
+            shortfall = ex.stock_shortfall(Counter((design.blocks[i].kind or ST.cfg.default_kind, design.blocks[i].orient)
+                                                   for i in open_targets))
+        ex._report_inventory(need, shortfall)
+        if shortfall:
+            job.log(f"NOTE: {shortfall}")
         scanned = ex.supply
         ex.go_home()
         ST.scan = {"job": job.id, "poses": [b.T.tolist() for b in scanned], "kinds": [b.kind for b in scanned],
@@ -1314,7 +1342,8 @@ def api_real_execute(data: dict = Body(...)):
     if missing and not data.get("force"):
         _bad("not ready yet - still to do: " + "; ".join(missing))
     guard = cfg["motion"]["guarded_place"] if data.get("guard") is None else bool(data["guard"])
-    fp = _fingerprint(s, cfg, guard)
+    routes = _routes(data, cfg)
+    fp = _fingerprint(s, cfg, guard, routes)
     if guard and not robot.has_force():
         _bad("set-down by feel needs fresh wrist force feedback; check the sensor before executing", 409)
     speed = _real_speed(data, 0.3)
@@ -1325,13 +1354,14 @@ def api_real_execute(data: dict = Body(...)):
         (run_dir / "structure.json").write_text(json.dumps(s.to_json(), indent=1))
         if ST.rec is not None:
             ST.rec.note("execute", job=job.id, structure=s.to_json(), speed=speed,
-                        release_trim_mm=cfg.release_trim_mm, guarded=guard)
+                        release_trim_mm=cfg.release_trim_mm, guarded=guard, routes=routes)
         ex = _executor(job.log, _progress_hook(job))
         ex.bk.stop_event = job.stop_event
         ex.set_speed(speed)
         ex.verify_each = bool(data.get("verify", True))          # look at every block after placing it, put it right
-        ex.mo = dict(ex.mo, guarded_place=guard)
-        job.log(f"executing on the real robot at {speed * 100:.0f} % speed - keep a hand on the E-stop")
+        ex.mo = dict(ex.mo, guarded_place=guard, routes=routes)
+        job.log(f"executing on the real robot at {speed * 100:.0f} % speed, pick routes: {', '.join(routes)} "
+                f"- keep a hand on the E-stop")
         try:
             rep = ex.run(s)
         finally:
@@ -1346,7 +1376,8 @@ def api_real_execute(data: dict = Body(...)):
     try:
         with ST.lock:
             if cfg is not ST.cfg or (ST.last_sim_ok != fp and not data.get("force")):
-                _bad("simulate this structure with the current release adjustment and contact setting first", 409)
+                _bad("simulate this structure with the current pick routes, release adjustment and contact setting "
+                     "first (press ② again after changing any of them)", 409)
             job = ST.jobs.start("real", run, "real robot execution", sink=_sink())
     except RuntimeError as e:
         _bad(str(e), 409)

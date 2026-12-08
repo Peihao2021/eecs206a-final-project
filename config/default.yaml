@@ -127,6 +127,17 @@ motion:
   check_tol_deg: 7.0           # re-grasp before the 8 degree final placement limit
   learn_release: true          # compensate corroborated horizontal drag on a retry of this block only
   gripper_feedback: true       # use the gripper's own object detection if it can be reached
+  # Ways a supply block may reach its resting pose in the structure. A step only ever uses the ones listed here
+  # (README, "取料路线", gives the order in which stock and routes are tried):
+  #   same     the block already rests as it will in the structure: a top-down pick, a top-down release
+  #   turn     pinch it with a pitched wrist and rotate it in the hand on the way (standing <-> lying)
+  #   knock    push a standing block over on a free patch of table, then pick it lying flat
+  #   regrasp  set it down on a free patch and pick it again with another grasp
+  #   angled   carry a standing block with a pitched wrist when no top-down pick reaches it
+  # [same] is the most predictable: lay the stock out as the design needs it (the scan says what is missing).
+  # The web UI sends its own choice with every scan, simulation and execution.
+  routes: [same, turn, knock, regrasp, angled]
+  plan_budget_s: 60            # longest search for a plan between two robot motions [s]; 0 = no limit
   knock_mode: auto             # auto | inplace | staging  (where upright blocks get knocked over)
   push_height: 0.040
   push_standoff: 0.012

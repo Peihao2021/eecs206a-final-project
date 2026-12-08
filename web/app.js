@@ -442,6 +442,16 @@ async function validate() {
   renderVerdict();
 }
 const MODE = { upright: 'place standing', side: 'place on edge', flat: 'place lying flat' };
+const POSE = { upright: 'standing', side: 'on its long edge', flat: 'lying flat' };
+// The stock a design needs when every block is picked in the pose it will rest in.
+function directStock() {
+  const need = {};
+  for (const b of S.blocks) {
+    const key = `${CFG.block_set === 'mixed' ? (b.kind || CFG.default_kind) + ' ' : ''}${POSE[b.orient]}`;
+    need[key] = (need[key] || 0) + 1;
+  }
+  return Object.entries(need).sort().map(([what, n]) => `${n} ${what}`).join(' · ');
+}
 function appendMessages(parent, messages) {
   if (!messages.length) return;
   const ul = document.createElement('ul');
@@ -461,6 +471,10 @@ function renderVerdict() {
     v.className = 'verdict ok';
     const warnings = c.warnings || [];
     v.innerHTML = `<div class="t">✓ Buildable</div>${c.rules.count} blocks · ${c.rules.height_mm.toFixed(0)} mm tall · stable at every stage (physics check).`;
+    const stock = document.createElement('div');
+    stock.className = 'muted small';
+    stock.textContent = `Stock for direct picks (add a spare of each): ${directStock()}`;
+    v.appendChild(stock);
     appendMessages(v, warnings);
     for (const st of c.plan) {
       const li = document.createElement('li');
@@ -569,7 +583,7 @@ async function startSim(twin = false) {
       source: 'random', blocks: +$('#simBlocks').value, seed: +$('#simSeed').value, stock_pose: $('#simStockPose').value
     };
     await api('/api/sim/start', { ...stock, structure: structure(), speed: +$('#simSpeed').value / 100,
-      guard: $('#simGuard').checked, verify: $('#simVerify').checked, record_video: !twin });
+      guard: $('#simGuard').checked, verify: $('#simVerify').checked, routes: $('#simRoutes').value, record_video: !twin });
     S.jobKind = 'sim'; S.jobState = 'running';
     $('#simStream').src = `/api/stream/sim?t=${Date.now()}`;
     updateView();
@@ -693,7 +707,7 @@ async function tickJob() {
         }
       }
       if (j.kind === 'marker') { toast(j.error || 'Corner registered. Scan the table again.', !!j.error, 6500); }
-      if (j.kind === 'scan') { if (j.error) toast(j.error, true, 8000); }
+      if (j.kind === 'scan') { const short = j.error || j.result?.inventory?.shortfall; if (short) toast(short, true, 12000); }
       refreshStatus();
     }
     updateView();
@@ -1002,6 +1016,7 @@ function snapshotText(scan) {
   const kinds = new Set([...Object.keys(needed), ...Object.keys(scan.counts)]);
   const totals = [...kinds].map(k => `${k} ${scan.counts[k] || 0} scanned / ${needed[k] || 0} in current design`);
   if (scan.inventory?.unidentified_supply_regions) totals.push(`${scan.inventory.unidentified_supply_regions} unidentified supply regions`);
+  if (scan.inventory?.shortfall) totals.push(`⚠ ${scan.inventory.shortfall}`);
   return `${scanLabel(scan.time)} · ${totals.join(' · ') || 'empty table'}`;
 }
 function showSimulationStock() {
@@ -1043,7 +1058,7 @@ $('#markerRegister').onclick = async () => {
   if (await act('/api/real/workspace/marker', {action:'register', corner, size_mm, mode})) pollJob();
 };
 $('#scanBtn').addEventListener('click', async () => {
-  const params = { speed: +$('#realSpeed').value / 100 };
+  const params = { speed: +$('#realSpeed').value / 100, routes: $('#realRoutes').value };
   // Step 7 validates the design on the server even if the editor is still checking it.
   if (S.blocks.length && S.check?.ok !== false) params.structure = structure();
   if (await act('/api/real/scan', params)) pollJob();
@@ -1057,6 +1072,7 @@ $('#twinBtn').addEventListener('click', () => {
   $('#simSpeedLbl').textContent = `${$('#simSpeed').value}%`;
   $('#simGuard').checked = $('#realGuard').checked;
   $('#simVerify').checked = $('#realVerify').checked;
+  $('#simRoutes').value = $('#realRoutes').value;
   setTab('sim');
   startSim(true);
 });
@@ -1064,8 +1080,8 @@ $('#realSpeed').addEventListener('input', () => { $('#realSpeedLbl').textContent
 $('#execBtn').addEventListener('click', async () => {
   if (!S.check || !S.check.ok) { toast('The structure is not buildable.', true); return; }
   if (!releaseTrimSaved()) return;
-  if (!window.confirm('The real robot will start moving.\n\n• leave correctly placed blocks on the build area for the wrist to check\n• nobody inside the workspace\n• one hand on the E-stop\n\nStart?')) return;
-  const job = await act('/api/real/execute', { structure: structure(), speed: +$('#realSpeed').value / 100, verify: $('#realVerify').checked, guard: $('#realGuard').checked });
+  if (!window.confirm(`The real robot will start moving.\n\nPick routes: ${$('#realRoutes').selectedOptions[0].text}\n\n• leave correctly placed blocks on the build area for the wrist to check\n• nobody inside the workspace\n• one hand on the E-stop\n\nStart?`)) return;
+  const job = await act('/api/real/execute', { structure: structure(), speed: +$('#realSpeed').value / 100, verify: $('#realVerify').checked, guard: $('#realGuard').checked, routes: $('#realRoutes').value });
   if (!job) return;
   $('#realResult').innerHTML = '';
   $('#runInventory').textContent = '';
@@ -1082,6 +1098,7 @@ function inventoryText(inventory) {
     materials.push('unconfirmed occupied targets ' + inventory.unconfirmed_targets.map(i => '#' + i).join(', '));
   }
   if (inventory.unidentified_supply_regions) materials.push(`${inventory.unidentified_supply_regions} unidentified supply regions`);
+  if (inventory.shortfall) materials.push(`⚠ ${inventory.shortfall}`);
   return materials.join(' · ');
 }
 function wristMeasurements(block) {
@@ -1223,6 +1240,8 @@ setInterval(() => { if (S.tab === 'robot' && S.connected && S.jobState !== 'runn
   $('#simBlocks').value = CFG.max_blocks;
   $('#simGuard').checked = CFG.motion.guarded_place;
   $('#realGuard').checked = CFG.motion.guarded_place;
+  const configured = [].concat(CFG.motion.routes || []).join(',').replace(/\s/g, '');
+  if ([...$('#simRoutes').options].some((o) => o.value === configured)) $('#simRoutes').value = configured;
   for (const [site, input] of Object.entries(trimInputs)) {
     input.min = -CFG.motion.release_trim_limit_mm[site];
     input.max = CFG.motion.release_trim_limit_mm[site];

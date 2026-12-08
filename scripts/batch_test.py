@@ -72,9 +72,15 @@ def one(job):
             if "tilt" in parts:
                 plane = simsetup.tilted_table(truth, r_tilt, r_dir)
         target_kinds = [b.kind or cfg.default_kind for b in s.blocks]
-        kinds = simsetup.supply_kinds(truth, sum(truth.inventory.values()), seed * 7 + 1, target_kinds)
-        orients = simsetup.supply_orients(len(kinds), seed * 7 + 1, over.get("_stock_pose", "upright"))
-        supply = simsetup.random_supply(truth, len(kinds), seed * 7 + 1, plane=plane, kinds=kinds, orients=orients)
+        if over.get("_stock_pose") == "design":
+            # every block already rests as in the structure, laid out in rows by hand, one spare of each sort
+            stock = simsetup.design_stock(truth, s.blocks)
+            kinds = [kind for kind, _ in stock]
+            supply = simsetup.design_supply(truth, stock, seed * 7 + 1, plane=plane)
+        else:
+            kinds = simsetup.supply_kinds(truth, sum(truth.inventory.values()), seed * 7 + 1, target_kinds)
+            orients = simsetup.supply_orients(len(kinds), seed * 7 + 1, over.get("_stock_pose", "upright"))
+            supply = simsetup.random_supply(truth, len(kinds), seed * 7 + 1, plane=plane, kinds=kinds, orients=orients)
         sim = SimRobot(truth, supply, T_flange_cam=T_cam, table_plane=plane, block_kinds=kinds)
         log = []
         ex = Executor(cfg, sim, log=log.append, verify=bool(over.get("_verify")))
@@ -112,7 +118,8 @@ if __name__ == "__main__":
     ap.add_argument("--set", action="append", help="config override, e.g. --set motion.place_drop=0.002")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--verify", action="store_true", help="check every block after placing it (as on the real robot)")
-    ap.add_argument("--stock-pose", choices=("mixed", "upright", "side", "flat"), default="upright")
+    ap.add_argument("--stock-pose", choices=("mixed", "upright", "side", "flat", "design"), default="upright",
+                    help="'design': each block already rests as in the structure (use with --set 'motion.routes=[\"same\"]')")
     a = ap.parse_args()
     from domino import generator as Gn
     over = _parse(a.set)

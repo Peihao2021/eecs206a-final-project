@@ -59,13 +59,19 @@ class ReleaseSettingsTest(unittest.TestCase):
         structure = generator.preset("bridge", cfg)
         self.st.robot = Mock(release_hold=None)
         self.st.robot.has_force.return_value = True
-        self.st.last_sim_ok = server._fingerprint(structure, cfg, False)
+        routes = server._routes({}, cfg)
+        self.st.last_sim_ok = server._fingerprint(structure, cfg, False, routes)
         config.Config.write_calibration("release_test", {}, step=("handeye", "gripper_axis", "touch"))
         req = {"structure": structure.to_json(), "guard": True}
         with patch.object(server.Gn, "check", return_value={"ok": True}), patch.object(self.st.jobs, "start") as start:
             with self.assertRaisesRegex(HTTPException, "simulate this structure"):
                 server.api_real_execute(req)
-            self.st.last_sim_ok = server._fingerprint(structure, cfg, True)
+            self.st.last_sim_ok = server._fingerprint(structure, cfg, True, routes)
+            # the simulation that unlocks a build must have used the same pick routes
+            with self.assertRaisesRegex(HTTPException, "simulate this structure"):
+                server.api_real_execute({**req, "routes": "same"})
+            with self.assertRaisesRegex(HTTPException, "pick routes must be chosen"):
+                server.api_real_execute({**req, "routes": "same,sideways"})
             self.st.robot.has_force.return_value = False
             with self.assertRaisesRegex(HTTPException, "fresh wrist force"):
                 server.api_real_execute(req)

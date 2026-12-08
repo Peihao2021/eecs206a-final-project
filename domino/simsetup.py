@@ -52,6 +52,71 @@ def random_supply(cfg: Config, n: int, seed: int = 0, orients: list[str] | None 
     return out
 
 
+def design_stock(cfg: Config, blocks, spares: int = 1) -> list[tuple[str, str]]:
+    """(kind, resting pose) of the stock a design needs when every block is picked in the pose it will
+    rest in, plus ``spares`` extra of each sort while the inventory lasts. Lying blocks come first."""
+    need: dict[tuple[str, str], int] = {}
+    for b in blocks:
+        key = (b.kind or cfg.default_kind, b.orient)
+        need[key] = need.get(key, 0) + 1
+    left = {kind: n - sum(v for (k, _), v in need.items() if k == kind) for kind, n in cfg.inventory.items()}
+    if any(n < 0 for n in left.values()):
+        raise ValueError("the design needs more blocks than the inventory holds")
+    order = sorted(need, key=lambda key: (g.block_height(key[1], cfg.dims_for(key[0])), key))
+    for _ in range(spares):
+        for key in order:
+            if left[key[0]] > 0:
+                need[key] += 1
+                left[key[0]] -= 1
+    return [key for key in order for _ in range(need[key])]
+
+
+def design_supply(cfg: Config, stock: list[tuple[str, str]], seed: int = 0, pitch: float = 0.080,
+                  jitter: float = 0.006, yaw_jitter_deg: float = 8.0, plane=None) -> list[np.ndarray]:
+    """Stock put down by hand for direct picks: rows parallel to the edge of the supply area that faces the
+    robot, filled from that edge outwards, a new row for every resting pose, ``pitch`` apart, long axes
+    along the rows. ``jitter`` and ``yaw_jitter_deg`` are how far a person misses each mark."""
+    rng = np.random.default_rng(seed)
+    sup = cfg["workspace"]["supply"]
+    c = np.array(sup["center"], float)
+    yaw0 = np.radians(sup.get("yaw_deg", 0.0))
+    R = g.rot_z(yaw0)[:2, :2]
+    half = np.array(sup["size"], float) / 2 - 0.035
+    to_robot = R.T @ -c                                  # direction of the robot base in the area's own axes
+    depth = int(np.argmax(np.abs(to_robot)))             # the axis that runs away from the robot
+    along = 1 - depth
+    for pitch in sorted({pitch, 0.070}, reverse=True):   # closer together only if they do not fit
+        per_row = int(np.floor(2 * half[along] / pitch + 1e-9)) + 1
+        slots = []                                       # (row, column, blocks in that row) of every block
+        row = -1
+        for k, (_, orient) in enumerate(stock):
+            if k == 0 or orient != stock[k - 1][1] or slots[-1][1] == per_row - 1:
+                row += 1
+                in_row = min(per_row, sum(1 for j in range(k, len(stock)) if stock[j][1] == orient
+                                          and all(stock[i][1] == orient for i in range(k, j))))
+                col = 0
+            else:
+                col = slots[-1][1] + 1
+            slots.append((row, col, in_row))
+        if row * pitch <= 2 * half[depth] + 1e-9:
+            break
+    else:
+        raise RuntimeError("supply area too small for that many blocks")
+    out = []
+    for (kind, orient), (row, col, in_row) in zip(stock, slots):
+        p = np.zeros(2)
+        p[along] = (col - (in_row - 1) / 2) * pitch
+        p[depth] = np.sign(to_robot[depth]) * (half[depth] - row * pitch)
+        p += rng.uniform(-jitter, jitter, 2)
+        yaw = yaw0 + (0.0 if along == 0 else np.pi / 2) + np.radians(rng.uniform(-yaw_jitter_deg, yaw_jitter_deg))
+        dims = cfg.dims_for(kind)
+        if plane is None:
+            out.append(g.block_pose(orient, yaw, c + R @ p, cfg.table_z, dims))
+        else:
+            out.append(g.block_pose_on(plane.frame(c + R @ p, yaw), orient, dims))
+    return out
+
+
 def tilted_table(cfg: Config, tilt_deg: float, direction: float):
     """A table plane tilted by ``tilt_deg`` (down-slope heading ``direction``) through the middle of the workspace."""
     from .perception import Plane

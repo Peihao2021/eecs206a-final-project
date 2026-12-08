@@ -294,6 +294,7 @@ class Config:
             "gripper": d["gripper"],
             "workspace": d["workspace"],
             "motion": {"speed": d["motion"]["speed"], "guarded_place": d["motion"]["guarded_place"],
+                       "routes": d["motion"].get("routes"),
                        "release_trim_mm": self.release_trim_mm, "release_trim_limit_mm": RELEASE_TRIM_LIMIT_MM},
             "real": {"max_speed": d["real"]["max_speed"]},
             "calibration": d.get("_calibration", {}),

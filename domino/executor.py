@@ -67,6 +67,18 @@ class PlanBudget(NoPickPlan):
     """The search for a plan ran too long without the robot moving."""
 
 
+# Ways a supply block may reach its resting pose in the structure (motion.routes). A step never uses a route
+# that is not permitted. Among the permitted ones `same` comes first; `angled` is only tried for a standing
+# target, right after the top-down pick of that standing stock has failed; see Executor._do_step for the rest.
+#   same     pick it in the pose it will rest in: one top-down pick, one top-down release
+#   turn     pinch it with a pitched wrist and rotate it in the hand on the way
+#   knock    push a standing block over on a free patch of table, then pick it lying flat
+#   regrasp  set it down on a free patch and pick it again with another grasp
+#   angled   carry a standing block with a pitched wrist when no top-down pick reaches it
+ROUTES = ("same", "turn", "knock", "regrasp", "angled")
+POSE_TEXT = {"upright": "standing", "side": "on its long edge", "flat": "lying flat"}
+
+
 def _route_summary(examples: dict[str, str], fallback: str) -> str:
     """Each named strategy or leg contributes one representative rejection."""
     return " | ".join(f"{route}: {reason}" for route, reason in examples.items()) or fallback
@@ -252,7 +264,7 @@ class Executor:
         self._label = text
         self.bk.annotate(text, sub)
 
-    def _report_inventory(self, need):
+    def _report_inventory(self, need, shortfall: str | None = None):
         by_kind = {}
         for kind in self.cfg.block_kinds:
             poses = Counter(s.orient for s in self.supply if not s.used and s.kind == kind)
@@ -262,6 +274,8 @@ class Executor:
         self.inventory = {"by_kind": by_kind, "already_placed": len(self.slot_of.keys() - self.unconfirmed_existing.keys()),
                           "unconfirmed_targets": sorted(self.unconfirmed_existing),
                           "unidentified_supply_regions": len(self._unidentified)}
+        if shortfall:
+            self.inventory["shortfall"] = shortfall
         self.emit(type="inventory", inventory=self.inventory)
 
     def _learn_release(self, step, sb, measured):
@@ -348,6 +362,90 @@ class Executor:
                 raise RobotError("contact-guided placement selected, but no fresh wrist force signal is available")
             self._guard_on = requested
         return self._guard_on
+
+    def _routes(self) -> tuple[str, ...]:
+        """The permitted routes, in the fixed order of ROUTES. Nothing configured: all of them."""
+        chosen = self.mo.get("routes") or ROUTES
+        if isinstance(chosen, str):
+            chosen = [name.strip() for name in chosen.split(",") if name.strip()]
+        unknown = sorted(set(chosen) - set(ROUTES))
+        if unknown:
+            raise TaskError(f"unknown pick route(s) {unknown}; choose from {', '.join(ROUTES)}")
+        return tuple(name for name in ROUTES if name in chosen)
+
+    def _route(self, source: str, target: str, staged: bool) -> str:
+        """Name of the route that takes stock resting as ``source`` to a ``target`` resting pose."""
+        if not staged:
+            return "same" if source == target else "turn"
+        return "knock" if (source, target) == ("upright", "flat") else "regrasp"
+
+    def _stock_route(self, source: str, target: str) -> str | None:
+        """First permitted route from a ``source`` resting pose to ``target``, or None."""
+        allowed = self._routes()
+        direct = {source, target} != {"side", "flat"}
+        if (source, target) == ("upright", "flat") and self.mo.get("knock_mode", "auto") != "auto":
+            direct = False
+        for staged in ((False, True) if direct else (True,)):
+            route = self._route(source, target, staged)
+            if route in allowed:
+                return route
+        return None
+
+    def _in_reach(self, sb) -> bool:
+        """Does any top-down pick of this block, as it rests, have an arm solution at all?"""
+        if sb.T is None:
+            return True
+        seed = self._home_seed()
+        return any(G.pick_ok(sb.T, gr) and len(self.world.ik(sb.T @ gr.T_block_tcp, seed=seed)) > 0
+                   for gr in G.grasps_for_target(self.cfg.for_kind(sb.kind), sb.orient, sb.orient))
+
+    def _unsupplied(self, needed: Counter, reach: bool = True) -> Counter:
+        """The (kind, resting pose) targets in ``needed`` that no unused stock reaches by a permitted route.
+        ``reach``: stock that the arm cannot grip where it lies does not count.
+
+        With every route permitted any pose can become any other, so only a restricted choice of
+        routes can leave a target unsupplied here."""
+        allowed = self._routes()
+        if set(allowed) >= {"same", "turn", "knock", "regrasp"}:
+            return Counter()
+        items = [s for s in self.supply if not s.used]
+        stock = [(s.kind, s.orient) for s in items]
+        # A block that is picked as it rests has to be within the arm's reach where it lies.
+        reach = [not reach or key not in needed or self._in_reach(s) for s, key in zip(items, stock)]
+        wants = [key for key in sorted(needed) for _ in range(needed[key])]
+        taken: dict[int, int] = {}                     # stock item -> index of the wanted block it serves
+
+        def assign(w, seen):
+            kind, target = wants[w]
+            for j, (stock_kind, source) in enumerate(stock):
+                route = None if stock_kind != kind or j in seen else self._stock_route(source, target)
+                if route is None or (route == "same" and not reach[j]):
+                    continue
+                seen.add(j)
+                if j not in taken or assign(taken[j], seen):
+                    taken[j] = w
+                    return True
+            return False
+
+        return Counter(wants[w] for w in range(len(wants)) if not assign(w, set()))
+
+    def stock_shortfall(self, needed: Counter) -> str | None:
+        """Can the measured stock supply every (kind, resting pose) in ``needed`` by a permitted route?
+        Returns None, or what to put on the table."""
+        short = self._unsupplied(needed)
+        if not short:
+            return None
+        allowed = self._routes()
+        have = Counter((s.kind, s.orient) for s in self.supply if not s.used)
+        missing = ", ".join(f"{n} more {kind} {POSE_TEXT[pose]}" for (kind, pose), n in sorted(short.items()))
+        table = ", ".join(f"{n} {kind} {POSE_TEXT[pose]}" for (kind, pose), n in sorted(have.items())) or "no usable block"
+        wanted = ", ".join(f"{n} {kind} {POSE_TEXT[pose]}" for (kind, pose), n in sorted(needed.items()) if n)
+        far = [s for s in self.supply if not s.used and (s.kind, s.orient) in short and not self._in_reach(s)]
+        beyond = ("; out of reach where it lies: " + ", ".join(
+            f"supply #{s.idx} ({s.kind} {POSE_TEXT[s.orient]}, {np.linalg.norm(s.T[:2, 3]):.2f} m from the base)" for s in far)
+            + " - move it closer to the robot") if far else ""
+        return (f"the supply does not match the design for the permitted pick routes ({', '.join(allowed)}): "
+                f"needed {wanted}; seen {table}{beyond}; put down {missing}, or permit more routes")
 
     def _ik_free(self, T: np.ndarray, seed, **kw) -> np.ndarray:
         """Closest collision-free IK solution; raises PlanError with the reason."""
@@ -802,13 +900,23 @@ class Executor:
     def complete_supply_scan(self, structure: Structure, placed: set[int], dets: list[pc.Detection]) -> Counter:
         excluded = placed | self._blocked_by_existing(structure)
         need = Counter(b.kind or self.cfg.default_kind for i, b in enumerate(structure.blocks) if i not in excluded)
-        self._search_stock(need, dets)
+        poses = Counter((b.kind or self.cfg.default_kind, b.orient) for i, b in enumerate(structure.blocks)
+                        if i not in excluded)
+        self._search_stock(need, dets, poses=poses)
         return need
 
-    def _search_stock(self, need: Counter, dets: list[pc.Detection], *, alternative=None, tried_slots=()):
+    def _search_stock(self, need: Counter, dets: list[pc.Detection], *, alternative=None, tried_slots=(), poses=None):
         """Search for missing stock, or one more directly usable pose after a failed plan."""
         def missing():
-            return need - Counter(s.kind for s in self.supply if not s.used)
+            short = need - Counter(s.kind for s in self.supply if not s.used)
+            if poses:
+                # Restricted pick routes: a block of the right material that rests the wrong way does not
+                # stand in for one the overview did not accept. Look for that one before reporting a shortfall.
+                by_pose = Counter()
+                for (kind, _), n in self._unsupplied(poses, reach=False).items():
+                    by_pose[kind] += n
+                short = short | by_pose
+            return short
 
         def want_alternative():
             if alternative is None:
@@ -820,7 +928,7 @@ class Executor:
                 q0 = self.q()
                 material = self.cfg.for_kind(kind)
                 grasps = G.grasps_for_target(material, orient, orient)
-                if orient == "upright":
+                if orient == "upright" and "angled" in self._routes():
                     grasps.extend(G.angled_upright_grasps(material))
                 for gr in grasps:
                     if G.pick_ok(sb.T, gr):
@@ -2263,7 +2371,7 @@ class Executor:
         material = self.cfg.for_kind(step.kind)
         grasps = (G.grasps_for_target(material, stage_orient, source) if source == stage_orient or (source, stage_orient) == ("upright", "side")
                   else G.turning_grasps(material, source, stage_orient))
-        if source == stage_orient == "upright":
+        if source == stage_orient == "upright" and "angled" in self._routes():
             grasps.extend(G.angled_upright_grasps(material))
         q = self.q()
         missed = {b.idx for b in sources if not any(G.pick_ok(b.T, gr) and self.world.ik(b.T @ gr.T_block_tcp, seed=q)
@@ -2892,8 +3000,8 @@ class Executor:
         for sb in [s for s in self.supply if not s.used and (_inside(poly, s.T[:2, 3]) or s.idx == fallen_slot)]:
             # Cover a resumed run as well as a fall witnessed by the placement check.
             fallen_post = step.orient == "upright" and sb.kind == step.kind and sb.orient in ("side", "flat")
-            if sb.kind == step.kind and not fallen_post:
-                continue
+            if sb.kind == step.kind and not fallen_post and self._stock_route(sb.orient, step.orient) is not None:
+                continue                 # this step can use it where it is
             if fallen_post:
                 top_down_repair = True
                 if not self._evict(sb, observed_only=True):
@@ -3099,6 +3207,7 @@ class Executor:
         # Prefer a measured part already in the build area or in the requested resting
         # pose. Before converting another part, leave matching stock for later steps.
         # For equal stock priorities prefer a direct grip over two trips through staging.
+        allowed = self._routes()
         choices = []
         for source in counts:
             reserved = source != step.orient and counts[source] <= self._future_orients[step.kind, source]
@@ -3107,9 +3216,15 @@ class Executor:
                 direct = False
             fewest_failures = min(s.failed for s in stock if s.orient == source)
             for staged in ((False, True) if direct else (True,)):
+                if self._route(source, step.orient, staged) not in allowed:
+                    continue
                 priority = (source not in stray, fewest_failures, reserved, staged, source != step.orient,
                             source != "upright", source)
                 choices.append((priority, source, staged))
+        if not choices:
+            seen = ", ".join(f"{n} {POSE_TEXT[pose]}" for pose, n in sorted(counts.items()))
+            raise NoPickPlan(f"no {step.kind} block {POSE_TEXT[step.orient]} is left for block #{step.block} "
+                             f"(seen: {seen}; permitted pick routes: {', '.join(allowed)})")
         problems = {}
 
         def record(route, error):
@@ -3124,7 +3239,7 @@ class Executor:
                     try:
                         return self.do_pick_place(step, source, f"{source} to {step.orient}")
                     except NoPickPlan as e:
-                        if source != "upright" or step.orient != "upright":
+                        if source != "upright" or step.orient != "upright" or "angled" not in allowed:
                             raise
                         record(route, e)
                         route = "angled upright pick"
@@ -3284,6 +3399,11 @@ class Executor:
                                     stock_orients={k: {s.orient for s in self.supply if s.kind == k and not s.used}
                                                    for k in self.cfg.block_kinds} if occupied else None)
             self.emit(type="plan", steps=[s_.to_json() for s_ in steps])
+            if len(self._routes()) < len(ROUTES):
+                self.log(f"pick routes permitted: {', '.join(self._routes())}")
+            shortfall = self.stock_shortfall(Counter((s_.kind, s_.orient) for s_ in steps))
+            if shortfall:
+                raise TaskError(shortfall)
             if placed:
                 self.log(f"resuming: block(s) {sorted(placed)} of the structure already stand in the build area")
             self.log("build order: " + ", ".join(f"#{s_.block}({s_.orient})" for s_ in steps))
