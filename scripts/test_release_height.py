@@ -7,12 +7,14 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 
 from domino import assembly, generator, geometry, simsetup, structure
-from domino.backends.base import RobotBackend, RobotError
+from domino.backends.base import RobotBackend, RobotError, Stopped
+from domino.planner import PlanError
 from domino.backends.ros import RosRobot
 from domino.config import Config
 from domino.executor import Action, Executor, GraspError
@@ -204,6 +206,67 @@ class ReleaseHeight(unittest.TestCase):
         cfg["motion"]["release_trim_stack"] = -.0005
         ex._guard_on = False
         ordinary(beam)
+
+    def test_guarded_turn_uses_checked_stroke_or_restores_original_plan(self):
+        cases = [
+            ("positive first", (0,), [.002, .004], 1, 0),
+            ("positive alternate", (0,), [0., "unreachable", .004], 3, 2),
+            ("no guarded stroke", (0,), [None, .004], 1, 0),
+            ("table placement", (), [0., .004], 1, 0),
+            ("bounded fallback", (0,), [0.] * 25, 17, 0),
+        ]
+        step = SimpleNamespace(block=3, T_target=np.eye(4), slide=None)
+        source_pose = geometry.make_T(p=[.3, -.1, .08])
+        for name, supports, depths, expected_calls, chosen in cases:
+            with self.subTest(name=name):
+                self.ex.world.set_block(0, source_pose)
+                before = self.ex._snapshot()
+                options = [(SimpleNamespace(kind="turn"), geometry.make_T(p=[.45, .1, .2 + i / 1000]), .003)
+                           for i in range(len(depths))]
+                attempts = []
+                def trial(q, sb, grasp, place, *args, **kwargs):
+                    np.testing.assert_equal(self.ex.world.block_T[0], source_pose)
+                    i = len(attempts)
+                    attempts.append(grasp)
+                    self.ex.world.set_block(0, place)
+                    self.ex._pick_fc = (i + 1) * .001
+                    self.ex._bias_used[:] = i + 1
+                    if depths[i] == "unreachable":
+                        raise PlanError("blocked support approach")
+                    return [Action("touch", miss="withhold release on no contact", search_depth=depths[i])], q
+                with patch.object(self.ex, "plan_cycle", side_effect=trial):
+                    gr, T, acts = self.ex._pick_cycle(step, object(), self.robot.get_q(), supports, None,
+                                                       (.006,), options[0], iter(options[1:]), before)
+                self.assertEqual(len(attempts), expected_calls)
+                self.assertIs(gr, options[chosen][0])
+                np.testing.assert_equal(T, options[chosen][1])
+                np.testing.assert_equal(self.ex.world.block_T[0], T)
+                self.assertEqual(self.ex._pick_fc, (chosen + 1) * .001)
+                np.testing.assert_equal(self.ex._bias_used, np.full(2, chosen + 1))
+                self.assertEqual(acts[0].search_depth, depths[chosen])
+                self.assertTrue(acts[0].miss)
+
+    def test_stop_during_guarded_turn_selection(self):
+        self.robot.stop_event.set()
+        option = (SimpleNamespace(kind="turn"), np.eye(4), .003)
+        step = SimpleNamespace(block=3, T_target=np.eye(4), slide=None)
+        with patch.object(self.ex, "plan_cycle", return_value=([Action("touch", search_depth=0.)], None)) as plan:
+            with self.assertRaises(Stopped):
+                self.ex._pick_cycle(step, object(), self.robot.get_q(), (0,), None, (.006,), option,
+                                    iter([option]), self.ex._snapshot())
+        self.assertEqual(plan.call_count, 1)
+        self.assertFalse(self.robot.toggles)
+
+    def test_expired_grasp_comparison_keeps_checked_contact_plan(self):
+        option = (SimpleNamespace(kind="turn"), np.eye(4), .003)
+        checked = [Action("touch", miss="withhold release on no contact", search_depth=0.)]
+        step = SimpleNamespace(block=3, T_target=np.eye(4), slide=None)
+        with patch.object(self.ex, "plan_cycle", return_value=(checked, None)) as plan, patch(
+                "domino.executor.time.monotonic", side_effect=[10., 12.]):
+            _, _, actions = self.ex._pick_cycle(step, object(), self.robot.get_q(), (0,), None,
+                                                (.006,), option, iter([option]), self.ex._snapshot())
+        self.assertIs(actions, checked)
+        self.assertEqual(plan.call_count, 1)
 
 
 def fault_rollouts():

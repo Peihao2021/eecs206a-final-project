@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from itertools import groupby
+from itertools import groupby, islice
 from dataclasses import dataclass, field, replace
 from typing import Callable
 
@@ -139,6 +139,7 @@ class Action:
     detail: str = ""                   # operator message attached to an executed phase
     grip_width: float | None = None    # jaw opening before release, for the measured-pose sweep
     release_site: int | None = None    # final design block, absent for intermediate moves
+    search_depth: float | None = None  # collision-checked travel below the guarded release search centre [m]
 
 
 @dataclass
@@ -1417,7 +1418,7 @@ class Executor:
                         raise
             acts.append(Action("touch", self._traj(search, tcp_v=mo["touch_speed"], label="touch down"), force=mo["place_force"],
                                alt=lower, z_ref=contact_z, backoff=mo.get("place_backoff", 0.0007),
-                               checks=search_limits, world_state=self._snapshot(),
+                               checks=search_limits, world_state=self._snapshot(), search_depth=float(depth),
                                miss=f"no confirmed support contact at the collision-checked search limit "
                                     f"({-depth * 1000:+.1f} mm from the search centre); release withheld; "
                                     "check touch-off and build surface"))
@@ -1599,12 +1600,48 @@ class Executor:
         return self._ik_free(sb.T @ gr.T_block_tcp, q0, opening=self.open_w, ignore=(sb.idx,),
                              clearance=0.003, finger_clearance=finger_clearance, soft=("table",))
 
+    def _pick_cycle(self, step, sb, q0, supports, disp, levels, first, options, before):
+        """Choose a complete cycle before moving. For a guarded turn on a bearing, prefer room to feel contact."""
+        def plan(option):
+            grasp, place, fc = option
+            actions, _ = self.plan_cycle(q0, sb, grasp, place, step.T_target, supports, not supports,
+                                         step.slide, fc, disp, levels, release_site=step.block)
+            return actions
+
+        actions = plan(first)
+        if not supports or first[0].kind not in ("turn", "angled_upright"):
+            return first[0], first[1], actions
+        depth = next((a.search_depth for a in actions if a.search_depth is not None), None)
+        if depth is None or depth >= .0005:
+            return first[0], first[1], actions
+        # Each trial uses the same stock, observed scene, joints and clearance levels.
+        # Keep the original checked cycle and all of its post-planning state as a fallback.
+        fallback_world = self._snapshot()
+        fallback_fc, fallback_bias = self._pick_fc, self._bias_used.copy()
+        deadline = time.monotonic() + 1.5
+        for candidate in islice(options, 16):
+            if time.monotonic() >= deadline:
+                break
+            self._restore(before)
+            self.bk.check_stop()
+            try:
+                trial = plan(candidate)
+            except P.PlanError:
+                continue
+            travel = next((a.search_depth for a in trial if a.search_depth is not None), None)
+            if travel is not None and travel >= .0005:
+                self.log(f"  block #{step.block}: alternate grasp allows {1000 * travel:.1f} mm "
+                         "of guarded travel below the search centre")
+                return candidate[0], candidate[1], trial
+        self._restore(fallback_world)
+        self._pick_fc, self._bias_used = fallback_fc, fallback_bias
+        return first[0], first[1], actions
+
     def do_pick_place(self, step: A.Step, sb_filter: str, label: str, source_slot: int | None = None, *,
                       angled_upright: bool = False) -> SupplyBlock:
         """Find a feasible (supply block, grasp, place pose), take a close-up look at that block, plan
         again with the refined pose and execute the whole cycle."""
         supports = tuple(self.slot_of[s] for s in step.supports)
-        on_table = not step.supports
         opts = self._place_options(step, sb_filter, angled_upright=angled_upright)
         if not opts:
             raise NoPickPlan(f"no collision-free {sb_filter} release for block {step.block}")
@@ -1638,7 +1675,9 @@ class Executor:
                     options = opts
                     if opts[0][0].kind in ("turn", "angled_upright") and (sb.refined or not self.refine_on):
                         options = self._turn_options(sb, opts, q0)
-                    for gr, T_place, fc in options:
+                    options = iter(options)
+                    for option in options:
+                        gr, T_place, fc = option
                         if self.refine_on and not sb.refined:
                             # Only pre-screen the pick. The complete collision-checked cycle needs the fresh pose.
                             if not G.pick_ok(sb.T, gr):
@@ -1652,8 +1691,7 @@ class Executor:
                             break
                         snap = self._snapshot()
                         try:
-                            acts, _ = self.plan_cycle(q0, sb, gr, T_place, step.T_target, supports, on_table, step.slide,
-                                                      fc, disp, levels, release_site=step.block)
+                            gr, T_place, acts = self._pick_cycle(step, sb, q0, supports, disp, levels, option, options, snap)
                         except P.PlanError as e:
                             if "resting pose" not in str(e):
                                 last = f"supply #{sb.idx}: {e}"
