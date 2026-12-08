@@ -78,6 +78,8 @@ robot:
   amax: [3.0, 3.0, 4.0, 5.0, 5.0, 6.0]      # rad/s^2 at speed 100 %
   seed_q: [0.0, -90, 90, -90, -90, 0]       # elbow-up posture used to pick the IK branch (degrees)
   joint_window: [2.6, 1.5, 1.6, 2.6, 1.3, 6.2]   # planner may leave seed_q by at most this [rad]
+  elbow_max_deg: 155           # never fold the elbow further (a calibration view folded the arm into itself; picks at the near supply edge need ~150)
+  self_clearance: 0.015        # min modelled distance between non-adjacent robot links (capsules + cables)
 
 # Everything below is expressed in the robot `base_link` frame (same as `tf2_echo base_link ...`).
 workspace:
@@ -165,6 +167,7 @@ real:
   base_frame: base_link
   tool_frame: wrist_3_link
   max_speed: 1.0               # hard cap on motion.speed for the real robot (the pendant slider scales it again)
+  calib_speed: 0.8             # camera calibration moves (each view waits for the arm to stand still)
   depth_frames: 5              # depth frames averaged (median) per capture
   camera_launch: >-
     ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true

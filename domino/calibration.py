@@ -628,6 +628,14 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
         bk.show_debug(draw_tag(f.color, ob), 1.0)
         return True
 
+    def reachable(T_flange: np.ndarray) -> bool:
+        """The view can be planned without moving: collision-free IK near the start, cable not wound up."""
+        try:
+            q = ex._ik_free(T_flange @ cfg.T_flange_tcp, q0, clearance=0.02, finger_clearance=0.02)
+        except P.PlanError:
+            return False
+        return abs(q[5] - q0[5]) <= np.radians(140)
+
     def goto(T_flange: np.ndarray, tag: str) -> bool:
         try:
             # always the IK solution nearest to the START pose: the wrist cannot wind up the camera cable
@@ -752,18 +760,27 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, n_views, progress, spin, settle
         e2 = np.cross(up, e1)
         h1 = float(np.clip(2.0 * size, 0.27, 0.36))
         n0 = len(samples)
-        k = 0
+        views = []
         for h, order in ((h1, (-1, 0, 1)), (h1 + 0.13, (1, 0, -1))):
             for j in order:
-                bk.check_stop()
-                progress(stage="spin", done=len(probes) + n_views + k, total=total)
-                k += 1
                 phi = j * np.pi / 2
                 x_c = np.cos(phi) * e1 + np.sin(phi) * e2
                 Rc = np.column_stack([x_c, np.cross(-up, x_c), -up])
-                T_cam = g.make_T(Rc, B[:3, 3] + h * up)
-                if goto(T_cam @ g.inv_T(X), f"spin {k}/6"):
-                    grab(f"spin {k}/6", "spin")
+                views.append((len(views) + 1, j, g.make_T(Rc, B[:3, 3] + h * up) @ g.inv_T(X)))
+        # The refinement needs 3 views over 2 headings. Check reach before moving: where the arm
+        # cannot turn above the tag, this stage used to spend a minute collecting unusable views.
+        planned = [v for v in views if reachable(v[2])]
+        spin = len(planned) >= 3 and len({j for _, j, _ in planned}) >= 2
+        if not spin:
+            log(f"spin check skipped without moving: {len(planned)}/6 views reachable over "
+                f"{len({j for _, j, _ in planned})} headings (3 views over 2 headings needed). The result is still "
+                "usable; for the best accuracy put the tag where the arm can turn above it")
+        for k, j, T_flange in planned if spin else []:
+            bk.check_stop()
+            progress(stage="spin", done=len(probes) + n_views + k - 1, total=total)
+            if goto(T_flange, f"spin {k}/6"):
+                grab(f"spin {k}/6", "spin")
+    if spin:
         sp, centres = [], []
         for s in samples[n0:]:
             valid = _corner_errors(X, B, [s], size, K)[0] <= 2.5

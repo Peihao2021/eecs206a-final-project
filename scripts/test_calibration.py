@@ -121,6 +121,40 @@ def run_case(idx: int, verbose: bool) -> dict:
     return out
 
 
+def check_spin_skipped_without_moving():
+    """Where the wrist cannot turn above the tag, the optional spin check must not move the arm at all."""
+    from unittest.mock import patch
+    cfg = Config.load(calib=None)
+    tag = {"id": 0, "size": 0.15, "xy": [0.52, 0.02], "yaw": 0.4, "dictionary": "DICT_4X4_250"}
+    sim = SimRobot(cfg, [], tag=tag)
+    logs, moves, refused = [], [], [0]
+    ex = Executor(cfg, sim, log=lambda m: None)
+    try:
+        ex.move_joint(ex.look_q(tag["xy"], 0.45)[0], "start")
+        ik, move = ex._ik_free, ex.move_joint
+
+        def unreachable_spin(*args, **kwargs):
+            # The six spin views are planned right after the hand-eye fit: none of them can be reached.
+            if any(m.startswith("hand-eye:") for m in logs) and refused[0] < 6:
+                refused[0] += 1
+                raise P.PlanError("no IK solution")
+            return ik(*args, **kwargs)
+
+        def moving(q, label="", **kwargs):
+            moves.append(label)
+            return move(q, label, **kwargs)
+
+        with patch.object(ex, "_ik_free", side_effect=unreachable_spin), patch.object(ex, "move_joint", side_effect=moving):
+            res = C.run_handeye(ex, log=logs.append, tag_size=0.15)
+        assert refused[0] == 6, refused
+        assert not [m for m in moves if m.startswith("spin")], moves
+        assert any("spin check skipped without moving: 0/6" in m for m in logs), logs
+        assert res["lateral"] is None and res["rms_px"] < 1.0, res["rms_px"]
+    finally:
+        sim.close()
+    print("PASS: an unreachable spin check is skipped before the arm moves; the calibration still completes")
+
+
 def check_saved_calibration():
     """Exercise the web calibration job against a simulated wrist, including a failed recalibration."""
     from tempfile import TemporaryDirectory
@@ -521,4 +555,6 @@ if __name__ == "__main__":
               f"reproj {r['rms']:.2f} px spread {r['spread']:.2f} mm | spin {lat.get('before_mm', 0):.2f}->{lat.get('after_mm', 0):.2f} mm | "
               f"tag {r['tag']['size'] * 1000:.1f} mm (motion {r['tag']['size_motion'] * 1000:.1f}+-{r['tag']['size_sigma'] * 1000:.1f}) | "
               f"depth {((r['depth'].get('ratio_median') or 1) - 1) * 100:+.1f}% fit {r['dfit']} | trim {r['trim']:+.2f} mm | {r['wall']:.0f} s")
+    if a.case is None:
+        check_spin_skipped_without_moving()
     sys.exit(0 if ok else 1)

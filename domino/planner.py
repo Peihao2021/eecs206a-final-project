@@ -186,7 +186,8 @@ def plan_joint(world: PlanningWorld, q0, q1, seed: int = 0, **kw) -> list[np.nda
             out = JointPath(_shortcut(world, path, rng, **limits))
             if not all(edge_free(world, a, b, res=0.003, **kw) for a, b in zip(out, out[1:])):
                 continue
-            out.free = lambda q: world.free(q, **limits)
+            # The extra 2 mm only steered the search; the trajectory must still keep the caller's clearance.
+            out.free = lambda q: world.free(q, **kw)
             return out
     raise PlanError("RRT-Connect found no path")
 

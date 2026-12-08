@@ -126,7 +126,9 @@ class PlanningWorld(_Dist):
                 pairs.append((g1, g2))
         self.self_pairs = np.array(pairs, int).reshape(-1, 2)
         camera_pair = (self.sc.geom_kind[self.self_pairs] == S.K_CAMERA).any(axis=1)
-        self.self_clearances = np.where(camera_pair, max(0.002, self.camera_clearance), 0.002)
+        # The camera keeps its own bracket margin (it sits a fixed ~15 mm from wrist 2 by design).
+        self.self_clearances = np.where(camera_pair, max(0.002, self.camera_clearance),
+                                        float(self.cfg["robot"].get("self_clearance", 0.002)))
 
     # ------------------------------------------------------------------ joint limits
     def set_seed(self, seed):
@@ -135,6 +137,10 @@ class PlanningWorld(_Dist):
         win = np.asarray(self.cfg["robot"]["joint_window"], float)
         self.lo = np.maximum(self.sc.joint_lo, self.seed - win)
         self.hi = np.minimum(self.sc.joint_hi, self.seed + win)
+        # A nearly closed elbow folds the forearm back onto the upper arm; the capsule model and the
+        # unmodelled cables make that range unsafe even where the geometry reports a few mm of clearance.
+        fold = np.radians(float(self.cfg["robot"].get("elbow_max_deg", 180.0)))
+        self.lo[2], self.hi[2] = max(self.lo[2], -fold), min(self.hi[2], fold)
 
     def in_limits(self, q) -> bool:
         return bool(np.all(q >= self.lo - 1e-6) and np.all(q <= self.hi + 1e-6))

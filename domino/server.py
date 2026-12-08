@@ -943,7 +943,7 @@ def api_calib_handeye(data: dict = Body(default={})):
             job.log("no observe pose was saved - using the current pose as the observe pose")
         ex = _executor(job.log, _progress_hook(job))
         ex.bk.stop_event = job.stop_event
-        ex.set_speed(min(0.35, ST.cfg["real"]["max_speed"]))
+        ex.set_speed(min(ST.cfg["real"].get("calib_speed", 0.8), ST.cfg["real"]["max_speed"]))
         res = C.run_handeye(ex, job.log, tag_size=size, progress=lambda **k: (invalidate(), job.set(**k)),
                             exclude_marker=previous_marker)
         invalidate()
