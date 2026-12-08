@@ -1,7 +1,9 @@
-"""Recovery test in simulation: things go wrong on purpose and the build must still be finished.
+"""Recovery test in simulation: finish when the parts are accounted for and stop on an unresolved loss.
 
     sticky   one finger pad sticks: every block released from above is dragged 6 mm along the closing axis
-    miss     the first grasp closes on nothing (the block is not where the fingers close)
+    miss     the legacy 4 cm perturbation pushes the part against its neighbour; without jaw
+             feedback both disappear into an unidentified depth region and further picks are withheld
+    miss-clear  the same 4 cm miss towards open space; the measured displaced part is accounted for
     drop     the first block is lost on the way and lies between the two areas
     topple   the first block falls over when it is released
     resume   the run is stopped after two blocks; a second run has to continue from what stands
@@ -22,7 +24,7 @@ from domino.backends.sim import SimRobot  # noqa: E402
 from domino.config import Config  # noqa: E402
 from domino.executor import Executor  # noqa: E402
 
-FAULTS = ("sticky", "miss", "drop", "topple", "resume")
+FAULTS = ("sticky", "miss", "miss-clear", "drop", "topple", "resume")
 
 
 def run_case(fault: str, feedback: bool, verbose: bool) -> bool:
@@ -32,7 +34,7 @@ def run_case(fault: str, feedback: bool, verbose: bool) -> bool:
     kinds = simsetup.supply_kinds(cfg, sum(cfg.inventory.values()), 3, target_kinds)
     sim = SimRobot(cfg, simsetup.random_supply(cfg, len(kinds), 3, kinds=kinds), block_kinds=kinds)
     log = print if verbose else (lambda m: None)
-    st = {"held": None, "T0": None, "pending": fault, "released": 0}
+    st = {"held": None, "T0": None, "pending": fault, "released": 0, "picks": 0}
     bc = np.array(cfg["workspace"]["build"]["center"])
 
     def teleport(i, T):
@@ -51,10 +53,17 @@ def run_case(fault: str, feedback: bool, verbose: bool) -> bool:
         tcp = sim.sc.tcp_pose(sim.d)
         if closed and not sim.gripper_closed:                                    # a pick, if a block is between the fingers
             i = between()
-            if i is not None and st["pending"] == "miss":
+            if i is not None:
+                st["picks"] += 1
+            if i is not None and st["pending"] in ("miss", "miss-clear"):
                 st["pending"] = None
                 T = sim.block_pose(i).copy()
-                T[:3, 3] += tcp[:3, 0] * 0.04                                    # ... the block is 4 cm beside the fingers
+                offset = tcp[:3, 0] * .04
+                if fault == "miss-clear":
+                    other_xy = [sim.block_pose(j)[:2, 3] for j in range(sim.n) if j != i]
+                    offsets = [.04 * np.array([np.cos(a), np.sin(a), 0]) for a in np.arange(0, 2*np.pi, np.pi/8)]
+                    offset = max(offsets, key=lambda v: min(np.linalg.norm(T[:2, 3] + v[:2] - p) for p in other_xy))
+                T[:3, 3] += offset
                 teleport(i, T)
                 i = None
             st["held"] = i
@@ -93,6 +102,13 @@ def run_case(fault: str, feedback: bool, verbose: bool) -> bool:
     sim.set_gripper, sim.execute = set_gripper, execute
     ex = Executor(cfg, sim, log=log, verify=True)
     rep = ex.run(s)
+    if fault == "miss" and not feedback:
+        protected = (not rep.ok and st["picks"] == 1 and bool(ex._unidentified)
+                     and "unidentified stock" in rep.error and len(rep.steps) == 1
+                     and rep.steps[0].get("state") == "unconfirmed")
+        print(f"{'ok  ' if protected else 'FAIL'} legacy crowded miss, feedback off: {rep.error}, {st['picks']} pick(s)")
+        sim.close()
+        return protected
     if fault == "resume":
         assert not rep.ok and "stopped" in rep.error, rep.error
         sim.stop_event.clear()

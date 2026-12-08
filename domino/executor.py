@@ -45,6 +45,20 @@ class GraspError(TaskError):
     """The gripper reports that there is nothing between its fingers."""
 
 
+class EmptyPick(GraspError):
+    """Positive empty-jaw feedback at closure, before lifting this block."""
+
+    def __init__(self, exit_pose):
+        super().__init__("the gripper closed on nothing (gripper feedback)")
+        self.exit_pose = exit_pose
+        self.supply_slot: int | None = None
+
+
+class LostOnCarry(GraspError):
+    """The jaws reported empty after lifting, before commanded release."""
+    source: SupplyBlock | None = None
+
+
 class NoPickPlan(TaskError):
     """No pick-and-place could be planned. No grasp or release was attempted."""
 
@@ -133,6 +147,7 @@ class Action:
     miss: str = ""                # nonempty when contact must be confirmed before opening
     backoff: float = 0.0          # lift this much after the contact
     check: bool = False           # 'grip': afterwards ask the gripper whether it really holds something
+    empty_exit: tuple[np.ndarray, dict] | None = None  # pre-grasp pose and approach limits for a missed pick
     tcp_v: SpeedCap | None = None
     checks: dict | None = None    # collision limits for a retreat re-planned after guarded contact
     world_state: tuple | None = None   # held block geometry during a lift re-planned after contact
@@ -317,10 +332,7 @@ class Executor:
         """Ask the gripper whether something is between its fingers (None: it cannot tell)."""
         if not self.mo.get("gripper_feedback", True):
             return None
-        try:
-            return self.bk.holding()
-        except (RobotError, Stopped):
-            return None
+        return self.bk.holding()
 
     def _guard(self) -> bool:
         """Is there a wrist force signal to set blocks down by feel?"""
@@ -501,11 +513,11 @@ class Executor:
                 self.robot_time += self.cfg["gripper"]["toggle_time"]
                 if a.closed and a.check and self._holding() is False:
                     self.bk.set_gripper(False)
-                    raise GraspError("the gripper closed on nothing (gripper feedback)")
+                    raise EmptyPick(a.empty_exit)
             elif a.kind == "held":
                 if self._holding() is False:
                     self.bk.set_gripper(False)
-                    raise GraspError("the block was lost on the way (gripper feedback)")
+                    raise LostOnCarry("the block was lost on the way (gripper feedback)")
             elif a.kind == "note":
                 self.bk.annotate(self._label, a.text)
                 self.emit(type="phase", phase=a.text)
@@ -1313,7 +1325,8 @@ class Executor:
                 path = P.plan_cartesian(w, q_pre, T_pick, **kw_pick)
             approach_speed = self._close_motion_speed(path, self.open_w, descending=True)
             acts.append(Action("traj", self._traj(path, tcp_v=approach_speed, label="approach")))
-        acts.append(Action("grip", closed=True, check=True, z_ref=float(T_pick[2, 3])))
+        acts.append(Action("grip", closed=True, check=True, z_ref=float(T_pick[2, 3]),
+                           empty_exit=(T_pre, dict(kw_pick, ignore=()))))
         q = path[-1]
         w.attach(i, grasp.T_tcp_block)
         w.block_T.pop(i, None)
@@ -1638,6 +1651,35 @@ class Executor:
         self._pick_fc, self._bias_used = fallback_fc, fallback_bias
         return first[0], first[1], actions
 
+    def _run_stock_actions(self, actions, sb, before):
+        """Restore the scene for re-observation after a failed pick and remember which stock missed."""
+        already_handled = self._manipulated_this_attempt
+        self.opening = self.open_w
+        try:
+            self.run_actions(actions)
+        except (TaskError, P.PlanError) as exc:
+            self._restore(before)
+            if isinstance(exc, P.PlanError):
+                raise RobotError(f"stock motion interrupted by a trajectory check: {exc}") from exc
+            if isinstance(exc, LostOnCarry):
+                exc.source = sb
+            if isinstance(exc, EmptyPick) and exc.exit_pose is not None:
+                self._check_recovery_hand()
+                target, limits = exc.exit_pose
+                try:
+                    path = P.plan_cartesian(self.world, self.q(), target, step=.002, **limits)
+                    retreat = self._traj(path, fine=True, label="retreat from empty pick")
+                    self.run_actions([Action("traj", retreat)])
+                except P.PlanError as e:
+                    raise RobotError(f"could not retreat safely from the empty pick: {e}") from e
+                if _inside(self.cfg.supply_polygon(), sb.T[:2, 3]):
+                    sb.failed += 1
+                    sb.refined = False
+                    self.log(f"  empty pick at supply #{sb.idx}; preferring another measured {sb.kind} block")
+                    if not already_handled:
+                        exc.supply_slot = sb.idx
+            raise
+
     def do_pick_place(self, step: A.Step, sb_filter: str, label: str, source_slot: int | None = None, *,
                       angled_upright: bool = False) -> SupplyBlock:
         """Find a feasible (supply block, grasp, place pose), take a close-up look at that block, plan
@@ -1705,16 +1747,12 @@ class Executor:
                                     if "tip_lift" in gr.params else "")
                                  + (" (tight between its neighbours)" if tight else "")
                                  + f" ({(time.time() - t0) * 1000:.0f} ms)")
-                        self.opening = self.open_w
                         if np.linalg.norm(self._bias_used) > 0.0001:
                             self.log(f"  retry block #{step.block}: command XY correction "
                                      f"{np.round(-1000 * self._bias_used, 1).tolist()} mm in base coordinates")
-                        try:
-                            self.run_actions(acts)
-                        except (TaskError, P.PlanError):
-                            self._restore(snap)            # belief as before this cycle; the caller looks again
-                            raise
-                        self._last_place = {"R": T_place[:3, :3].copy(), "bias": self._bias_used.copy(),
+                        self._run_stock_actions(acts, sb, snap)
+                        self._last_place = {"source_pose": sb.T.copy(), "R": T_place[:3, :3].copy(),
+                                            "bias": self._bias_used.copy(),
                                             "key": (step.block, sb.kind, gr.release_family),
                                             "learn": self.mo.get("learn_release", True) and not np.linalg.norm(step.slide) > 0.5}
                         sb.used = True
@@ -2122,12 +2160,7 @@ class Executor:
                             look_at = sb
                             break
                         self.log(f"  staging supply #{sb.idx} {source} -> {stage_orient} for {step.orient} placement")
-                        self.opening = self.open_w
-                        try:
-                            self.run_actions(acts)
-                        except (P.PlanError, TaskError) as e:
-                            self._restore(snap)
-                            raise TaskError(f"staging motion was interrupted ({e}); re-scan before retrying") from e
+                        self._run_stock_actions(acts, sb, snap)
                         sb.orient, sb.T, sb.refined, sb.support_slots = stage_orient, T_stage, False, ()
                         if not self.refine(sb):
                             raise TaskError(f"could not confirm the staged {stage_orient} block with RGB-D")
@@ -2530,18 +2563,19 @@ class Executor:
         """Look at the strip of table between the two areas: a block dropped on the way lies there."""
         spot = self.staging_spot()
         if spot is None:
-            return
+            return []
         xy = spot[0]
         try:
             frame, Tbc = self.look(xy, self.cfg["workspace"]["observe_height"], None, "look between the areas")
         except (TaskError, P.PlanError):
-            return
+            return []
         r = 0.10
         roi = np.array([xy + v for v in ((-r, -r), (r, -r), (r, r), (-r, r))])
         dets, dbg, _, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=roi)
         self.bk.show_debug(dbg, 1.2)
         self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
         sup, bld = self.cfg.supply_polygon(0.02), self.cfg.build_polygon(0.03)
+        found = []
         for d in dets:
             if _inside(sup, d.xy) or _inside(bld, d.xy) or any(np.linalg.norm(d.xy - o.T[:2, 3]) < 0.02 for o in self.supply):
                 continue
@@ -2550,21 +2584,77 @@ class Executor:
                 break
             self.supply.append(SupplyBlock(slot, d.orient, d.T, refined=True, kind=d.kind))
             self.world.set_block(slot, d.T, d.kind)
+            found.append(d)
             self.log(f"  found a block lying {d.orient} between the areas - it can be used")
+        return found
+
+    def _check_recovery_hand(self):
+        self.bk.check_stop()
+        self.bk.check_release_hold()
+        if self.bk.gripper_closed is not False or self.world.held is not None:
+            self.bk.release_hold = ("Cannot recover while the gripper may hold a block. "
+                                    "Support or remove it and confirm the fingers are open before resuming.")
+            raise RobotError(self.bk.release_hold)
 
     def _recover(self, remaining, *, blocked_pose=None):
         """Reconcile a motion failure, or look for a different source after a planning-only failure."""
+        self._check_recovery_hand()
         if blocked_pose is None:
             self.bk.set_gripper(False)
             self.opening = self.open_w
             self.world.held = None
         tried_slots = {sb.idx for sb in self.supply if not sb.used and (sb.kind, sb.orient) == blocked_pose}
         dets = self.refresh_supply()
-        if blocked_pose is None:
-            self._scan_between()
+        between = self._scan_between() if blocked_pose is None else []
         need = Counter(st.kind for st in remaining if st.block not in self.slot_of)
         self._search_stock(need, dets, alternative=blocked_pose, tried_slots=tried_slots)
         self._report_inventory(need)
+        return dets + between
+
+    def _locate_failed_pick(self, step, remaining, source, *, source_slot=None):
+        """Account for a missing piece before moving any more stock. Keep all other known volumes."""
+        supply = self.cfg.supply_polygon(.02)
+        occupied = [T[:2, 3].copy() for slot, T in self.world.block_T.items() if slot != source_slot]
+        other_stock = [sb.T[:2, 3].copy() for sb in self.supply if not sb.used and sb.idx != source_slot
+                       and sb.kind == step.kind and _inside(supply, sb.T[:2, 3])]
+        observed = self._recover(remaining)
+        if source is None:
+            raise UncertainPlacement(f"lost block {step.block}: source pose unavailable")
+        build = self.cfg.build_polygon(.03)
+        orient, _, _ = g.classify_block_R(source[:3, :3])
+
+        candidates = []
+        for sb in self.supply:
+            xy = sb.T[:2, 3]
+            if sb.used or sb.kind != step.kind or any(np.linalg.norm(xy - pos) < .025 for pos in occupied):
+                continue
+            # A missed pick can nudge its source. A drop during transfer can land in the empty strip.
+            if np.linalg.norm(xy - source[:2, 3]) > .050 and (_inside(supply, xy) or _inside(build, xy)):
+                continue
+            if any(d.kind == sb.kind and d.orient == sb.orient and np.linalg.norm(d.xy - xy) <= .008 for d in observed):
+                candidates.append(sb)
+        if len(candidates) != 1 or not self.refine(candidates[0]):
+            near_obstacle = any(np.linalg.norm(self.world.block_T[i][:2, 3] - source[:2, 3]) <= .065
+                                for i in self._unidentified)
+            obstacle = "; unidentified stock near the pick remains a collision obstacle" if near_obstacle else ""
+            raise UncertainPlacement(f"lost block {step.block}: could not uniquely confirm it at the pick or "
+                                     f"between the areas after re-observation{obstacle}")
+        sb = candidates[0]
+        if (sb.orient == orient and np.linalg.norm(sb.T[:3, 3] - source[:3, 3]) <= .008
+                and self._release_yaw_difference(sb.T, source) <= 12.):
+            sb.failed += 1
+            self.log(f"  {step.kind} stock remains at the previous pick; deferring supply #{sb.idx}")
+            return "stock confirmed at its previous pick"
+        # A newly seen part is ambiguous if another tracked source also disappeared.
+        # Account for each same-material neighbour with its own fresh measurement.
+        matched = set()
+        for xy in other_stock:
+            near = [i for i, d in enumerate(observed) if d.kind == step.kind and np.linalg.norm(d.xy - xy) <= .012]
+            if len(near) != 1 or near[0] in matched:
+                raise UncertainPlacement(f"lost block {step.block}: another {step.kind} source is unaccounted for")
+            matched.add(near[0])
+        self.log(f"  recovered {step.kind} stock at measured XY ({sb.T[0,3]:.3f}, {sb.T[1,3]:.3f})")
+        return "displaced stock found and confirmed in a close view"
 
     def _free_supply_spots(self) -> list[np.ndarray]:
         poly = self.cfg.supply_polygon(-0.045)
@@ -2604,12 +2694,7 @@ class Executor:
                         self._restore(snap)
                         continue
                     self.log(f"  moving the {sb.kind} block that lies {sb.orient} in the build area to the {destination}")
-                    self.opening = self.open_w
-                    try:
-                        self.run_actions(acts)
-                    except (TaskError, P.PlanError):
-                        self._restore(snap)
-                        raise
+                    self._run_stock_actions(acts, sb, snap)
                     sb.T, sb.refined, sb.support_slots = T_to, False, ()
                     if not self.refine(sb):
                         raise UncertainPlacement("could not confirm the relocated block at its new position")
@@ -2829,8 +2914,10 @@ class Executor:
             direct = {source, step.orient} != {"side", "flat"}
             if source == "upright" and step.orient == "flat" and self.mo.get("knock_mode", "auto") != "auto":
                 direct = False
+            fewest_failures = min(s.failed for s in stock if s.orient == source)
             for staged in ((False, True) if direct else (True,)):
-                priority = (source not in stray, reserved, staged, source != step.orient, source != "upright", source)
+                priority = (source not in stray, fewest_failures, reserved, staged, source != step.orient,
+                            source != "upright", source)
                 choices.append((priority, source, staged))
         problems = {}
 
@@ -2976,6 +3063,7 @@ class Executor:
         self.robot_time = 0.0
         t_start = time.monotonic()
         n = len(structure.blocks)
+        active_step = None
         try:
             if self._guard():
                 self.log("wrist contact feedback enabled: release when the support is felt")
@@ -3040,6 +3128,7 @@ class Executor:
                 top_down_repair = False
                 searched_for_route = False
                 for attempt in range(tries):
+                    active_step = (k, step, attempt)
                     final = attempt == tries - 1
                     self._manipulated_this_attempt = False
                     try:
@@ -3078,18 +3167,34 @@ class Executor:
                     except UncertainPlacement:
                         raise
                     except (TaskError, P.PlanError) as e:
-                        plan_only = (isinstance(e, NoPickPlan) and step.block not in self.slot_of
-                                     and repair_slot is None and not self._manipulated_this_attempt
-                                     and self.bk.gripper_closed is False and self.world.held is None)
-                        if plan_only and searched_for_route:
-                            reason = str(e)
+                        self._check_recovery_hand()
+                        empty_site = step.block not in self.slot_of and repair_slot is None and not top_down_repair
+                        plan_only = empty_site and isinstance(e, NoPickPlan) and not self._manipulated_this_attempt
+                        empty_pick = empty_site and isinstance(e, EmptyPick) and e.supply_slot is not None
+                        if isinstance(e, LostOnCarry):
+                            if e.source is None:
+                                raise UncertainPlacement(f"lost block {step.block}: unknown source") from e
+                            recovered = self._locate_failed_pick(step, steps[k:], e.source.T.copy(), source_slot=e.source.idx)
+                            if not final:
+                                continue
+                            if not empty_site:
+                                raise
+                        else:
+                            recovered = None
+                        if empty_pick:
+                            # Nothing was lifted or carried. Reconcile the stock at the failed grasp.
+                            self.refresh_supply(steps[k:])
+                            if not final:
+                                continue
+                        if recovered or empty_pick or (plan_only and (searched_for_route or final)):
+                            reason = f"{e}; {recovered}" if recovered else str(e)
                             unavailable[step.block] = reason
                             rep.steps.append({"block": step.block, "kind": step.kind, "state": "failed", "placed": False,
                                               "attempts": attempt + 1, "reason": reason})
                             self.emit(type="step", index=k, total=len(steps), block=step.block,
                                       state="failed", info={"reason": reason})
-                            self.log(f"  block #{step.block} still has no feasible pick after the stock search; "
-                                     "leaving its site empty and continuing independent steps")
+                            self.log(f"  block #{step.block}: {reason}; leaving its site empty "
+                                     "and continuing independent steps")
                             break
                         if final:
                             raise
@@ -3103,24 +3208,31 @@ class Executor:
                         continue
                     if status == "ok":
                         break
+                    missing = status.startswith("is missing")
+                    if missing:
+                        last = self._last_place
+                        source = last.get("source_pose") if last and last["key"][0] == step.block else None
+                        recovered = self._locate_failed_pick(step, steps[k:], source)
                     if final:
-                        item = next((s for s in self.supply if s.idx == slot), None)
-                        if item is None or self.world.block_T.get(slot) is None:
-                            raise TaskError(f"lost block {step.block} after {tries} attempts: {status}")
-                        item.used = True        # keep its measured pose as an obstacle, never use it again
+                        if missing:
+                            status = f"target empty in two views; {recovered}"
+                        else:
+                            item = next((s for s in self.supply if s.idx == slot), None)
+                            if item is None or self.world.block_T.get(slot) is None:
+                                raise TaskError(f"lost block {step.block} after {tries} attempts: {status}")
+                            item.used = True    # preserve the measured occupied volume in the planning scene
                         unavailable[step.block] = status
                         rep.steps.append({"block": step.block, "kind": step.kind, "state": "failed",
-                                          "attempts": tries, "reason": status})
+                                          "attempts": tries, "reason": status, **({"placed": False} if missing else {})})
                         self.emit(type="step", index=k, total=len(steps), block=step.block, state="failed", info={"reason": status})
-                        self.log(f"  leaving block #{step.block} at its measured pose after {tries} attempts; continuing independent steps")
+                        self.log(f"  block #{step.block} after {tries} attempts: {status}; continuing independent steps")
                         break
                     self.log(f"  block #{step.block} {status} - doing this step again")
                     repair_slot = slot if status.startswith("ended up") else None
                     fallen_slot = slot if step.orient == "upright" and status.startswith("fell from") else None
                     if step.orient == "upright":
                         top_down_repair = True
-                    if status.startswith("is missing"):
-                        self._recover(steps[k:])
+                active_step = None
                 self.release_bias.clear()  # a later disturbance needs a new measurement at that site
                 if step.block in unavailable:
                     continue
@@ -3165,6 +3277,12 @@ class Executor:
             self.log("stopped")
         except (TaskError, A.AssemblyError, P.PlanError, RobotError) as e:
             rep.error = str(e)
+            if isinstance(e, UncertainPlacement) and active_step is not None:
+                index, step, attempt = active_step
+                rep.steps.append({"block": step.block, "kind": step.kind, "state": "unconfirmed",
+                                  "attempts": attempt + 1, "reason": rep.error})
+                self.emit(type="step", index=index, total=len(steps), block=step.block,
+                          state="unconfirmed", info={"reason": rep.error})
             self.log(f"FAILED: {e}")
             self.bk.annotate("FAILED", str(e)[:90])
         rep.duration = time.monotonic() - t_start
