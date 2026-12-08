@@ -962,7 +962,9 @@ def api_calib_handeye(data: dict = Body(default={})):
     def run(job: Job):
         previous_marker = ST.cfg["workspace"].get("corner_marker")
         before = Config.read_calibration(robot_name())
-        previous_touch = (before.get("info", {}).get("touch") if "touch" in before.get("done", {}) else None)
+        # A failed calibration attempt also clears the Step 5 stamp; the saved trim and the surface it
+        # was measured against still belong together (_carry_touch checks that they do).
+        previous_touch = before.get("info", {}).get("touch")
         previous_trim = before.get("config", {}).get("gripper", {}).get("tcp_z_trim")
         invalidated = []
 
@@ -1048,6 +1050,10 @@ def _carry_touch(job: Job, touch: dict | None, trim: float | None) -> bool:
     again with the new calibration and moving the trim by the change gives what a new touch-off would.
     Returns True when Step 5 is done."""
     if not touch or trim is None or touch.get("surface_z_mm") is None or not touch.get("xy"):
+        return False
+    if touch.get("trim_mm") is None or abs(float(touch["trim_mm"]) / 1000 - float(trim)) > 5e-5:
+        # The trim was changed since (a new finger length resets it): that touch-off no longer applies.
+        job.log("fingertip touch-off: the saved trim does not belong to the last touch-off; repeat step 5")
         return False
     xy = np.asarray(touch["xy"], float)[:2]
     try:

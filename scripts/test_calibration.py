@@ -380,6 +380,24 @@ def check_touch_carry_over():
                 first = touch()
                 assert first["info"]["touch"]["how"] == "auto", first["info"]["touch"]
                 sims.append(station(remounted))
+                # A failed attempt first (the print slides mid-run) clears the Step 5 stamp ...
+                capture, shifted = sims[-1].capture, [0]
+
+                def sliding():
+                    shifted[0] += 1
+                    if shifted[0] == 10:
+                        sims[-1].m.geom("tag").pos[0] += 0.02
+                        sims[-1].mj.mj_forward(sims[-1].m, sims[-1].d)
+                    return capture()
+
+                sims[-1].capture = sliding
+                server.api_calib_handeye({"tag_size_mm": 150})
+                app.jobs.current.thread.join(120)
+                assert app.jobs.current.state == "failed" and "touch" not in Config.read_calibration("carry")["done"]
+                sims[-1].capture = capture
+                sims[-1].m.geom("tag").pos[0] -= 0.02
+                sims[-1].mj.mj_forward(sims[-1].m, sims[-1].d)
+                # ... and the next quick calibration still carries the touch-off over.
                 job = calibrate()
                 carried = Config.read_calibration("carry")
                 assert job.result["touch_carried"] and "touch" in carried["done"], job.result
