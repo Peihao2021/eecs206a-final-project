@@ -115,14 +115,30 @@ def colour_evidence(cfg, cam, plane):
         if expected is None:
             assert not dets and info["rejected"][0]["why"] == "unseen edge", (dets, info)
         else:
-            assert [(d.kind, d.orient) for d in dets] == [expected], (dets, info)
-    # Half of a thick standing top without depth has the colour of the measured half: no thin block.
-    frame, world, pixels = painted(cfg, cam, plane, [(xy, yaw, 0.05, 0.025, 0.020)], [brown])
-    local = (world - base[:3, 3]) @ base[:3, :3]
-    hidden = (local[:, 1] > 0.0) & (local[:, 2] > 0.035)
-    frame.depth[pixels[hidden, 0], pixels[hidden, 1]] = 0
-    dets, _, _, info = pc.detect_blocks(frame, cam, cfg, roi=roi)
-    assert not dets and info["rejected"][0]["why"] == "unseen edge", (dets, info)
+            assert [(d.kind, d.orient, d.outline_source) for d in dets] == [(*expected, "depth+colour")], (dets, info)
+    # The unmeasured half of a thick standing top can be shaded enough to look like a different
+    # material. It still doesn't look like the independently observed table beyond that edge.
+    for lit, shaded in [(brown, brown), (brown, (70, 42, 25)), (grey, (54, 55, 58)), ((190, 190, 190), (90, 90, 90))]:
+        frame, world, pixels = painted(cfg, cam, plane, [(xy, yaw, 0.05, 0.025, 0.020)], [lit])
+        local = (world - base[:3, 3]) @ base[:3, :3]
+        hidden = (local[:, 1] > 0.0) & (local[:, 2] > 0.035)
+        frame.depth[pixels[hidden, 0], pixels[hidden, 1]] = 0
+        frame.color[pixels[hidden, 0], pixels[hidden, 1]] = shaded
+        for overview in (False, True):
+            dets, _, _, info = pc.detect_blocks(frame, cam, cfg, roi=roi, stock_overview=overview)
+            assert not dets and info["rejected"][0]["why"] == "unseen edge", (dets, info)
+    # Two tops connected by a lower stereo ridge cannot yield a single grasp. Reserve the full
+    # footprint even if one continuous colour outline looks plausible as a thick face.
+    for gap in (.008, .012, .016):
+        dy = (.011 + gap) / 2
+        tops = [(xy + [0, -dy], 0, .050, .025, .011), (xy + [0, dy], 0, .050, .025, .011),
+                (xy, 0, .039, .010, gap + .005)]
+        frame, _, _ = painted(cfg, cam, pc.Plane.level(0), tops, [brown] * 3)
+        for overview in (False, True):
+            dets, _, _, info = pc.detect_blocks(frame, cam, cfg, roi=roi, stock_overview=overview)
+            assert not dets and len(info["rejected"]) == 1, (dets, info)
+            blob = info["rejected"][0]
+            assert blob["why"] == "merged" and max(blob["size_mm"]) >= gap * 1000 + 21, blob
     # A narrow top that reads 9 mm low is still found as a standing block.
     frame, _, _ = painted(cfg, cam, plane, [(xy, yaw, 0.041, 0.026, 0.011)], [brown])
     dets, _, _, info = pc.detect_blocks(frame, cam, cfg, roi=roi)
@@ -142,6 +158,10 @@ def colour_evidence(cfg, cam, plane):
         else:
             assert [(d.kind, d.outline_source) for d in middle] == [(expected, "depth+colour")], (colours, dets, info)
         assert len(dets) - len(middle) == 4, (colours, dets, info)
+    # Two same-colour thin references alone cannot establish that the thick stock differs.
+    frame, _, _ = painted(cfg, cam, plane, [tops[0], tops[1], tops[-1]], [brown] * 3)
+    dets, _, _, info = pc.detect_blocks(frame, cam, cfg, roi=roi)
+    assert len(dets) == 2 and any(r["why"] == "ambiguous" for r in info["rejected"]), (dets, info)
     print("colour evidence: shadowed edge, hidden thick half, low narrow top, ambiguous width by scene colour")
 
 

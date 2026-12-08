@@ -228,12 +228,12 @@ def _face_quads(colour, height_image, edges):
                 yield cv2.boxPoints(box)
 
 
-def _median_chroma(rgb_pixels):
+def _median_appearance(rgb_pixels):
     """Appearance of a face as (0.5 L, a, b). Lightness must stay: white and grey prints share
     nearly the same chroma. Its weight is halved because shading varies more than hue."""
     rgb = np.median(rgb_pixels, axis=0).astype(np.uint8).reshape(1, 1, 3)
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[0, 0].astype(float)
-    return np.array([0.5 * lab[0], lab[1], lab[2]])
+    return np.array([LIGHT_WEIGHT * lab[0], lab[1], lab[2]])
 
 
 # Colour evidence. No colour is tied to a stock type: one filament colour can be printed in
@@ -288,7 +288,7 @@ def _colour_stock(frame, camera, table, roi, shapes, height_image, floor_map, or
     low = max(8., 5 * noise)
     edges = cv2.Canny(blur, low, 2.5 * low, L2gradient=True)
     possible = []
-    chroma = {}
+    appearance = {}
     needs_material = set()
     kinds = {kind for kind, _ in shapes}
     flat_heights = {kind: g.block_height(orient, dims) for (kind, orient), dims in shapes.items() if orient == "flat"}
@@ -409,7 +409,7 @@ def _colour_stock(frame, camera, table, roi, shapes, height_image, floor_map, or
                     continue
                 if toward:
                     needs_material.add(det)
-            chroma[det] = _median_chroma(colour[y:y + h, x:x + w][inside])
+            appearance[det] = _median_appearance(colour[y:y + h, x:x + w][inside])
             possible.append(det)
     # Multiple thresholds can describe the same face. Discard conflicting dimensions or jaw headings.
     recovered = []
@@ -421,12 +421,12 @@ def _colour_stock(frame, camera, table, roi, shapes, height_image, floor_map, or
                 recovered.append(det)
     references = [d for d in recovered if d not in needs_material]
 
-    def material_supported(ab, kind):
-        same = sorted(np.linalg.norm(ab - chroma[d]) for d in references if d.kind == kind)
-        other = [np.linalg.norm(ab - chroma[d]) for d in references if d.kind != kind]
+    def material_supported(sample, kind):
+        same = sorted(np.linalg.norm(sample - appearance[d]) for d in references if d.kind == kind)
+        other = [np.linalg.norm(sample - appearance[d]) for d in references if d.kind != kind]
         return len(same) >= 2 and bool(other) and same[1] <= 10 and min(other) >= same[1] + 6
 
-    uncertain = [d for d in recovered if d in needs_material and not material_supported(chroma[d], d.kind)]
+    uncertain = [d for d in recovered if d in needs_material and not material_supported(appearance[d], d.kind)]
     faces = [d for d in recovered if d not in uncertain]
     disputed = []
     for det in depth_dets:
@@ -451,8 +451,8 @@ def _colour_stock(frame, camera, table, roi, shapes, height_image, floor_map, or
             continue
         patch = np.zeros((h, w), np.uint8)
         cv2.fillConvexPoly(patch, np.rint(px - [x, y]).astype(np.int32), 1)
-        ab = _median_chroma(colour[y:y + h, x:x + w][patch > 0])
-        alternatives = {kind for kind in kinds if kind != det.kind and material_supported(ab, kind)}
+        sample = _median_appearance(colour[y:y + h, x:x + w][patch > 0])
+        alternatives = {kind for kind in kinds if kind != det.kind and material_supported(sample, kind)}
         if alternatives:
             disputed.append((det, alternatives))
     return faces, disputed
@@ -463,10 +463,12 @@ def _settle_by_colour(lab, table, T_base_cam, K, dets, pending, footprints, reje
 
     Colour is learned from this frame only. An ambiguous top takes a stock type when at least
     two measured tops of the same appearance all have that type, and no measured top of another
-    type looks similar. One colour printed in both thicknesses gives no answer, and the block
+    type looks similar. Both thicknesses must have depth references. If they look alike, the block
     stays a re-observation candidate."""
     references = []
     for det in dets:
+        if det.outline_source != "depth":
+            continue
         colour = _top_colour(lab, table, T_base_cam, K, det, *footprints[(det.kind, det.orient)])
         if colour is not None:
             references.append((det.kind, colour))
@@ -479,7 +481,7 @@ def _settle_by_colour(lab, table, T_base_cam, K, dets, pending, footprints, reje
         distance = [(kind, float(_colour_distance(colour, ref))) for kind, ref in references]
         alike = [kind for kind, d in distance if d <= SAME_COLOUR]
         other = {kind for kind, d in distance if d <= DISTINCT_COLOUR} - set(alike)
-        if len(set(alike)) != 1 or len(alike) < 2 or other:
+        if len(set(alike)) != 1 or len(alike) < 2 or other or len({kind for kind, _ in references}) < 2:
             continue
         # Colour tells materials apart, never resting poses: settle only a choice between types.
         chosen = [d for d in options if d.kind == alike[0]]
@@ -587,10 +589,8 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
             groups[-1].append(o)
         else:
             groups.append([o])
-    # Lab image, per-pixel height and the blocks whose thickness only colour can settle (see below).
+    # Ambiguous widths can be compared to the appearance of measured tops from this view.
     lab_img = _lab_image(frame.color) if frame.color.shape[:2] == frame.depth.shape else None
-    height_image = np.full(frame.depth.shape, np.nan, np.float32)
-    height_image[pixels[inbox, 0], pixels[inbox, 1]] = h[inbox]
     by_colour: list[tuple[dict, list[Detection]]] = []
     for gi, grp in enumerate(groups):
         low, high = heights[grp[-1]] - tols[grp[-1]], heights[grp[0]] + tols[grp[0]]
@@ -618,22 +618,21 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
             comp = np.zeros((H, W), bool)
             sub = lab[y_:y_ + h_, x_:x_ + w_] == ci
             comp[y_:y_ + h_, x_:x_ + w_] = sub
+            top_count = 1
             if uniform:
                 # The wide layer finds a top that reads low. Measure only the cells near the
                 # blob's own top: the lower cells are stereo smear from its side faces, which would
                 # make a 10 mm standing top look 20 mm wide.
                 top = float(np.percentile(hmap[comp], 75))
-                core = (comp & (hmap > top - tols[grp[0]])).astype(np.uint8)
-                m, core_lab, core_stats, _ = cv2.connectedComponentsWithStats(core, connectivity=8)
-                if m < 2:
-                    continue
-                best = 1 + int(np.argmax(core_stats[1:, cv2.CC_STAT_AREA]))
-                area = core_stats[best, cv2.CC_STAT_AREA]
-                if area < pc["min_fill"] * A_min:
-                    continue
-                comp = core_lab == best
-                x_, y_, w_, h_ = (core_stats[best, k] for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
-                sub = comp[y_:y_ + h_, x_:x_ + w_]
+                core = (sub & (hmap[y_:y_ + h_, x_:x_ + w_] > top - tols[grp[0]])).astype(np.uint8)
+                _, core_lab, core_stats, _ = cv2.connectedComponentsWithStats(core, connectivity=8)
+                roots = np.flatnonzero(core_stats[1:, cv2.CC_STAT_AREA] >= pc["min_fill"] * A_min) + 1
+                top_count = len(roots)
+                if top_count == 1:
+                    best = roots[0]
+                    sub = core_lab == best
+                    comp[y_:y_ + h_, x_:x_ + w_] = sub
+                    area = core_stats[best, cv2.CC_STAT_AREA]
             pts = np.column_stack([xx[comp], yy[comp]]).astype(np.float64) * cell + [x0 + cell / 2, y0 + cell / 2]
             c0, yaw0, le, se = _pca_rect(pts)
             side = cv2.pointPolygonTest(roi_cv, (float(c0[0]), float(c0[1])), True)     # > 0 inside [m]
@@ -660,7 +659,11 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                 # the median of the top after subtracting the measured local floor.
                 # A 14–16 mm return from a flat footprint proves neither stock thickness.
                 median_tol = min(tols[shape], 0.0035) if orient == "flat" else tols[shape]
-                if not uniform and abs(hh - Hh) > median_tol:      # a uniform layer is its own height check
+                if top_count > 1:
+                    why, warn = "merged", f"several top faces share a depth outline at ({c0[0]:.3f}, {c0[1]:.3f})"
+                elif top_count == 0:
+                    why = "depth patch too small"
+                elif not uniform and abs(hh - Hh) > median_tol:      # a uniform layer is its own height check
                     why = "height"
                 elif le > long_e + 2 * max_rim + 0.002 or se > short_e + 2 * max_rim + 0.001:
                     why = "merged" if area > 1.3 * A_exp else "too big"
@@ -732,7 +735,7 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
             truncated = (len(matches) >= 2 and matches[0][1].orient == matches[1][1].orient
                          and matches[0][1].kind != matches[1][1].kind and min(matches[0][3], matches[1][3]) < -0.004)
             if len(matches) >= 2 and (matches[1][0] - matches[0][0] < 0.002 or truncated):
-                first = (matches[0][1].orient, "ambiguous", f"block at ({c0[0]:.3f}, {c0[1]:.3f}) has an ambiguous size or orientation")
+                first = (matches[0][1].orient, "ambiguous", None)
                 pending = [m[1] for m in matches if m[0] - matches[0][0] < 0.002 or truncated]
                 alternatives = [{"kind": detection.kind, "orient": detection.orient} for detection in pending]
                 matches.clear()
@@ -762,17 +765,24 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                         below = depth > top_depth + 0.005
                         if np.count_nonzero(below) >= 0.35 * len(probes):
                             continue
-                        # No depth is not evidence of a wider top: one stereo imager never sees the
-                        # strip beside a standing block. A surface measured at top height beyond the
-                        # edge is evidence. Unmeasured probes are compared with the top face itself:
-                        # the hidden half of a wider top has the same colour and shading, while the
-                        # table, a shadow or the block's own side face does not. Any filament colour.
+                        # A shadow across a partly measured thick top can have its own
+                        # colour. Accept missing-depth rays only if they resemble a measured
+                        # lower surface farther out on the same side and differ from the top.
                         level = (depth > 0) & (np.abs(depth - top_depth) < 0.004)
-                        unknown = depth <= 0
-                        if top_colour is not None and np.count_nonzero(level) < 0.15 * len(probes) and np.any(unknown):
-                            seen = lab_img[v[valid][unknown], u[valid][unknown]]
-                            unlike = _colour_distance(seen, top_colour) > 1.5 * SAME_COLOUR
-                            if np.count_nonzero(below) + np.count_nonzero(unlike) >= 0.6 * len(probes):
+                        if top_colour is not None and np.count_nonzero(level) < 0.15 * len(probes) and np.any(depth <= 0):
+                            offset = sign * .015 * ay
+                            outer = world + [offset[0], offset[1], -(offset @ table.n[:2]) / table.n[2]]
+                            ou, ov = np.round(project(outer, T_base_cam, frame.K)).astype(int).T
+                            both = valid & (ou >= 0) & (ov >= 0) & (ou < img_w) & (ov < img_h)
+                            outer_top_depth = (outer[both] - T_base_cam[:3, 3]) @ T_base_cam[:3, 2]
+                            background = frame.depth[ov[both], ou[both]] > outer_top_depth + .005
+                            blind = frame.depth[v[both], u[both]] <= 0
+                            seen = lab_img[v[both], u[both]]
+                            reference = lab_img[ov[both], ou[both]]
+                            agrees = ((_colour_distance(seen, reference) <= SAME_COLOUR)
+                                      & (_colour_distance(seen, top_colour) > 1.5 * SAME_COLOUR))
+                            if np.count_nonzero(below) + np.count_nonzero(blind & background & agrees) >= .6 * len(probes):
+                                candidate.outline_source = "depth+colour"
                                 continue
                         first = (candidate.orient, "unseen edge", "missing depth beside a narrow supply face")
                         alternatives = [{"kind": kind, "orient": candidate.orient} for kind in cfg.block_kinds]
@@ -782,7 +792,7 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                 if first[1] == "merged" and (colour_edges or stock_overview):
                     # A colour face can identify one member, but cannot resolve a
                     # shared depth outline when the gap between two blocks is blind.
-                    merged_components.append((hh, le, area * cell**2, x_, y_, sub))
+                    merged_components.append((hh, le, area * cell**2, x_, y_, sub, top_count > 1))
                 rejected.append({"orient": first[0], "x": float(c0[0]), "y": float(c0[1]), "yaw": float(yaw0),
                                  "height": hh, "size_mm": [round(le * 1000, 1), round(se * 1000, 1)], "why": first[1],
                                  "reobserve": bool(alternatives), "candidates": alternatives})
@@ -803,6 +813,8 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
         for det in _settle_by_colour(lab_img, table, T_base_cam, frame.K, dets, by_colour, footprints, rejected):
             dets.append(det)
     if colour_edges or stock_overview:
+        height_image = np.full(frame.depth.shape, np.nan, np.float32)
+        height_image[pixels[inbox, 0], pixels[inbox, 1]] = h[inbox]
         faces, disputed = _colour_stock(frame, T_base_cam, table, roi, shapes, height_image, local_floor,
                                          np.array([x0, y0]), cell, stock_overview, dets)
         for det, alternatives in disputed:
@@ -823,9 +835,9 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
             fx, fy = np.floor((face.xy - [x0, y0]) / cell).astype(int)
             largest = np.array(footprints[(face.kind, face.orient)]) + 2 * max_rim + 2 * cell
             if any(abs(level - face.height) <= pc["h_tol"]
-                   and (length > np.linalg.norm(largest) or area > np.prod(largest))
+                   and (multiple_tops or length > np.linalg.norm(largest) or area > np.prod(largest))
                    and 0 <= fy - y < blob.shape[0] and 0 <= fx - x < blob.shape[1] and blob[fy - y, fx - x]
-                   for level, length, area, x, y, blob in merged_components):
+                   for level, length, area, x, y, blob, multiple_tops in merged_components):
                 continue
             near = [d for d in dets if np.linalg.norm(d.xy - face.xy) < .015]
             if len(near) > 1:
@@ -850,6 +862,9 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                     and np.all(np.array(fragment["size_mm"]) / 1000 <= footprint + 4 * max_rim))
 
         rejected = [r for r in rejected if not any(explained(r, face) for face in confirmed)]
+    for entry in rejected:
+        if entry["why"] == "ambiguous":
+            info["warnings"].append(f"block at ({entry['x']:.3f}, {entry['y']:.3f}) has an ambiguous size or orientation")
     info["rejected"] = [r for r in rejected]
     info["rim_mm"] = float(np.median(rims) * 1000) if rims else None
     info["valid_depth"] = float((frame.depth > 0).mean())
