@@ -301,7 +301,8 @@ class Executor:
 
     def _tcp_v(self, fine: bool = False, carry: bool = False) -> float | None:
         if fine:
-            return self.mo["tcp_speed_fine"] * float(np.clip(self.speed / 0.5, 0.4, 1.6))
+            # Approach, set-down and push moves end in contact: above 60 % only free-space motion gets faster.
+            return self.mo["tcp_speed_fine"] * float(np.clip(self.speed / 0.5, 0.4, 1.2))
         if carry:
             return self.mo["tcp_speed_carry"] * float(np.clip(self.speed / 0.5, 0.3, 2.0))
         return None

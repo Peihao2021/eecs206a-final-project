@@ -860,7 +860,7 @@ function renderStatus(st) {
     info.textContent = [`New scan blocked. ${st.release_hold}`, info.textContent].filter(Boolean).join(' · ');
   }
   showSimulationStock();
-  $('#realSpeed').max = Math.round((st.max_speed || 0.6) * 100);
+  $('#realSpeed').max = Math.round((st.max_speed || 1.0) * 100);
   if (st.connected && !$('#camStream').src.includes('/api/stream/camera')) $('#camStream').src = `/api/stream/camera?t=${Date.now()}`;
   updateView();
 }

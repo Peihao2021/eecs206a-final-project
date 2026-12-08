@@ -164,7 +164,7 @@ real:
   wrench_topic: /force_torque_sensor_broadcaster/wrench
   base_frame: base_link
   tool_frame: wrist_3_link
-  max_speed: 0.6               # hard cap on motion.speed for the real robot
+  max_speed: 1.0               # hard cap on motion.speed for the real robot (the pendant slider scales it again)
   depth_frames: 5              # depth frames averaged (median) per capture
   camera_launch: >-
     ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true
