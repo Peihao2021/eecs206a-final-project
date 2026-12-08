@@ -1,8 +1,8 @@
-"""Recovery test in simulation: finish when the parts are accounted for and stop on an unresolved loss.
+"""Recovery test in simulation: things go wrong on purpose and the build must still be finished.
 
     sticky   one finger pad sticks: every block released from above is dragged 6 mm along the closing axis
-    miss     the legacy 4 cm perturbation pushes the part against its neighbour; without jaw
-             feedback both disappear into an unidentified depth region and further picks are withheld
+    miss     the first grasp closes on nothing: the part is 4 cm beside the fingers, against its neighbour;
+             without jaw feedback it is not found again and the build continues with other measured stock
     miss-clear  the same 4 cm miss towards open space; the measured displaced part is accounted for
     drop     the first block is lost on the way and lies between the two areas
     topple   the first block falls over when it is released
@@ -102,13 +102,6 @@ def run_case(fault: str, feedback: bool, verbose: bool) -> bool:
     sim.set_gripper, sim.execute = set_gripper, execute
     ex = Executor(cfg, sim, log=log, verify=True)
     rep = ex.run(s)
-    if fault == "miss" and not feedback:
-        protected = (not rep.ok and st["picks"] == 1 and bool(ex._unidentified)
-                     and "unidentified stock" in rep.error and len(rep.steps) == 1
-                     and rep.steps[0].get("state") == "unconfirmed")
-        print(f"{'ok  ' if protected else 'FAIL'} legacy crowded miss, feedback off: {rep.error}, {st['picks']} pick(s)")
-        sim.close()
-        return protected
     if fault == "resume":
         assert not rep.ok and "stopped" in rep.error, rep.error
         sim.stop_event.clear()

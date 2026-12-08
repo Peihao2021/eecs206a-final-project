@@ -2622,8 +2622,14 @@ class Executor:
         other_stock = [sb.T[:2, 3].copy() for sb in self.supply if not sb.used and sb.idx != source_slot
                        and sb.kind == step.kind and _inside(supply, sb.T[:2, 3])]
         observed = self._recover(remaining)
+
+        def unaccounted(why):
+            # The stock was re-measured just above. One block that cannot be found again must not end the build.
+            self.log(f"  lost block {step.block}: {why} - continuing with the re-measured stock")
+            return f"lost block not found again ({why})"
+
         if source is None:
-            raise UncertainPlacement(f"lost block {step.block}: source pose unavailable")
+            return unaccounted("source pose unavailable")
         build = self.cfg.build_polygon(.03)
         orient, _, _ = g.classify_block_R(source[:3, :3])
 
@@ -2641,8 +2647,7 @@ class Executor:
             near_obstacle = any(np.linalg.norm(self.world.block_T[i][:2, 3] - source[:2, 3]) <= .065
                                 for i in self._unidentified)
             obstacle = "; unidentified stock near the pick remains a collision obstacle" if near_obstacle else ""
-            raise UncertainPlacement(f"lost block {step.block}: could not uniquely confirm it at the pick or "
-                                     f"between the areas after re-observation{obstacle}")
+            return unaccounted(f"could not uniquely confirm it at the pick or between the areas{obstacle}")
         sb = candidates[0]
         if (sb.orient == orient and np.linalg.norm(sb.T[:3, 3] - source[:3, 3]) <= .008
                 and self._release_yaw_difference(sb.T, source) <= 12.):
@@ -2655,7 +2660,7 @@ class Executor:
         for xy in other_stock:
             near = [i for i, d in enumerate(observed) if d.kind == step.kind and np.linalg.norm(d.xy - xy) <= .012]
             if len(near) != 1 or near[0] in matched:
-                raise UncertainPlacement(f"lost block {step.block}: another {step.kind} source is unaccounted for")
+                return unaccounted(f"another {step.kind} source is unaccounted for")
             matched.add(near[0])
         self.log(f"  recovered {step.kind} stock at measured XY ({sb.T[0,3]:.3f}, {sb.T[1,3]:.3f})")
         return "displaced stock found and confirmed in a close view"

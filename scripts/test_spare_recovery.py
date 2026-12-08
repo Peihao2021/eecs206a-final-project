@@ -100,7 +100,10 @@ def exercise(fault, feedback=True, retries=2):
                 assert len(picks) == retries + 2 and picks[0] != picks[1], picks
             assert views.count("look between the areas") == (retries + 1 if fault == "all-empty" and not feedback else 0), views
         elif fault in ("lost-source", "lost-on-carry"):
-            assert not report.ok and "lost block 0" in report.error and len(picks) == 1 and not ex.slot_of, report.error
+            # A block that is not found again does not end the run: the spare is tried, then independent steps.
+            by_block = {s["block"]: s for s in report.steps}
+            assert not report.ok and "partial build" in report.error and len(picks) > 1, (report.error, picks)
+            assert by_block[0]["placed"] is False and set(ex.slot_of) <= {1}, report.steps
         else:
             assert not report.ok and len(picks) == int(fault != "unknown-grip") and "re-scan supply" not in views
             if fault in ("hold", "unknown-grip"):
