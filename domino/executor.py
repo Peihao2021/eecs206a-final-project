@@ -199,6 +199,7 @@ class Executor:
         self.log = log
         self.on_event = on_event or (lambda e: None)
         self.verify_each = verify
+        self._pace: list[float] | None = []    # measured / planned duration of the first real trajectories
         slots = sum(cfg.inventory.values()) + 48    # stock, plus every unidentified outline of several views
         self.world = PlanningWorld(cfg, slots)
         self.gw = GripperWorld(cfg, slots)
@@ -526,8 +527,18 @@ class Executor:
         finally:
             self._plan_t0 = None
             if self.bk.name == "real":
+                wall = time.monotonic() - started
                 self.emit(type="trajectory_time", label=traj.label, guarded=force is not None,
-                          outcome=outcome, planned_s=traj.duration, wall_s=time.monotonic() - started)
+                          outcome=outcome, planned_s=traj.duration, wall_s=wall)
+                if outcome == "finished" and traj.duration > 1.0 and self._pace is not None:
+                    self._pace.append(wall / traj.duration)
+                    if len(self._pace) == 3:
+                        ratio = float(np.median(self._pace))
+                        self._pace = None                   # say it once per run
+                        if ratio > 1.5:
+                            self.log(f"NOTE: the arm takes {ratio:.1f} x the planned time for each move - the speed "
+                                     f"slider on the teach pendant is at about {100 / ratio:.0f} %. Raise it for a "
+                                     "faster build (contact moves speed up by the same factor).")
 
     def run_actions(self, acts: list[Action]):
         if any(a.kind == "grip" for a in acts):
