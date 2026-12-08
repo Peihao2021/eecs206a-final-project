@@ -3205,6 +3205,20 @@ class Executor:
                             self.log(f"  block #{step.block}: {reason}; leaving its site empty "
                                      "and continuing independent steps")
                             break
+                        item = next((s for s in self.supply if s.idx == repair_slot), None)
+                        if (final and isinstance(e, NoPickPlan) and not self._manipulated_this_attempt
+                                and item is not None and self.world.block_T.get(repair_slot) is not None):
+                            # The shifted block was measured and has not been touched since: as after a
+                            # repeated shift, keep it as an obstacle and build what does not depend on it.
+                            item.used = True
+                            reason = f"left at its measured pose, {e}"
+                            unavailable[step.block] = reason
+                            rep.steps.append({"block": step.block, "kind": step.kind, "state": "failed",
+                                              "attempts": attempt + 1, "reason": reason})
+                            self.emit(type="step", index=k, total=len(steps), block=step.block,
+                                      state="failed", info={"reason": reason})
+                            self.log(f"  block #{step.block} {reason}; continuing independent steps")
+                            break
                         if final:
                             raise
                         if plan_only:
