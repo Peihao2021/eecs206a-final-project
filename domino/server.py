@@ -66,7 +66,8 @@ class AppState:
         self.rec: Recorder | None = None       # records every frame / log line of the real-robot session
         self.llm_key: str | None = None
         self.last_sim_ok: str | None = None    # structure fingerprint of the last successful sim rollout
-        self.fk_err_mm: float | None = None    # |our FK - TF(base_link -> wrist_3_link)| measured at connect
+        self.fk_err_mm: float | None = None    # |our FK - TF(base_link -> wrist_3_link)|, None until TF has answered
+        self.fk_checked = 0.0                  # when a motion last asked for it again (time.monotonic)
 
     def record_job_start(self, job: Job):
         if job.kind == "scan":
@@ -553,9 +554,25 @@ FK_LIMIT_MM = 6.0
 
 def _executor(log=print, on_event=None) -> Executor:
     r = _robot()
+    refused = ST.fk_err_mm is not None and ST.fk_err_mm > FK_LIMIT_MM
+    if (refused or (ST.fk_err_mm is None and time.monotonic() - ST.fk_checked > 10.0)) and hasattr(r, "fk_check"):
+        # Connect usually comes before the bridge has TF. Measure before the first motion instead.
+        # A reading above the limit is measured again at every attempt (the arm may have been moving, TF and
+        # joint states are sampled at different instants); only a new reading replaces it.
+        ST.fk_checked = time.monotonic()
+        try:
+            from .kinematics import UR
+            d = r.fk_check(UR.from_config(ST.cfg))
+        except Exception:  # noqa: BLE001
+            d = None
+        if d is not None or not refused:
+            ST.fk_err_mm = None if d is None else d * 1000
+        (_rlog if log is print else log)("kinematics check (model vs. the robot's TF): "
+            + ("not available - TF did not answer" if d is None else f"{d * 1000:.1f} mm"))
     if ST.fk_err_mm is not None and ST.fk_err_mm > FK_LIMIT_MM:
         _bad(f"refusing to move: our kinematic model disagrees with the robot's TF by {ST.fk_err_mm:.1f} mm "
-             f"(base_link -> wrist_3_link). Check `robot.dh` in config (see README).", 409)
+             f"(base_link -> wrist_3_link). The arm has to stand still for this check - try again. "
+             f"If it repeats, check `robot.dh` in config/default.yaml.", 409)
     r.stop_event.clear()
     ex = Executor(ST.cfg, r, log=log, on_event=on_event)
     ex.set_speed(min(ST.cfg["motion"]["speed"], ST.cfg["real"]["max_speed"]))
@@ -701,7 +718,8 @@ def api_real_connect():
         d = ST.robot.fk_check(UR.from_config(ST.cfg))
         out["fk_check_mm"] = ST.fk_err_mm = None if d is None else d * 1000
     except Exception:  # noqa: BLE001
-        out["fk_check_mm"] = None
+        out["fk_check_mm"] = ST.fk_err_mm = None
+    ST.fk_checked = 0.0                     # no reading yet: the first motion asks again
     try:
         fb = ST.robot.holding()
     except Exception:  # noqa: BLE001
