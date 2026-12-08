@@ -2421,6 +2421,10 @@ class Executor:
         stock_dz_mm = None
         if not step.supports and d is not None:
             measured, orient = d.T.copy(), d.orient
+            if orient == step.orient:
+                # The detector seats its pose on this frame's own table fit. Keep the planned
+                # height; XY and yaw are what this view measures.
+                measured[2, 3] = sb.T[2, 3]
             # d.T uses the nominal dimensions even if the measured return is low.
             # Only d.height can corroborate a table block's actual height.
             lo, hi = boxes[idx]
