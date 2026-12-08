@@ -498,8 +498,11 @@ class Executor:
                         raise RobotError(f"measured TCP is {dz * 1000:+.1f} mm from the intended opening height; "
                                          "release withheld; check fingertip touch-off and build surface")
                     if a.checks:
+                        # The plan was accepted at exactly these limits; leave room for tracking error.
+                        slack = {k: max(a.checks[k] - 0.001, 0.0005) for k in ("clearance", "finger_clearance")
+                                 if a.checks.get(k) is not None}
                         for width in np.r_[np.arange(a.grip_width, self.open_w, 0.004), self.open_w]:
-                            collision = self.world.violation(q, **dict(a.checks, opening=width))
+                            collision = self.world.violation(q, **dict(a.checks, opening=width, **slack))
                             if collision:
                                 raise RobotError(f"cannot open at the measured release pose: {collision}")
                     if not a.closed:
