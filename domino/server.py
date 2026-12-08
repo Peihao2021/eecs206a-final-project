@@ -725,6 +725,21 @@ def api_real_connect():
     except Exception:  # noqa: BLE001
         fb = None
     out["gripper_feedback"] = fb is not None
+    # A restarted server believes the jaws are open. The Hand-E reports where its fingers are (about 0 open,
+    # ~130 on a block, 230-255 closed on nothing): trust it, so the first pick never lowers closed fingers onto a block.
+    pos = ST.robot._gripper_get("POS") if fb is not None else None
+    if pos is not None and isinstance(ST.robot.gripper_closed, bool) and not ST.robot.release_hold:
+        measured = pos > 50
+        if measured != ST.robot.gripper_closed:
+            _rlog(f"[connect] the gripper reports position {pos}/255: it is {'closed' if measured else 'open'}, not "
+                  f"{'closed' if ST.robot.gripper_closed else 'open'} as remembered - using the gripper's reading")
+            ST.robot.gripper_closed = measured
+            out["gripper_closed"] = measured
+            if measured and pos < int(ST.cfg["real"].get("gripper_empty_pos", 240)):
+                # Something is between the jaws: never let a scan or a build open them over the table.
+                ST.robot.release_hold = out["release_hold"] = (
+                    "The gripper reports a block between its fingers. Support or remove it, then open the "
+                    "gripper in Step 3 before scanning or executing.")
     _rlog(f"[connect] robot '{robot_name()}', FK vs TF {out['fk_check_mm']} mm, gripper feedback "
           f"{'available' if fb is not None else 'not available (the camera check after every placement is used)'}, "
           f"bridge {json.dumps(out.get('bridge'), default=str)}")
