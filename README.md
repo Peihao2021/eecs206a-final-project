@@ -104,8 +104,8 @@ cd eecs206a-final-project && git pull && ./run.sh                        # C：�
 | **1 Connect** | 点 `Connect`，状态全 ✓，左侧出现相机画面。 |
 | **2 Observe pose** | `ros2 run ur7e_utils tuck`，夹爪朝正下方、离桌面 35–45 cm → `Save current pose`。相机拍不全桌面时，展开 *Move the arm from here…*：`Point camera down` 先把相机转成朝正下方，再用按钮或勾选 keyboard 后按键微调（W/S/A/D 沿画面上下左右，R/F 升降，Q/E 转动画面，Esc 停止）。每步都做碰撞检查、慢速执行，指尖离桌面至少 12 cm，调到画面最好时再保存。 |
 | **3 Gripper** | pill 与真实夹爪开合状态一致（不一致就点 pill）。看着夹爪回答手指方向：`Side by side`（一左一右）或 `One behind the other`（一近一远）。 |
-| **4 Camera calibration** | 将纸标平贴在搭建台面上，放在相机正下方 35–45 cm，露出四个角和纸外至少三侧桌面。量黑色正方形的边长，按实测毫米数填写（可填小数）→ `Calibrate camera`。机械臂从多个距离测量相机位姿和深度。最后用新画面核对桌面与标记，允许高度差 ±4 mm。证据不足时最多额外换两处视角，可靠的高度差会显示在按钮下方。失败后即可用 `Pack latest task (ZIP)` 导出这次校准的深度帧和判定。 |
-| **5 Fingertip touch-off** | 点 `Auto touch` 自动接近桌面并用腕力确认两次接触。手动测量时点 `Approach only`，在 *Manual* 中逐步下降到刚好压住薄纸，再点 `Set`。每次做完第 4 步都要重做。 |
+| **4 Camera calibration** | 将纸标平贴在搭建台面上，放在相机正下方 35–45 cm，四个角都露出来 → 填黑色正方形边长（大概值即可，也可以留空）→ `Calibrate camera`。默认是快速标定：起始画面、8 个手腕小转动和 6 个环绕视角，共约 15 张图，然后一次稳健拟合。边长按机械臂自己的运动量出来，填错也会自动纠正。深度比例用同一批图校正。桌面平面取起始画面里纸外的桌面深度，看不到足够桌面时取标记平面。只在三种情况下失败：看到标记的视角少于 9 个；各视角明显矛盾（角点误差中位数超过 5 px，通常是标记或相机在过程中动了）；结果明显不合理。勾选 *thorough* 改用原来的完整流程：约 30 个视角，含旋转检查和独立桌面复核，门槛更严。失败后可用 `Pack latest task (ZIP)` 导出这次的图和判定。 |
+| **5 Fingertip touch-off** | 点 `Auto touch` 自动接近桌面并用腕力确认两次接触。手动测量时点 `Approach only`，在 *Manual* 中逐步下降到刚好压住薄纸，再点 `Set`。重做第 4 步的快速标定后，程序会在上次的触桌点用新标定再量一次桌面高度，把差值补进指尖修正量，等于重新触桌。日志出现 `fingertip touch-off carried over` 时这一步不用做。以下情况需要重新触桌：第一次标定；用了 *thorough*；上次触桌点的读数变化超过 6 mm（例如上面放了东西）；换过手指。 |
 | **6 Work areas** | 点 `Edit areas on camera image`，在当前相机快照中拖框平移，拖 `+X` 圆柄绕中心旋转。点空桌面可把选中框的中心移过去并保留角度。也可以按毫米和角度输入 Base X、Base Y、Yaw，用 ±5° 微调。`Save areas` 保存，`Cancel` 放弃。 |
 | **7 Build** | 拿走 150 mm 主标记，保留已登记的小角标 → 选取料路线（默认 `Direct only`）、真机速度（默认 30%）、腕力和逐块核对 → `① Scan the table` → `② Simulate with the scanned blocks` → `③ EXECUTE ON THE ROBOT`。连接后右上角 **■ STOP** 一直显示，触桌、微调观察位和回观察位这些不属于任务的动作也能用它停下。 |
 | **Lab data** | 扫描、模拟或搭建失败后点 `Pack latest task (ZIP)` 导出最近任务。分析多次尝试或指尖触碰时点 `Pack current session (ZIP)` 导出当前录制会话。 |
@@ -170,7 +170,8 @@ cd eecs206a-final-project && git pull && ./run.sh                        # C：�
 .venv/bin/python scripts/sim_run.py --preset bridge --video runs/bridge.mp4   # 单次仿真（--block-set mixed 换混合库存）
 .venv/bin/python scripts/batch_test.py                # 预设 + 随机结构
 .venv/bin/python scripts/batch_test.py --stress       # 加入标定残差、深度噪声、摩擦变化、桌面倾斜
-.venv/bin/python scripts/test_calibration.py          # 标定全流程与指尖对准精度
+.venv/bin/python scripts/test_calibration.py          # 快速和完整标定各 7 个场景的指尖对准精度
+.venv/bin/python scripts/test_calibration.py --quick-api  # 快速标定：填错边长、垫高的纸标、中途移动的纸标；重装相机后沿用触桌
 .venv/bin/python scripts/test_observe_jog.py          # 网页微调观察位姿：方向、原地转动、离桌下限与按键防排队
 .venv/bin/python scripts/test_calibration.py --table-check  # 150 mm 标记的深度、纸边、遮挡与高度差
 .venv/bin/python scripts/test_calibration.py --api-state  # 重标定失败后旧执行资格会失效

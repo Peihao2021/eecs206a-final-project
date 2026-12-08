@@ -9,8 +9,9 @@ After the calibration the test measures what finally matters - the AIM error: de
 close-up look, send the fingertips to it, and compare where the real fingertips end up with where the
 real block is.
 
-    python scripts/test_calibration.py            # all cases
+    python scripts/test_calibration.py            # all cases, quick and thorough calibration
     python scripts/test_calibration.py --case 3   # one case, verbose
+    python scripts/test_calibration.py --quick-api    # quick calibration through the web job: wrong size, raised or moved tag
     python scripts/test_calibration.py --table-check  # 150 mm final RGB-D validation and retries
     python scripts/test_calibration.py --auto-touch   # retry the interrupted Step 5 through the web API
 """
@@ -75,7 +76,7 @@ def touch_off(cfg_b: Config, sim: SimRobot, ex: Executor, xy) -> float:
     return res["trim"]
 
 
-def run_case(idx: int, verbose: bool) -> dict:
+def run_case(idx: int, verbose: bool, quick: bool = False) -> dict:
     name, rot, shift, joff, dherr, derr, (tag_true, tag_given) = CASES[idx]
     rng = np.random.default_rng(40 + idx)
     truth = Config.load(calib=None)
@@ -100,7 +101,13 @@ def run_case(idx: int, verbose: bool) -> dict:
     q0, _ = Executor(belief.copy({"camera": {"mount": {"matrix": T_true.tolist()}}}), sim, log=log).look_q([0.52, 0.02], 0.45)
     ex.move_joint(q0, "start")
     t0 = time.time()
-    res = C.run_handeye(ex, log=log, tag_size=None if tag_given is None else tag_given / 1000)
+    motion0 = ex.robot_time
+    captures = [0]
+    capture = sim.capture
+    sim.capture = lambda: (captures.__setitem__(0, captures[0] + 1), capture())[1]
+    res = C.run_handeye(ex, log=log, tag_size=None if tag_given is None else tag_given / 1000, quick=quick)
+    sim.capture = capture
+    calib_motion = ex.robot_time - motion0
     X = res["X"]
     # adopt the result the way the server does
     patch = {"camera": {"mount": {"matrix": X.tolist()}, "depth_fit": list(res["depth_fit"]) if res["depth_fit"] else None}}
@@ -117,7 +124,8 @@ def run_case(idx: int, verbose: bool) -> dict:
                da=np.degrees(g.rot_angle(X[:3, :3], T_true[:3, :3])), tag=res["tag"], lateral=res["lateral"],
                depth=res["depth_info"], dfit=res["depth_fit"], aim_lat=float(lat.max()), aim_lat_mean=float(lat.mean()),
                aim_z=float(np.abs(aims[:, 2]).max()) if len(aims) else 99.0, n=len(aims), trim=trim * 1000,
-               spread=res["spread_mm"], rms=res["rms_px"], wall=time.time() - t0, robot=ex.robot_time)
+               spread=res["spread_mm"], rms=res["rms_px"], wall=time.time() - t0, robot=ex.robot_time,
+               captures=captures[0], calib_motion=calib_motion, median=res.get("median_px"))
     return out
 
 
@@ -182,7 +190,7 @@ def check_saved_calibration():
             app.reload()
             # Drive the real-backend telemetry path with simulated motion.
             with patch.object(server, "ST", app), patch.object(sim, "name", "real"):
-                server.api_calib_handeye({"tag_size_mm": 150})
+                server.api_calib_handeye({"tag_size_mm": 150, "quick": False})
                 job = app.jobs.current
                 job.thread.join(90)
                 assert job.state == "done", job.error
@@ -208,7 +216,7 @@ def check_saved_calibration():
                 assert app.last_sim_ok == "previous structure" and app.jobs.current is job
                 sim.m.geom("tag").pos[2] += .008
                 sim.mj.mj_forward(sim.m, sim.d)
-                server.api_calib_handeye({"tag_size_mm": 150})
+                server.api_calib_handeye({"tag_size_mm": 150, "quick": False})
                 job = app.jobs.current
                 job.thread.join(90)
                 saved = Config.read_calibration("testbench")
@@ -238,6 +246,158 @@ def check_saved_calibration():
                 print("PASS: a new scan that loses depth invalidates the previous table and rollout")
         finally:
             sim.close()
+
+
+def check_quick_calibration_api():
+    """Quick calibration through the web job: a mistyped tag side is measured by the arm, a print that lies
+    8 mm above the table is accepted with a note, and a marker that moves during the run is refused."""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    import json
+    import os
+    from domino import config, server
+
+    with TemporaryDirectory() as tmp, patch.object(config, "CALIB_DIR", Path(tmp)), \
+            patch.dict(os.environ, {"DOMINO_ROBOT": "testbench"}):
+        app = server.AppState()
+        app.rec = server.Recorder(root=Path(tmp) / "session")
+        cfg = app.cfg
+        tag = {"id": 0, "size": 0.15, "xy": [0.50, 0.0], "yaw": 0.3, "dictionary": "DICT_4X4_250"}
+        sim = SimRobot(cfg, [], tag=tag)
+        try:
+            q, _ = Executor(cfg, sim).look_q(tag["xy"], 0.42)
+            sim.sc.set_arm(sim.d, q)
+            sim.d.ctrl[sim.sc.act_pos] = q
+            sim.wait(0.4)
+            Config.write_calibration("testbench", {"workspace": {"observe_q": q.tolist()},
+                                                  "robot": {"seed_q": np.degrees(q).tolist()}}, step="observe")
+            app.robot = sim
+            app.reload()
+            captures = [0]
+            capture = sim.capture
+            sim.capture = lambda: (captures.__setitem__(0, captures[0] + 1), capture())[1]
+            with patch.object(server, "ST", app), patch.object(sim, "name", "real"):
+                # 1. The operator types 157 mm for a 150 mm print: the arm's motion measures it.
+                Config.write_calibration("testbench", {}, step="touch")
+                server.api_calib_handeye({"tag_size_mm": 157})
+                job = app.jobs.current
+                job.thread.join(90)
+                assert job.state == "done", job.error
+                saved = Config.read_calibration("testbench")
+                handeye = saved["info"]["handeye"]
+                assert {"handeye", "table"}.issubset(saved["done"]) and "touch" not in saved["done"], saved["done"]
+                assert handeye["quick"] and handeye["median_px"] < 1.5, handeye
+                assert abs(handeye["tag"]["size"] - 0.150) < 0.0015, handeye["tag"]
+                assert 13 <= captures[0] <= 18, captures
+                events = [json.loads(line) for line in (app.rec.root / "index.jsonl").read_text().splitlines()]
+                moves = [e["label"] for e in events if e["kind"] == "trajectory_time" and e["job"] == job.id]
+                assert sum(m.startswith("probe ") for m in moves) == 8 and moves[-1] == "back to start", moves
+                assert any(e["kind"] == "calibration_table_check" and e["job"] == job.id for e in events)
+                print(f"PASS: quick calibration in {captures[0]} captures; 157 mm typed for a 150 mm print -> "
+                      f"{handeye['tag']['size'] * 1000:.1f} mm; touch-off invalidated")
+                # 2. The print lies on an 8 mm pad: the hand-eye result stands, the table comes from depth.
+                sim.m.geom("tag").pos[2] += .008
+                sim.mj.mj_forward(sim.m, sim.d)
+                server.api_calib_handeye({"tag_size_mm": 150})
+                job = app.jobs.current
+                job.thread.join(90)
+                assert job.state == "done", job.error
+                lines = [entry["text"] for entry in job.snapshot()["log"]]
+                assert any("more than usual" in line for line in lines), lines[-5:]
+                plane = Config.read_calibration("testbench")["config"]["workspace"]["table_plane"]
+                assert abs(-plane["d"] / plane["n"][2] - cfg.table_z) < 0.003, plane
+                print("PASS: a raised print keeps the measured table and is reported")
+                sim.m.geom("tag").pos[2] -= .008
+                # 3. The marker slides 20 mm after the wrist turns: the views contradict each other.
+                captures[0] = 0
+
+                def shifting():
+                    captures[0] += 1
+                    if captures[0] == 10:
+                        sim.m.geom("tag").pos[0] += 0.02
+                        sim.mj.mj_forward(sim.m, sim.d)
+                    return capture()
+
+                sim.capture = shifting
+                server.api_calib_handeye({"tag_size_mm": 150})
+                job = app.jobs.current
+                job.thread.join(90)
+                assert job.state == "failed" and "views disagree" in (job.error or ""), (job.state, job.error)
+                assert "handeye" not in Config.read_calibration("testbench")["done"]
+                print(f"PASS: a marker moved during the run is refused: {job.error[:90]}")
+        finally:
+            sim.close()
+
+
+def check_touch_carry_over():
+    """A quick recalibration after the camera was remounted keeps the fingertip touch-off: the last touch-off
+    point is measured again and the trim moves by the change. It must agree with a new Auto touch. With a
+    block lying on that point the change is too large and Step 5 is asked for instead."""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    import os
+    from domino import config, server
+
+    with TemporaryDirectory() as tmp, patch.object(config, "CALIB_DIR", Path(tmp)), \
+            patch.dict(os.environ, {"DOMINO_ROBOT": "carry"}):
+        app = server.AppState()
+        cfg = app.cfg
+        tag = {"id": 0, "size": 0.15, "xy": [0.50, 0.0], "yaw": 0.3, "dictionary": "DICT_4X4_250"}
+        xy = [0.47, 0.06]
+        remounted = cfg.T_flange_cam.copy()
+        remounted[:3, :3] = remounted[:3, :3] @ g.rotvec_to_R(np.radians([0.8, -0.6, 1.5]))
+        remounted[:3, 3] += [0.004, -0.003, 0.005]
+
+        def station(mount, blocks=()):
+            sim = SimRobot(cfg, list(blocks), tag=tag, T_flange_cam=mount)
+            q, _ = Executor(cfg.copy({"camera": {"mount": {"matrix": mount.tolist()}}}), sim).look_q(tag["xy"], 0.42)
+            sim.sc.set_arm(sim.d, q)
+            sim.d.ctrl[sim.sc.act_pos] = q
+            sim.wait(0.4)
+            if not Config.read_calibration("carry").get("done", {}).get("observe"):
+                Config.write_calibration("carry", {"workspace": {"observe_q": q.tolist()},
+                                                   "robot": {"seed_q": np.degrees(q).tolist()}}, step="observe")
+            app.robot = sim
+            app.reload()
+            return sim
+
+        def calibrate():
+            server.api_calib_handeye({"tag_size_mm": 150})
+            job = app.jobs.current
+            job.thread.join(120)
+            assert job.state == "done", job.error
+            return job
+
+        def touch():
+            server.api_calib_touch({"action": "auto", "xy": xy})
+            return Config.read_calibration("carry")
+
+        sims = []
+        try:
+            with patch.object(server, "ST", app):
+                sims.append(station(cfg.T_flange_cam))
+                assert not calibrate().result["touch_carried"]
+                first = touch()
+                assert first["info"]["touch"]["how"] == "auto", first["info"]["touch"]
+                sims.append(station(remounted))
+                job = calibrate()
+                carried = Config.read_calibration("carry")
+                assert job.result["touch_carried"] and "touch" in carried["done"], job.result
+                assert carried["info"]["touch"]["how"] == "carried over", carried["info"]["touch"]
+                trim_carried = carried["config"]["gripper"]["tcp_z_trim"]
+                trim_fresh = touch()["config"]["gripper"]["tcp_z_trim"]
+                assert abs(trim_carried - trim_fresh) < 0.0007, (trim_carried, trim_fresh)
+                print(f"PASS: remounted camera, quick recalibration keeps the touch-off: trim "
+                      f"{first['config']['gripper']['tcp_z_trim'] * 1000:+.2f} -> carried {trim_carried * 1000:+.2f} mm, "
+                      f"a new Auto touch gives {trim_fresh * 1000:+.2f} mm")
+                dims = cfg.dims_for(cfg.default_kind)
+                sims.append(station(cfg.T_flange_cam, [g.block_pose("flat", 0.0, xy, cfg.table_z, dims)]))
+                job = calibrate()
+                assert not job.result["touch_carried"] and "touch" not in Config.read_calibration("carry")["done"]
+                print("PASS: with a block on the last touch-off point the touch-off is asked for again")
+        finally:
+            for sim in sims:
+                sim.close()
 
 
 def check_auto_touch_retry():
@@ -532,6 +692,7 @@ if __name__ == "__main__":
     ap.add_argument("--api-state", action="store_true", help="check calibration persistence and failure through the web job")
     ap.add_argument("--table-check", action="store_true", help="check 150 mm table validation and bounded recapture")
     ap.add_argument("--auto-touch", action="store_true", help="check Step 5 automatic recovery after a force dropout")
+    ap.add_argument("--quick-api", action="store_true", help="check the quick calibration through the web job")
     a = ap.parse_args()
     if a.api_state:
         check_saved_calibration()
@@ -543,14 +704,19 @@ if __name__ == "__main__":
     if a.auto_touch:
         check_auto_touch_retry()
         sys.exit(0)
+    if a.quick_api:
+        check_quick_calibration_api()
+        check_touch_carry_over()
+        sys.exit(0)
     ids = range(len(CASES)) if a.case is None else [a.case]
     ok = True
-    for i in ids:
-        r = run_case(i, a.case is not None)
+    for i, quick in [(i, q) for q in (True, False) for i in ids]:
+        r = run_case(i, a.case is not None, quick)
         lat = r["lateral"] or {}
         good = r["aim_lat"] < 1.5 and r["aim_z"] < 1.5 and r["n"] >= 3
         ok &= good
-        print(f"{'ok  ' if good else 'FAIL'} case {i} {r['name']:20s} aim error: lateral max {r['aim_lat']:.2f} (mean {r['aim_lat_mean']:.2f}) mm, "
+        print(f"{'ok  ' if good else 'FAIL'} {'quick' if quick else 'full '} case {i} {r['name']:20s} "
+              f"{r['captures']} captures, {r['calib_motion']:.0f} s calibration motion | aim error: lateral max {r['aim_lat']:.2f} (mean {r['aim_lat_mean']:.2f}) mm, "
               f"z max {r['aim_z']:.2f} mm over {r['n']} blocks | mount err {r['dp']:.2f} mm {r['da']:.2f} deg | "
               f"reproj {r['rms']:.2f} px spread {r['spread']:.2f} mm | spin {lat.get('before_mm', 0):.2f}->{lat.get('after_mm', 0):.2f} mm | "
               f"tag {r['tag']['size'] * 1000:.1f} mm (motion {r['tag']['size_motion'] * 1000:.1f}+-{r['tag']['size_sigma'] * 1000:.1f}) | "

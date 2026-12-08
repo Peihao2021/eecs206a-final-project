@@ -955,9 +955,15 @@ def api_calib_handeye(data: dict = Body(default={})):
             _bad("enter a positive black square side in millimetres, or leave it blank")
         if isinstance(entered, bool) or not np.isfinite(size) or size <= 0:
             _bad("enter a positive black square side in millimetres, or leave it blank")
+    # Quick (default): ~15 views and one robust fit. The thorough procedure adds the spin check, the
+    # independent table view and its stricter acceptance limits (about 30 views).
+    quick = data.get("quick", True) is not False
 
     def run(job: Job):
         previous_marker = ST.cfg["workspace"].get("corner_marker")
+        before = Config.read_calibration(robot_name())
+        previous_touch = (before.get("info", {}).get("touch") if "touch" in before.get("done", {}) else None)
+        previous_trim = before.get("config", {}).get("gripper", {}).get("tcp_z_trim")
         invalidated = []
 
         def invalidate():
@@ -984,7 +990,7 @@ def api_calib_handeye(data: dict = Body(default={})):
         ex.bk.stop_event = job.stop_event
         ex.set_speed(min(ST.cfg["real"].get("calib_speed", 0.8), ST.cfg["real"]["max_speed"]))
         res = C.run_handeye(ex, job.log, tag_size=size, progress=lambda **k: (invalidate(), job.set(**k)),
-                            exclude_marker=previous_marker)
+                            exclude_marker=previous_marker, quick=quick)
         invalidate()
         K, X, B = res["K"], res["X"], res["B"]
         dfit = res["depth_fit"]
@@ -1003,7 +1009,8 @@ def api_calib_handeye(data: dict = Body(default={})):
         patch["workspace"] = ws
         info = {"handeye": {"rms_px": res["rms_px"], "spread_mm": res["spread_mm"], "views": res["views"],
                             "tag": res["tag"], "depth_ratio": res["depth_ratio"], "depth_fit": dfit,
-                            "depth_info": res["depth_info"], "lateral": res["lateral"], "camera_xyz_mm": X[:3, 3] * 1000},
+                            "depth_info": res["depth_info"], "lateral": res["lateral"], "camera_xyz_mm": X[:3, 3] * 1000,
+                            "quick": bool(res.get("quick")), "median_px": res.get("median_px"), "p90_px": res.get("p90_px")},
                 "table": {"z_mm": ws["table_z"] * 1000, "tilt_deg": plane.tilt_deg,
                           "downhill_deg": float(np.degrees(np.arctan2(plane.n[1], plane.n[0]))),
                           "tag_z_mm": z_tag * 1000, "depth_at_tag_mm": z_depth * 1000,
@@ -1013,8 +1020,12 @@ def api_calib_handeye(data: dict = Body(default={})):
         ST.reload()
         job.log(f"table at marker: depth {z_depth * 1000:.1f} mm, marker geometry {z_tag * 1000:.1f} mm; "
                 f"tilt {plane.tilt_deg:.2f} deg")
-        job.log("next: 5 - fingertip touch-off (has to be repeated after every camera calibration)")
-        job.result = _native({"ok": True, "rms_px": res["rms_px"], "spread_mm": res["spread_mm"], "views": res["views"],
+        touch_carried = quick and _carry_touch(job, previous_touch, previous_trim)
+        if not touch_carried:
+            job.log("next: 5 - fingertip touch-off (has to be repeated after every camera calibration)")
+        job.result = _native({"ok": True, "quick": bool(res.get("quick")), "median_px": res.get("median_px"),
+                              "touch_carried": bool(touch_carried),
+                              "rms_px": res["rms_px"], "spread_mm": res["spread_mm"], "views": res["views"],
                               "tag": res["tag"], "table_z_mm": ws["table_z"] * 1000, "depth_fit": patch["camera"]["depth_fit"],
                               "depth_ratio": res["depth_ratio"], "lateral": res["lateral"],
                               "table_check": res["table_check"]})
@@ -1024,6 +1035,47 @@ def api_calib_handeye(data: dict = Body(default={})):
     except RuntimeError as e:
         _bad(str(e), 409)
     return {"job": job.id}
+
+
+CARRY_TOUCH_LIMIT = 0.006     # a larger change at the last touch-off point means something else changed: touch again
+
+
+def _carry_touch(job: Job, touch: dict | None, trim: float | None) -> bool:
+    """Keep the fingertip touch-off through a new camera calibration.
+
+    The touch-off ties "where the depth camera puts the table" to "where the fingertips touch it"
+    (calibration.touch_prepare). Neither the table nor the gripper changed, so measuring the same point
+    again with the new calibration and moving the trim by the change gives what a new touch-off would.
+    Returns True when Step 5 is done."""
+    if not touch or trim is None or touch.get("surface_z_mm") is None or not touch.get("xy"):
+        return False
+    xy = np.asarray(touch["xy"], float)[:2]
+    try:
+        ex = _executor(job.log, _progress_hook(job))
+        ex.bk.stop_event = job.stop_event
+        ex.set_speed(min(ST.cfg["real"].get("calib_speed", 0.8), ST.cfg["real"]["max_speed"]))
+        frame, _ = ex.look(xy, ST.cfg["workspace"]["observe_height"], None, "re-measure the touch-off point")
+        z_new = C.surface_height(ex, frame, xy)
+    except (RobotError, P.PlanError, TaskError, C.CalibError) as e:
+        job.log(f"fingertip touch-off: could not measure the last touch-off point again ({e}); repeat step 5")
+        return False
+    change = z_new - float(touch["surface_z_mm"]) / 1000
+    new_trim = float(trim) - change
+    if abs(change) > CARRY_TOUCH_LIMIT or not (-0.04 < new_trim < 0.06):
+        job.log(f"fingertip touch-off: the table at the last touch-off point now reads {change * 1000:+.1f} mm "
+                f"different (limit {CARRY_TOUCH_LIMIT * 1000:.0f} mm); repeat step 5")
+        return False
+    gr = ST.cfg["gripper"]
+    nominal = gr["body_length"] + gr["finger_length"]
+    Config.write_calibration(robot_name(), {"gripper": {"tcp_z_trim": new_trim}}, step="touch",
+                             info={"touch": {"gripper_length_mm": (nominal + new_trim) * 1000, "trim_mm": new_trim * 1000,
+                                             "how": "carried over", "surface_z_mm": z_new * 1000, "xy": xy.tolist(),
+                                             "previous_trim_mm": float(trim) * 1000}})
+    ST.reload()
+    job.log(f"fingertip touch-off carried over: the table at the last touch-off point moved {change * 1000:+.1f} mm "
+            f"with the new camera calibration, trim {float(trim) * 1000:+.1f} -> {new_trim * 1000:+.1f} mm. "
+            "Step 5 is not needed (press Auto touch only if the fingers were changed).")
+    return True
 
 
 def _save_touch(ex: Executor, res: dict, how: str) -> dict:

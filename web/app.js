@@ -700,7 +700,9 @@ async function tickJob() {
       if (j.kind === 'real') finishReal(j);
       if (j.kind === 'calib') {
         if (j.state === 'done') {
-          $('#calibInfo').textContent = 'Camera calibrated. Next: fingertip touch-off.';
+          $('#calibInfo').textContent = j.result?.touch_carried
+            ? 'Camera calibrated; the fingertip touch-off was carried over. Next: work areas or build.'
+            : 'Camera calibrated. Next: fingertip touch-off.';
           toast($('#calibInfo').textContent, false, 6000);
         } else {
           const detail = j.error || 'The calibration was interrupted.';
@@ -824,8 +826,10 @@ function renderStatus(st) {
   }
   if (info.handeye && done.handeye && !/moving|starting/.test($('#calibInfo').textContent)) {
     const h = info.handeye, t = h.tag || {};
-    const good = h.rms_px < 1.5 && h.spread_mm < 2.5;
-    let txt = `<span style="color:var(--${good ? 'ok' : 'warn'})">${good ? '✓' : '⚠ loose:'} reprojection ${h.rms_px.toFixed(2)} px, spread ${h.spread_mm.toFixed(2)} mm</span> (${h.views} views)`;
+    const good = h.quick ? h.median_px <= 3 : h.rms_px < 1.5 && h.spread_mm < 2.5;
+    let txt = h.quick
+      ? `<span style="color:var(--${good ? 'ok' : 'warn'})">${good ? '✓' : '⚠'} quick calibration: corner error median ${h.median_px.toFixed(2)} px</span> (${h.views} views)`
+      : `<span style="color:var(--${good ? 'ok' : 'warn'})">${good ? '✓' : '⚠ loose:'} reprojection ${h.rms_px.toFixed(2)} px, spread ${h.spread_mm.toFixed(2)} mm</span> (${h.views} views)`;
     if (t.size) txt += `<br>tag ${(t.size * 1000).toFixed(1)} mm` + (t.size_motion ? ` · arm motion says ${(t.size_motion * 1000).toFixed(1)} mm` : '') + (t.scale_used ? ' <b>(using the motion estimate)</b>' : '');
     if (h.depth_ratio) txt += `<br>depth image reads ${((h.depth_ratio - 1) * 100).toFixed(1)} % vs. the tag` + (h.depth_fit ? ' — <b>corrected</b>' : ' — fine');
     if (h.lateral) txt += `<br>spin check: ${h.lateral.before_mm.toFixed(2)} → ${h.lateral.after_mm.toFixed(2)} mm`;
@@ -956,6 +960,7 @@ $('#calibBtn').addEventListener('click', async () => {
     return;
   }
   const body = input.value ? { tag_size_mm: input.valueAsNumber } : {};
+  body.quick = !$('#calibThorough').checked;
   if (await act('/api/real/calib/handeye', body)) { $('#calibInfo').textContent = 'starting…'; pollJob(); }
 });
 async function touch(btn, body) {
