@@ -39,7 +39,8 @@ class BridgeInspection(unittest.TestCase):
         self.ex._learn_release = Mock()
         self.views = []
         def look(xy, h, yaw, label):
-            dx, dy, dz, tilt, *heading = observations[len(self.views)]
+            obs = observations[len(self.views)]          # None: the view has no depth at all
+            dx, dy, dz, tilt, *heading = obs or (0, 0, 0, 0)
             if fixed_camera:
                 xy = self.cfg["workspace"]["build"]["center"]
             camera = geometry.make_T(np.diag([1, -1, -1]), [*xy, h])
@@ -65,6 +66,8 @@ class BridgeInspection(unittest.TestCase):
                 mask &= abs(world_x - top[0][0]) < top[3] / 2 + 0.001
                 slope = np.tan(np.radians(tilt))
                 frame.depth[mask] = (h - top[2] - slope * (camera[0, 3] - top[0][0])) / (1 + slope * ray_x[mask])
+            if obs is None:
+                frame.depth[:] = 0.0
             self.views.append(camera[:2, 3])
             return frame, camera
         self.ex.look = look
@@ -103,7 +106,13 @@ class BridgeInspection(unittest.TestCase):
         self.assertEqual(sb.support_slots, (3, 4))
         np.testing.assert_allclose(sb.T[:2, 3], self.targets[5][:2, 3] + [0, 0.010], atol=0.001)
 
+    def test_three_disagreeing_edges_keep_building_by_default(self):
+        self.assertEqual(self.check(5, [(0, 0.009, 0, 0), (0, -0.009, 0, 0), (0.009, 0, 0, 0)]), "ok")
+        self.assertIn(5, self.ex.slot_of)
+        self.ex._learn_release.assert_not_called()
+
     def test_three_disagreeing_edges_preserve_occupied_volume(self):
+        self.ex.mo = dict(self.ex.mo, strict_checks=True)
         with self.assertRaises(BoundedPlacement):
             self.check(5, [(0, 0.009, 0, 0), (0, -0.009, 0, 0), (0.009, 0, 0, 0)])
         self.assertEqual(self.states(), ["shifted"] * 3)
@@ -113,9 +122,34 @@ class BridgeInspection(unittest.TestCase):
         self.ex._learn_release.assert_not_called()
 
     def test_replayed_pose_cannot_authorize_regrasp(self):
+        # Neither a repair nor "assume it stands where released": every view puts it 8 mm off.
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                self.setUp()
+                self.ex.mo = dict(self.ex.mo, strict_checks=strict)
+                with self.assertRaises(UncertainPlacement):
+                    self.check(5, [(0, 0.008, 0, 0)] * 3, fixed_camera=True)
+                self.ex._learn_release.assert_not_called()
+
+    def test_raised_or_tilted_top_in_any_view_is_not_assumed_in_place(self):
+        # The first view has no depth; another one measures the lintel 6 mm high or tilted.
+        for second in ((0, 0, 0.006, 0), (0, 0, 0, 8)):
+            with self.subTest(second=second):
+                self.setUp()
+                with self.assertRaises(UncertainPlacement):
+                    self.check(5, [None, second, None])
+
+    def test_lone_shifted_view_is_not_assumed_in_place(self):
         with self.assertRaises(UncertainPlacement):
-            self.check(5, [(0, 0.008, 0, 0)] * 3, fixed_camera=True)
-        self.ex._learn_release.assert_not_called()
+            self.check(5, [None, (0, 0.008, 0, 0), None])
+
+    def test_small_top_reading_keeps_building_either_sign(self):
+        # A 1.6 mm reading asks for confirmation; the side views lose depth.
+        for dz in (0.0016, -0.0016):
+            with self.subTest(dz=dz):
+                self.setUp()
+                self.assertEqual(self.check(5, [(0, 0, dz, 0), None, None]), "ok")
+                self.assertIn(5, self.ex.slot_of)
 
     def test_raised_or_tilted_lintel_blocks_next_support(self):
         for dz, tilt in [(0.007, 0), (0, 8)]:

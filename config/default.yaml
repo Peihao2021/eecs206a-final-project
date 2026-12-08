@@ -138,6 +138,9 @@ motion:
   # The web UI sends its own choice with every scan, simulation and execution.
   routes: [same, turn, knock, regrasp, angled]
   plan_budget_s: 60            # longest search for a plan between two robot motions [s]; 0 = no limit
+  strict_checks: false         # true: stop the run when a placement check cannot decide, re-check and repair the
+                               # finished structure, refuse to open the fingers where the measured pose is tighter
+                               # than planned. false: log it and keep building (one-shot demo)
   knock_mode: auto             # auto | inplace | staging  (where upright blocks get knocked over)
   push_height: 0.040
   push_standoff: 0.012

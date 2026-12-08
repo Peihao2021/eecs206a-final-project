@@ -141,8 +141,13 @@ def main():
 
         sim.capture = capture
 
+    # By default an undecided placement check keeps building; with strict checks it stops the run.
     rep, _ = exercise("depth lost after release", side, cfg,
                       simsetup.random_supply(cfg, 1, 8, orients=["side"], kinds=["thin"]), ["thin"], blind)
+    assert rep.ok and len(rep.steps) == 1, rep.error
+    strict = cfg.copy({"motion": {"strict_checks": True}})
+    rep, _ = exercise("depth lost after release, strict checks", side, strict,
+                      simsetup.random_supply(strict, 1, 8, orients=["side"], kinds=["thin"]), ["thin"], blind)
     assert not rep.ok and "two depth views" in rep.error, rep.error
 
     floor = structure.make([("upright", 90, -50, 0), ("upright", 90, 50, 0)], cfg, kinds=kinds)
