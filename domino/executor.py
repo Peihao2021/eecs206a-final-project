@@ -183,7 +183,7 @@ class Executor:
         self.log = log
         self.on_event = on_event or (lambda e: None)
         self.verify_each = verify
-        slots = max(sum(cfg.inventory.values()) + 6, 16)
+        slots = sum(cfg.inventory.values()) + 48    # stock, plus every unidentified outline of several views
         self.world = PlanningWorld(cfg, slots)
         self.gw = GripperWorld(cfg, slots)
         self.ur = self.world.ur
