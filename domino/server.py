@@ -918,14 +918,23 @@ def api_calib_handeye(data: dict = Body(default={})):
             _bad("enter a positive black square side in millimetres, or leave it blank")
 
     def run(job: Job):
-        # A failed recalibration after a mount change must not authorize a build with the old result.
-        Config.unset_done(robot_name(), ["handeye", "touch", "table"])
         previous_marker = ST.cfg["workspace"].get("corner_marker")
-        if previous_marker:
-            Config.write_calibration(robot_name(), {"workspace": {"corner_marker": None}})
-        ST.touch_ref = None
-        ST.plane = None
-        ST.reload()
+        invalidated = []
+
+        def invalidate():
+            # A failed recalibration after a mount change must not authorize a build with the old result.
+            # Nothing is discarded before the tag has been identified: a job that never measured
+            # (no tag in view, refused or stopped before the first wrist motion) changes nothing.
+            if invalidated:
+                return
+            invalidated.append(True)
+            Config.unset_done(robot_name(), ["handeye", "touch", "table"])
+            if previous_marker:
+                Config.write_calibration(robot_name(), {"workspace": {"corner_marker": None}})
+            ST.touch_ref = None
+            ST.plane = None
+            ST.reload()
+
         if ST.cfg["workspace"].get("observe_q") is None:
             q = _robot().get_q()
             Config.write_calibration(robot_name(), {"workspace": {"observe_q": [float(v) for v in q]},
@@ -935,8 +944,9 @@ def api_calib_handeye(data: dict = Body(default={})):
         ex = _executor(job.log, _progress_hook(job))
         ex.bk.stop_event = job.stop_event
         ex.set_speed(min(0.35, ST.cfg["real"]["max_speed"]))
-        res = C.run_handeye(ex, job.log, tag_size=size, progress=lambda **k: job.set(**k),
+        res = C.run_handeye(ex, job.log, tag_size=size, progress=lambda **k: (invalidate(), job.set(**k)),
                             exclude_marker=previous_marker)
+        invalidate()
         K, X, B = res["K"], res["X"], res["B"]
         dfit = res["depth_fit"]
         # A repeat view can verify the plane. Keep the workspace centred on the starting view.
