@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from domino import geometry as g, perception as pc
 from domino.backends.base import RobotBackend
 from domino.config import Config
-from domino.executor import Executor
+from domino.executor import Action, Executor, NoPickPlan
 from domino.structure import Block, Structure
 from test_mixed_perception import render
 
@@ -284,6 +284,36 @@ def damaged_prints(palette, mode="printed"):
     return count
 
 
+def sparse_upright_overview():
+    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    centre = np.array(cfg["workspace"]["supply"]["center"])
+    plane = pc.Plane.level(cfg.table_z)
+    camera = g.make_T(np.diag([1, -1, -1]), [*centre, cfg.table_z + .36])
+    yaw = .44
+    for one_sided in (False, True):
+        frame = render(cfg, camera, plane, [(centre, yaw, .050, .025, .010)])
+        points, pixels = pc.deproject(frame.depth, frame.K)
+        world = points @ camera[:3, :3].T + camera[:3, 3]
+        top = plane.height(world) > .035
+        rows, cols = pixels[top].T
+        frame.color[:] = [43, 80, 150]
+        frame.color[rows, cols] = [239, 237, 221]
+        along = (world[top, :2] - centre) @ [np.cos(yaw), np.sin(yaw)]
+        # A white 25 mm face with just a 14 mm depth island. Some captured faces
+        # had returns spread across the outline, others only at one end.
+        missing = (abs(along) > .007) | (np.random.default_rng(601).random(len(along)) < .25)
+        if one_sided:
+            missing = along > 0
+        frame.depth[rows[missing], cols[missing]] = 0
+        dets, _, _, _ = pc.detect_blocks(frame, camera, cfg, roi=cfg.supply_polygon(), stock_overview=True)
+        if one_sided:
+            assert not dets, dets
+        else:
+            assert len(dets) == 1 and (dets[0].kind, dets[0].outline_source) == ("thin", "rgb+depth"), dets
+            assert np.linalg.norm(dets[0].xy - centre) < .002
+            assert abs(g.wrap_pi(2 * (dets[0].yaw - yaw))) < np.radians(10)
+
+
 def skewed_stock_edges():
     """Stereo loses the edges towards one mismatched depth stripe on the measured PLA stock."""
     cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
@@ -398,6 +428,78 @@ def tilted_colour_outlines():
             assert not any(d.kind == "thin" for d in found), (scenario, found)
 
 
+def blocked_pick_with_sufficient_stock():
+    """A blocked upright grip needs a same-material alternative even when the count is sufficient."""
+    from domino.backends.sim import SimRobot
+    from domino.planner import PlanError
+
+    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    base = np.array(cfg["workspace"]["supply"]["center"])
+    hidden = base + [-.085, .075]
+    kinds = ["thick", "thin", "thin", "thick"]
+    rest = ["upright", "flat", "flat", "flat"]
+    sites = [base + [.09, .06], base + [.06, -.07], base + [-.06, -.09], hidden]
+    poses = [g.block_pose(o, .15, xy, cfg.table_z, cfg.dims_for(k)) for o, k, xy in zip(rest, kinds, sites)]
+    design = Structure([Block("flat", 0, 65, 0, 10, kind="thick"), Block("flat", 0, -65, 0, 5, kind="thin"),
+                        Block("flat", 0, 65, 0, 25, kind="thin")])
+    further = base + [-.14, -.055]
+    next_flat = g.block_pose("flat", .15, further, cfg.table_z, cfg.dims_for("thick"))
+    for confirmation, handled, first_out_of_reach in ((True, False, False), (False, False, False),
+                                                      (True, True, False), (True, False, True)):
+        sim = SimRobot(cfg, poses + ([next_flat] if first_out_of_reach else []),
+                       block_kinds=kinds + (["thick"] if first_out_of_reach else []))
+        try:
+            ex = Executor(cfg, sim, log=lambda _: None, verify=True)
+            camera_look, do_step = ex.look, ex._do_step
+            check_ik = ex._supply_pick_ik
+            views, attempted = [], []
+
+            def look(xy, height, axis=None, label=""):
+                frame, camera = camera_look(xy, height, axis, label)
+                views.append(label)
+                if label in ("scan supply", "re-scan supply") or (not confirmation and label == "confirm supply sector"):
+                    points, pixels = pc.deproject(frame.depth, frame.K)
+                    world = points @ camera[:3, :3].T + camera[:3, 3]
+                    for xy in ((hidden, further) if first_out_of_reach else (hidden,)):
+                        bad = pixels[(np.linalg.norm(world[:, :2] - xy, axis=1) < .035) &
+                                     (world[:, 2] > cfg.table_z + .003)]
+                        frame.depth[bad[:, 0], bad[:, 1]] = 0
+                return frame, camera
+
+            def place(step):
+                attempted.append(step.block)
+                if step.block == 0 and not any(
+                        s.kind == "thick" and s.orient == "flat" and not s.used for s in ex.supply):
+                    if handled and len(attempted) == 1:
+                        ex.run_actions([Action("grip", closed=False)])  # A prior handling cycle issued a jaw command.
+                    raise NoPickPlan("upright thick pick out of reach")
+                return do_step(step)
+
+            def ik(sb, gr, q0, clearance):
+                if first_out_of_reach and np.linalg.norm(sb.T[:2, 3] - hidden) < .010:
+                    raise PlanError("first alternative is out of reach")
+                return check_ik(sb, gr, q0, clearance)
+
+            ex.look, ex._do_step, ex._supply_pick_ik = look, place, ik
+            report = ex.run(design, final_verify=False)
+            assert report.ok == confirmation, report.error
+            assert views.count("re-scan supply") == 1 + handled and 1 <= views.count("search supply sector") <= 2, views
+            assert views.count("confirm supply sector") == 1 + first_out_of_reach, views
+            assert views.count("look between the areas") == int(handled), views
+            assert attempted[:2] == [0, 0] and 1 in ex.slot_of, (attempted, report.steps)
+            if confirmation:
+                assert len(ex.slot_of) == 3 and report.inventory["by_kind"]["thick"]["available"] == 2 + first_out_of_reach, report.steps
+            else:
+                by_block = {entry["block"]: entry for entry in report.steps}
+                assert by_block[0]["placed"] is False and by_block[2]["state"] == "skipped", report.steps
+                assert "out of reach" in report.error and set(ex.slot_of) == {1}, report.error
+                assert ex._unidentified and report.inventory["by_kind"]["thick"]["available"] == 1
+            print(f"Blocked upright thick pick, flat alternative confirmed={confirmation}, first blocked={first_out_of_reach}: "
+                  f"{len(ex.slot_of)} placed, {views.count('search supply sector')} sector view(s)")
+        finally:
+            sim.close()
+
+
 def rendered_stereo_prints():
     from domino import assembly, generator, simsetup
     from domino.backends.sim import SimRobot
@@ -495,11 +597,13 @@ if __name__ == "__main__":
         damaged_prints("hue", mode)
     local_floor()
     tilted_colour_outlines()
+    sparse_upright_overview()
     skewed_stock_edges()
     uncertain_flat_stock()
     pregrasp_tracking()
     if "--sim" in sys.argv:
         rendered_stereo_prints()
+        blocked_pick_with_sufficient_stock()
     for case in ("clean", "dropout", "partial", "reclassified", "absent", "ghost", "different-material",
                  "refresh-dropout", "refresh-unknown", "refresh-empty", "fixed-camera", "replayed-frame"):
         print(f"bridge inventory {case}: {lab_inventory(case)} wrist view(s)")

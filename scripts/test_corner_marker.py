@@ -17,12 +17,13 @@ from domino.config import Config
 from domino.executor import Executor
 
 
-def frame_for(cfg, tag, camera, marker_id=23, stamp=10.0, noise=0.00025, size_mm=50):
+def frame_for(cfg, tag, camera, marker_id=23, stamp=10.0, noise=0.00025, size_mm=50,
+              dictionary="DICT_4X4_250"):
     """Project the printed square and intersect optical rays with its physical plane."""
     K = cfg.K
     corners = C._obj(size_mm / 1000) @ tag[:3, :3].T + tag[:3, 3]
     uv = pc.project(corners, camera, K).astype(np.float32)
-    image = cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250), marker_id, 256)
+    image = cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dictionary)), marker_id, 256)
     src = np.array([[0, 0], [255, 0], [255, 255], [0, 255]], np.float32)
     w, h = cfg["camera"]["width"], cfg["camera"]["height"]
     img = cv2.warpPerspective(image, cv2.getPerspectiveTransform(src, uv), (w, h), borderValue=255)
@@ -40,6 +41,23 @@ def rejects(action):
     except C.CalibError:
         return
     raise AssertionError("unreliable corner marker was accepted")
+
+
+def identify_handeye_marker(cfg):
+    camera = g.make_T(np.diag([1, -1, -1]), [0., 0., .4])
+    large = frame_for(cfg, g.make_T(p=[-.07, 0., 0.]), camera, marker_id=6, size_mm=150, dictionary="DICT_6X6_250")
+    small = frame_for(cfg, g.make_T(p=[.10, 0., 0.]), camera, size_mm=47)
+    # A prior corner registration can be absent after a hand-eye retry.
+    large.color = np.minimum(large.color, small.color)
+    for entered in (None, .15):
+        identified = C.observe_tag(large, entered)
+        assert identified is not None and (identified["dict"], identified["id"]) == ("DICT_6X6_250", 6)
+        assert abs(identified["size"] - .15) < .002, identified["size"]
+    small.depth.fill(0.)
+    assert C.observe_tag(small, .15) is None, "a depthless 47 mm marker was assigned a 150 mm pose"
+    large.depth.fill(0.)
+    tracked = C.observe_tag(large, .15, {"dict": "DICT_6X6_250", "id": 6})
+    assert tracked is not None and tracked["depth_corners"] is None
 
 
 def measurements(cfg):
@@ -209,11 +227,13 @@ def check_heading_disagreement(cfg):
                  "build_size_m": cfg["workspace"]["build"]["size"], "T_base_build": plate.tolist(),
                  "T_base_tag": tag.tolist()}
 
-    def run(overview_dx, second_dx, third_dx=None, *, drift=0., frozen=False, stale=False, edge=False):
+    def run(overview_dx, second_dx, third_dx=None, *, drift=0., lift=0., frozen=False, contact_frame=None,
+            stale=False, edge=False, preflight=False, missing=False, same_heading=False, still_peripheral=False):
         # Values describe displacement in robot X of the reported camera pose.
         # RGB and depth still come from the real camera pose and physical square.
         physical = tag.copy()
         physical[0, 3] += drift
+        physical[2, 3] += lift
         clock = SimpleNamespace(time=10.)
         ex = SimpleNamespace(bk=SimpleNamespace(name="sim", d=clock), cfg=cfg, plane_at=lambda _: plane,
                              log=lambda _: None)
@@ -228,21 +248,29 @@ def check_heading_disagreement(cfg):
 
         def look(xy, height, yaw, label):
             closeups.append((xy, yaw))
+            if len(closeups) == 2 and missing:
+                raise C.CalibError("marker missing from second centered heading")
             bias = (second_dx, third_dx)[len(closeups) - 1]
             assert bias is not None, "unexpected extra wrist move"
             if not (stale and len(closeups) == 2):
                 clock.time += .1
-            return view(yaw, bias, [0., 0., height])
+            if len(closeups) == 2 and same_heading:
+                yaw = closeups[0][1]
+            return view(yaw, bias, edge_offset(yaw, height) if still_peripheral else [0., 0., height])
+
+        def edge_offset(yaw, height):
+            ray = np.array([0., .95 * .05 - cfg.K[1, 2] * height / cfg.K[1, 1], height])
+            return -g.rot_z(yaw) @ np.diag([1., -1., -1.]) @ ray
 
         ex.look = look
         offset = [.04, -.02, .44]
         if edge:
             # Project the tag just over half a side from the top border, modelling
             # the 13:57 and 14:08 scan overviews without retaining any lab imagery.
-            ray = np.array([0., .95 * .05 - cfg.K[1, 2] * .44 / cfg.K[1, 1], .44])
-            offset = -g.rot_z(.15) @ np.diag([1., -1., -1.]) @ ray
+            offset = edge_offset(.15, .44)
         overview = view(.15, overview_dx, offset)
-        result = M.check(ex, reference, view=overview, frozen_frame=plate if frozen else None)
+        result = M.check(ex, reference, view=overview, frozen_frame=plate if frozen else contact_frame,
+                         preflight=preflight)
         if len(closeups) == 2:
             assert abs(np.sin(closeups[1][1] - closeups[0][1])) >= .45, closeups
             for xy, _ in closeups:
@@ -275,6 +303,25 @@ def check_heading_disagreement(cfg):
     assert [p["views"] for p in shifted["pair_checks"]] == [[2, 3]], shifted
     persist, moves = run(.0045, .0045, 0., edge=True)
     assert persist["status"] == "unsafe" and persist["T_base_build"] is None and moves == 2, persist
+    # Site registration used a nominal table. Step 7 fitted a local contact
+    # plane 4 mm lower, with a different slope. Keep that exact placement frame.
+    contact = plate.copy()
+    contact[2, 3] -= .0042
+    contact[:3, :3] = contact[:3, :3] @ g.rot_x(np.radians(.7))
+    aligned, moves = run(0., None, contact_frame=contact)
+    assert aligned["status"] == "aligned" and moves == 0, aligned
+    np.testing.assert_allclose(aligned["T_base_build"], contact)
+    resumed, moves = run(.0045, 0., 0., edge=True, preflight=True, contact_frame=contact)
+    assert resumed["status"] == "aligned" and moves == 2, resumed
+    assert [p["views"] for p in resumed["pair_checks"]] == [[2, 3]], resumed
+    np.testing.assert_allclose(resumed["T_base_build"], contact)
+    for options in ({"drift": .0032}, {"lift": -.0042}, {"stale": True}, {"missing": True}, {"same_heading": True}):
+        result, moves = run(.006, 0., 0., edge=True, preflight=True, contact_frame=contact, **options)
+        assert result["status"] == "unsafe" and result["T_base_build"] is None and moves == 2, (options, result)
+    result, moves = run(.006, 0., 0., edge=True, preflight=True, contact_frame=contact, still_peripheral=True)
+    assert result["status"] == "unsafe" and result["T_base_build"] is None and moves == 1, result
+    disputed, moves = run(.0045, 0., .0045, edge=True, preflight=True, contact_frame=contact)
+    assert disputed["status"] == "unsafe" and disputed["T_base_build"] is None and moves == 2, disputed
     print("PASS: an inconsistent overview gets one fresh centred retry on an empty plate; "
           "persistent disagreement, stale retries and occupied plates hold the frame")
 
@@ -304,6 +351,7 @@ def check_small_tag_surface_normal(cfg):
 
 if __name__ == "__main__":
     cfg = Config.load(calib=None)
+    identify_handeye_marker(cfg)
     measurements(cfg)
     physical_plate(cfg)
     free_marker(cfg)

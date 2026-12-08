@@ -70,8 +70,8 @@ def true_build_frame(cfg: Config, plane=None) -> np.ndarray:
 
 
 def placement_errors(targets: list[np.ndarray], actual: list[np.ndarray],
-                     target_kinds=None, actual_kinds=None) -> list[dict]:
-    """Match every target pose with the closest physical block (ground truth) and report the error."""
+                     target_kinds=None, actual_kinds=None, *, placed_targets=None) -> list[dict]:
+    """Measure occupied targets. An unfinished target must not consume another target's block."""
     if (target_kinds is None) != (actual_kinds is None):
         raise ValueError("supply and target material lists must be provided together")
     if target_kinds is not None and (len(target_kinds) != len(targets) or len(actual_kinds) != len(actual)):
@@ -79,6 +79,9 @@ def placement_errors(targets: list[np.ndarray], actual: list[np.ndarray],
     out = []
     free = list(range(len(actual)))
     for k, Tt in enumerate(targets):
+        if placed_targets is not None and k not in placed_targets:
+            out.append({"block": k, "pos_mm": None, "ang_deg": None, "ok": False, "status": "no_confirmed_placement"})
+            continue
         candidates = free if target_kinds is None else [i for i in free if actual_kinds[i] == target_kinds[k]]
         if not candidates:
             out.append({"block": k, "pos_mm": None, "ang_deg": None, "ok": False})

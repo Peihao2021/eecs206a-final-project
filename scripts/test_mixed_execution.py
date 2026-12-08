@@ -40,8 +40,80 @@ def exercise(name, design, cfg, poses, kinds, prepare=None):
         sim.close()
 
 
+def test_fallen_thin_post(cfg):
+    design = structure.make([("upright", 90, 0, 0)], cfg, kinds=["thin"])
+    target = assembly.target_poses(design, cfg)[0]
+    fallen = geometry.block_pose("flat", 0.35, target[:2, 3] + [.017, .012],
+                                 cfg.table_z, cfg.dims_for("thin"))
+    stock = simsetup.random_supply(cfg, 2, 7, kinds=["thin", "thin"])
+
+    for resume, spare in ((False, True), (True, True), (True, False)):
+        poses = [fallen if resume else stock[0]] + ([stock[1]] if spare else [])
+        repair_closes = []
+
+        def observe(sim, ex):
+            toggle, move = sim.set_gripper, sim.execute
+            fallen_seen = resume
+
+            def grip(closed):
+                if closed and fallen_seen:
+                    repair_closes.append(sim.sc.tcp_pose(sim.d).copy())
+                toggle(closed)
+
+            def execute(traj):
+                nonlocal fallen_seen
+                move(traj)
+                if traj.label == "retreat" and not fallen_seen:
+                    part = min(range(sim.n), key=lambda i: np.linalg.norm(sim.block_pose(i)[:2, 3] - target[:2, 3]))
+                    assert np.linalg.norm(sim.block_pose(part)[:2, 3] - target[:2, 3]) < .01
+                    sim.sc.set_block(sim.d, part, fallen)
+                    sim.mj.mj_forward(sim.m, sim.d)
+                    sim.wait(.3)
+                    fallen_seen = True
+
+            sim.set_gripper, sim.execute = grip, execute
+
+        report, errors = exercise(f"fallen thin post (resume={resume}, spare={spare})", design, cfg, poses,
+                                  ["thin"] * len(poses), observe)
+        assert report.ok == spare, report.error
+        assert len(repair_closes) == (2 if spare else 1), repair_closes
+        assert np.linalg.norm(repair_closes[0][:2, 3] - fallen[:2, 3]) < .008
+        assert all(tcp[2, 2] < -.99 for tcp in repair_closes), repair_closes
+        if spare:
+            assert errors[0]["ok"]
+        else:
+            assert report.steps[0]["state"] == "unconfirmed", report.steps
+
+
 def main():
     cfg = Config.load(calib=None, overrides={"block_set": "mixed", "motion": {"step_retries": 1}})
+    test_fallen_thin_post(cfg)
+    # Two upright sources near the lab arm's outer reach. The far one can
+    # turn into the flat base. Keep the near one for a top-down pick of the post.
+    outer = cfg.copy({
+        "robot": {"seed_q": [271, -115.5, -81, -74.3, 90.7, -179.6]},
+        "gripper": {"tcp_z_trim": .022, "closing_axis_deg": 90},
+        "camera": {"mount": {"xyz": [-.028, .134, .021]}},
+        "workspace": {"table_z": -.215, "build": {"center": [-.017, .846], "yaw_deg": -179},
+                      "supply": {"center": [.329, .794], "yaw_deg": -180}},
+    })
+    stack = structure.make([("flat", 0, 0, 0), ("upright", 90, 0, 0)], outer, kinds=["thick"] * 2)
+    near, far = (.375, .719), (.354, .889)
+    stock = [geometry.block_pose("upright", 1.58, p, outer.table_z, outer.dims_for("thick")) for p in (near, far)]
+    closes = []
+
+    def record_closes(sim, ex):
+        toggle = sim.set_gripper
+        def set_gripper(closed):
+            if closed:
+                closes.append(ex.world.fk(sim.get_q())[:2, 3].copy())
+            toggle(closed)
+        sim.set_gripper = set_gripper
+
+    rep, errors = exercise("reserve the last top-down pick", stack, outer, stock, ["thick"] * 2, record_closes)
+    assert rep.ok and all(e["ok"] for e in errors), (rep.error, errors)
+    assert len(closes) == 2 and np.all(np.linalg.norm(closes - np.array([far, near]), axis=1) < .010), closes
+
     floor = structure.make([("upright", 90, -50, 0), ("side", 0, 50, 0)], cfg, kinds=["thin", "thick"])
     # Correct reuse requires distinguishing 50 mm-high uprights by their 10 vs 20 mm footprint.
     targets = assembly.target_poses(floor, cfg)

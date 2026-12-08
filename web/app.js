@@ -536,6 +536,7 @@ function setTab(tab) {
   updateView();
   hint();
   if (tab === 'robot') refreshStatus();
+  if (tab === 'sim') showSimulationStock();
 }
 function updateView() {
   const sim = S.tab === 'sim', rob = S.tab === 'robot';
@@ -620,7 +621,9 @@ function finishSim(j) {
   }
   if (r && r.placement && r.placement.length) {
     $('#simResult').innerHTML = '<table class="res"><tr><th>block</th><th>position error</th><th>angle error</th></tr>' +
-      r.placement.map((e) => `<tr><td>#${e.block}</td><td>${e.pos_mm === null ? '–' : e.pos_mm.toFixed(2) + ' mm'}</td><td>${e.ang_deg === null ? '–' : e.ang_deg.toFixed(2) + '°'}</td></tr>`).join('') + '</table>';
+      r.placement.map((e) => e.status === 'no_confirmed_placement'
+        ? `<tr><td>#${e.block}</td><td colspan="2">No confirmed placement</td></tr>`
+        : `<tr><td>#${e.block}</td><td>${e.pos_mm === null ? '–' : e.pos_mm.toFixed(2) + ' mm'}</td><td>${e.ang_deg === null ? '–' : e.ang_deg.toFixed(2) + '°'}</td></tr>`).join('') + '</table>';
   }
   S.simVideo = r?.video || null;
   S.simImage = r?.image || null;
@@ -824,16 +827,19 @@ function renderStatus(st) {
       ((st.warnings || []).length ? `<br><span style="color:var(--warn)">${st.warnings.join('<br>')}</span>` : '');
   }
   if (st.scan) {
-    const summary = st.scan.inventory ? inventoryText(st.scan.inventory) : `${st.scan.count} supply blocks`;
-    $('#scanInfo').textContent = `Twin snapshot · ${summary} · ${st.scan.age.toFixed(0)} s ago`;
+    $('#scanInfo').textContent = `${snapshotText(st.scan)} · ${st.scan.age.toFixed(0)} s ago`;
     $('#twinRow').classList.remove('hidden');
   }
   else {
-    $('#scanInfo').textContent = '';
+    $('#scanInfo').textContent = st.scan_error ? `Last scan stopped. ${st.scan_error}` : '';
     $('#twinRow').classList.add('hidden');
     $('#simTwin').checked = false;
   }
-  $('#simStockPose').disabled = $('#simTwin').checked;
+  if (st.release_hold) {
+    const info = $('#scanInfo');
+    info.textContent = [`New scan blocked. ${st.release_hold}`, info.textContent].filter(Boolean).join(' · ');
+  }
+  showSimulationStock();
   $('#realSpeed').max = Math.round((st.max_speed || 0.6) * 100);
   if (st.connected && !$('#camStream').src.includes('/api/stream/camera')) $('#camStream').src = `/api/stream/camera?t=${Date.now()}`;
   updateView();
@@ -908,7 +914,31 @@ async function packLabData(scope) {
 $('#bundleBtn').addEventListener('click', () => packLabData('latest_job'));
 $('#sessionBundleBtn').addEventListener('click', () => packLabData('session'));
 const workEditor = bindWorkspaceEditor({ api, act, toast, defaultSupplySize: () => CFG.default_supply_size });
-$('#simTwin').onchange = () => { $('#simStockPose').disabled = $('#simTwin').checked; };
+function snapshotText(scan) {
+  if (!scan.counts) return scan.inventory ? `Scan inventory · ${inventoryText(scan.inventory)}` : `Scanned supply · ${scan.count} blocks`;
+  const needed = {};
+  for (const block of S.blocks) {
+    const kind = block.kind || CFG.default_kind;
+    needed[kind] = (needed[kind] || 0) + 1;
+  }
+  const kinds = new Set([...Object.keys(needed), ...Object.keys(scan.counts)]);
+  const totals = [...kinds].map(k => `${k} ${scan.counts[k] || 0} scanned / ${needed[k] || 0} in current design`);
+  if (scan.inventory?.unidentified_supply_regions) totals.push(`${scan.inventory.unidentified_supply_regions} unidentified supply regions`);
+  return `Twin snapshot · ${totals.join(' · ') || 'empty table'}`;
+}
+function showSimulationStock() {
+  const scan = S.status?.scan;
+  const twin = $('#simTwin').checked && !!scan;
+  $('#simStockPose').disabled = twin;
+  $('#simGeneratedStock').classList.toggle('hidden', twin);
+  $('#simGeneratedPoses').classList.toggle('hidden', twin);
+  const summary = $('#simScanSummary');
+  summary.classList.toggle('hidden', !twin);
+  if (twin) {
+    summary.textContent = snapshotText(scan);
+  }
+}
+$('#simTwin').onchange = showSimulationStock;
 $('#markerClear').onclick = () => act('/api/real/workspace/marker', { action: 'clear' }, 'Corner marker disabled.');
 function showMarkerMethod() {
   const saved = $('#markerMode').value === 'saved_area';
@@ -934,13 +964,15 @@ $('#markerRegister').onclick = async () => {
 };
 $('#scanBtn').addEventListener('click', async () => {
   const params = { speed: +$('#realSpeed').value / 100 };
-  if (S.check?.ok) params.structure = structure();
+  // Step 7 validates the design on the server even if the editor is still checking it.
+  if (S.blocks.length && S.check?.ok !== false) params.structure = structure();
   if (await act('/api/real/scan', params)) pollJob();
 });
 $('#twinBtn').addEventListener('click', () => {
   if (!S.status || !S.status.scan) { toast('Scan the table first.', true); return; }
   if (!releaseTrimSaved()) return;
   $('#simTwin').checked = true;
+  showSimulationStock();
   $('#simSpeed').value = $('#realSpeed').value;
   $('#simSpeedLbl').textContent = `${$('#simSpeed').value}%`;
   $('#simGuard').checked = $('#realGuard').checked;

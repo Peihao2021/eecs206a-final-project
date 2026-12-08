@@ -56,14 +56,16 @@ if __name__ == "__main__":
     rep = ex.run(s)
     targets = A.target_poses(s, ex.cfg, ex.T_base_build)
     sim.wait(0.5)
-    errs = simsetup.placement_errors(targets, sim.block_poses(), target_kinds, kinds)
+    errs = simsetup.placement_errors(targets, sim.block_poses(), target_kinds, kinds,
+                                     placed_targets=ex.slot_of.keys() - ex.unconfirmed_existing.keys())
     sim.close()
     ok = rep.ok and all(e["ok"] for e in errs)
     print(f"\n[{args.preset}] ok={ok} planner_ok={rep.ok} error='{rep.error}' wall={time.time() - t0:.1f}s "
           f"robot_time={rep.robot_time:.0f}s collision_checks={ex.world.checks}")
     for e in errs:
         if e["pos_mm"] is None:
-            print(f"  block {e['block']}: missing material")
+            reason = "no confirmed placement" if e.get("status") == "no_confirmed_placement" else "missing material"
+            print(f"  block {e['block']}: {reason}")
             continue
         print(f"  block {e['block']}: pos {e['pos_mm']:.2f} mm  ang {e['ang_deg']:.2f} deg  {'OK' if e['ok'] else 'BAD'}")
     if rep.verify:

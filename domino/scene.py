@@ -144,11 +144,11 @@ def _camera_quat(R_opt: np.ndarray) -> np.ndarray:
 
 
 def sim_intrinsics(cfg: Config) -> tuple[np.ndarray, float]:
-    """(K, fovy_deg) of the simulated wrist camera: square pixels, centred principal point."""
-    c = cfg["camera"]
-    w, h, f = c["width"], c["height"], c["fy"]
-    K = np.array([[f, 0, (w - 1) / 2], [0, f, (h - 1) / 2], [0, 0, 1.0]])
-    return K, float(np.degrees(2 * np.arctan(h / 2 / f)))
+    """Calibrated optical intrinsics and vertical field of view of the rendered wrist camera."""
+    K = cfg.K
+    top = (K[1, 2] + 0.5) / K[1, 1]
+    bottom = (cfg["camera"]["height"] - K[1, 2] - 0.5) / K[1, 1]
+    return K, float(np.degrees(np.arctan(top) + np.arctan(bottom)))
 
 
 def make_tag_png(tag_id: int = 7, dictionary: str = "DICT_5X5_250", px: int = 600) -> Path:
@@ -171,6 +171,43 @@ def make_tag_png(tag_id: int = 7, dictionary: str = "DICT_5X5_250", px: int = 60
 
 
 # ----------------------------------------------------------------------------- full scene
+def _add_wrist_camera(mj, parent, cfg, T_parent_flange, T_fc):
+    """Build the lens housing and its cantilever in the same frame as hand-eye calibration."""
+    T_parent_cam = T_parent_flange @ T_fc
+    cam = parent.add_body(name="wrist_camera", pos=T_parent_cam[:3, 3], quat=g.quat_from_R(T_parent_cam[:3, :3]))
+    cam.gravcomp = 1.0
+    bracket = cfg["camera"]["bracket"]
+    allowance = bracket["lens_to_center_allowance"]
+    cam.add_geom(name="camera_shell", type=mj.mjtGeom.mjGEOM_BOX, size=[0.045, 0.0125, 0.0125],
+                 pos=[0, 0, -0.014], rgba=[0.75, 0.76, 0.78, 1], mass=0.07, contype=0, conaffinity=0, group=2)
+    cam.add_geom(name="camera_housing", type=mj.mjtGeom.mjGEOM_BOX, size=[0.045 + allowance, 0.0125, 0.0125],
+                 pos=[0, 0, -0.014], rgba=[0.75, 0.76, 0.78, 1], mass=0, contype=3, conaffinity=3, group=3)
+
+    # The flange collar attaches the cantilever at the outside of the gripper body.
+    # In the flange XY plane its long axis points toward the calibrated camera.
+    # Extend to the configured outside radius even when the optical centre is inset.
+    back = T_fc[:3, 3] + T_fc[:3, :3] @ [0.0, 0.0, -0.014]
+    lateral = np.linalg.norm(back[:2])
+    outward = np.r_[back[:2] / lateral, 0.0] if lateral > 1e-6 else np.array([0.0, 1.0, 0.0])
+    tangent = np.array([-outward[1], outward[0], 0.0])
+    root = outward * cfg["gripper"]["body_radius"]
+    root[2] = bracket["thickness"] / 2
+    lens_axis = T_fc[:3, 0]
+    end = outward * max(bracket["outer_radius"], lateral + bracket["overhang"] + allowance * abs(outward @ lens_axis))
+    end[2] = back[2]
+    length = np.linalg.norm(end - root)
+    direction = (end - root) / length
+    normal = np.cross(direction, tangent)
+    T_flange_beam = g.make_T(np.column_stack([direction, tangent, normal]), (root + end) / 2)
+    T_cam_beam = g.inv_T(T_fc) @ T_flange_beam
+    cam.add_geom(name="camera_bracket", type=mj.mjtGeom.mjGEOM_BOX,
+                 size=[length / 2, bracket["width"] / 2 + allowance * abs(tangent @ lens_axis),
+                       bracket["thickness"] / 2 + allowance * abs(normal @ lens_axis)],
+                 pos=T_cam_beam[:3, 3], quat=g.quat_from_R(T_cam_beam[:3, :3]),
+                 rgba=[0.14, 0.14, 0.15, 1], mass=0, contype=3, conaffinity=3, group=3)
+    return cam
+
+
 def build(cfg: Config, n_blocks: int = 10, mode: str = "sim", T_flange_cam: np.ndarray | None = None,
           tag: dict | None = None, block_kinds: list[str] | None = None, corner_tag: dict | None = None) -> "Scene":
     """mode: 'sim' (physics + visuals) | 'plan' (collision checking only) | 'gripper' (free gripper)."""
@@ -180,12 +217,14 @@ def build(cfg: Config, n_blocks: int = 10, mode: str = "sim", T_flange_cam: np.n
     if block_kinds is not None and len(block_kinds) != n_blocks:
         raise ValueError("one kind is required for every block")
     tz = cfg.table_z
+    T_fc = cfg.T_flange_cam if T_flange_cam is None else T_flange_cam
 
     if mode == "gripper":
         spec = mj.MjSpec()
         w = spec.worldbody
         mocap = w.add_body(name="gripper_mocap", mocap=True)
         add_hande(mj, spec, mocap, cfg, [0, 0, -cfg.tcp_length], [1, 0, 0, 0], physics=False)
+        _add_wrist_camera(mj, mocap, cfg, g.inv_T(cfg.T_flange_tcp), T_fc)
         w.add_geom(name="table", type=G.mjGEOM_BOX, size=[2, 2, 0.05], pos=[0, 0, tz - 0.05])
     else:
         spec = mj.MjSpec.from_file(str(ASSETS_DIR / "universal_robots_ur5e" / "ur5e.xml"))
@@ -221,22 +260,19 @@ def build(cfg: Config, n_blocks: int = 10, mode: str = "sim", T_flange_cam: np.n
         hand_quat = g.quat_from_R(R_flange @ T_ft[:3, :3])
         add_hande(mj, spec, w3, cfg, [0, d[5], 0], hand_quat, physics=physics)
         # --- wrist camera (true mount in sim may differ from the configured guess)
-        Tc = cfg.T_flange_cam if T_flange_cam is None else T_flange_cam
-        p_c = np.array([0, d[5], 0]) + R_flange @ Tc[:3, 3]
-        R_c = R_flange @ Tc[:3, :3]
-        cam_body = w3.add_body(name="wrist_camera", pos=p_c, quat=g.quat_from_R(R_c))
-        cam_body.gravcomp = 1.0
-        cam_body.add_geom(name="camera_housing", type=G.mjGEOM_BOX, size=[0.045, 0.0125, 0.0125], pos=[0, 0, -0.014],
-                          rgba=[0.75, 0.76, 0.78, 1], mass=0.07, contype=3, conaffinity=3, group=2)
-        K, fovy = sim_intrinsics(cfg)
-        cam_body.add_camera(name="wrist", pos=[0, 0, 0], quat=_camera_quat(np.eye(3)), fovy=fovy)
+        cam_body = _add_wrist_camera(mj, w3, cfg, g.make_T(R_flange, [0, d[5], 0]), T_fc)
+        K = cfg.K
+        width, height = cfg["camera"]["width"], cfg["camera"]["height"]
+        # MuJoCo takes the principal offset from the centre of the raster, in the
+        # opposite direction to the optical image coordinates. Sensor units cancel
+        # when the focal length and the principal offset are both supplied in pixels.
+        cam_body.add_camera(name="wrist", pos=[0, 0, 0], quat=_camera_quat(np.eye(3)),
+                            resolution=[width, height], sensor_size=[width / height, 1],
+                            focal_pixel=[K[0, 0], K[1, 1]],
+                            principal_pixel=[(width - 1) / 2 - K[0, 2], (height - 1) / 2 - K[1, 2]])
         spec.add_exclude(bodyname1="wrist_camera", bodyname2="hande")
-        spec.add_exclude(bodyname1="wrist_camera", bodyname2="finger_l")
-        spec.add_exclude(bodyname1="wrist_camera", bodyname2="finger_r")
-        spec.add_exclude(bodyname1="wrist_camera", bodyname2="wrist_2_link")
         # the wrist-2 housing capsule is coaxial with the tool and overlaps the flange by design
-        for bn in ("hande", "finger_l", "finger_r"):
-            spec.add_exclude(bodyname1="wrist_2_link", bodyname2=bn)
+        spec.add_exclude(bodyname1="wrist_2_link", bodyname2="hande")
         # --- table (collision): large slab whose top is at table_z
         w.add_geom(name="table", type=G.mjGEOM_BOX, size=[1.5, 1.5, 0.05], pos=[0.0, 0.0, tz - 0.05],
                    friction=[cfg["block"]["friction"], 0.005, 0.0001], rgba=[0.80, 0.69, 0.52, 1],
@@ -408,7 +444,7 @@ class Scene:
         gblock = -np.ones(m.ngeom, int)
         hand_bodies = {m.body("hande").id}
         finger_bodies = {m.body("finger_l").id, m.body("finger_r").id}
-        cam_bodies = {m.body("wrist_camera").id} if mode != "gripper" else set()
+        cam_bodies = {m.body("wrist_camera").id}
         for gi in range(m.ngeom):
             if not (m.geom_contype[gi] or m.geom_conaffinity[gi]):
                 continue

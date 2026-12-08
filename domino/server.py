@@ -10,6 +10,7 @@ import os
 import threading
 import time
 import webbrowser
+from collections import Counter
 from pathlib import Path
 
 from . import scene as S
@@ -55,6 +56,7 @@ class AppState:
         self.preview_thread: threading.Thread | None = None
         self.preview_stop = threading.Event()
         self.scan: dict | None = None          # last real scan: {'poses': [...], 'detections': [...], 'time': t}
+        self.scan_error: str | None = None
         self.tag_cache: dict | None = None
         self.last_marker_check: dict | None = None
         self.plane: pc.Plane | None = None
@@ -66,13 +68,21 @@ class AppState:
         self.fk_err_mm: float | None = None    # |our FK - TF(base_link -> wrist_3_link)| measured at connect
 
     def record_job_start(self, job: Job):
+        if job.kind == "scan":
+            self.scan = None
+            self.scan_error = None
+            self.last_sim_ok = None
+            self.last_marker_check = None
         if self.rec is not None:
             self.rec.start_job(job.id)
 
     def record_job_time(self, job: Job):
+        if job.kind == "scan" and job.state in ("failed", "stopped"):
+            self.scan_error = job.error or "Scan interrupted before the table snapshot was saved."
         if self.rec is not None:
             self.rec.note("job_timing", job=job.id, operation=job.kind, state=job.state,
-                          wall_s=job.ended - job.started, camera_views=job.progress.get("camera_views", {}))
+                          wall_s=job.ended - job.started, camera_views=job.progress.get("camera_views", {}),
+                          error=job.error)
             if job.kind == "calib" and job.progress.get("table_check"):
                 self.rec.note("calibration_table_check", job=job.id, state=job.state,
                               table_check=_native(job.progress["table_check"]))
@@ -89,6 +99,7 @@ class AppState:
             self.last_sim_ok = None
             if not keep_scan:
                 self.scan = None
+                self.scan_error = None
                 self.last_marker_check = None
 
     def table_plane(self) -> pc.Plane:
@@ -329,11 +340,11 @@ def api_sim_start(data: dict = Body(...)):
         ST.last_sim_ok = None
         _bad(f"The scan found occupied build targets with unconfirmed poses ({blocks}). "
              "Inspect those layers and scan again to simulate their measured arrangement.", 409)
-    seed = int(data.get("seed", cfg["sim"]["supply_seed"]))
     speed = float(data.get("speed", cfg["motion"]["speed"]))
-    n_supply = int(data.get("blocks", sum(cfg.inventory.values())))
     target_kinds = [b.kind or cfg.default_kind for b in s.blocks]
     if scan is None:
+        seed = int(data.get("seed", cfg["sim"]["supply_seed"]))
+        n_supply = int(data.get("blocks", sum(cfg.inventory.values())))
         try:
             kinds = simsetup.supply_kinds(cfg, n_supply, seed, target_kinds)
             orients = simsetup.supply_orients(n_supply, seed, data.get("stock_pose", "upright"))
@@ -366,16 +377,31 @@ def api_sim_start(data: dict = Body(...)):
         else:
             supply = simsetup.random_supply(cfg, n_supply, seed, kinds=kinds, orients=orients, plane=plane)
             job.log(f"supply (seed {seed}): " + ", ".join(f"{orients.count(o)} {o}" for o in g.ORIENTS))
+        target_frame = simsetup.true_build_frame(cfg, plane)
+        corner_tag = None
+        sim_cfg = cfg
+        if reference:
+            # The twin puts the print and every block on one modelled support plane.
+            # Use that height/normal for its reference and target. Preserve the real
+            # registration and any observed planar change when rendering the print.
+            support = plane if plane is not None else pc.Plane.level(cfg.table_z)
+            sim_reference = M.reference_on_plane(reference, support)
+            sim_cfg = cfg.copy({"workspace": {"corner_marker": sim_reference}})
+            corner_tag = M.tag_from_reference(sim_reference)
+            if scan and "build_frame" in scan:
+                target_frame = M.frame_on_plane(np.array(scan["build_frame"]), support)
+                corner_tag = M.tag_from_reference(sim_reference, build_frame=target_frame) if scan["marker_visible"] else None
+        if scan is not None and ST.rec is not None:
+            ST.rec.note("twin_input", job=job.id, source_scan_job=scan.get("job"),
+                        poses=[T.tolist() for T in supply], kinds=kinds,
+                        plane={"n": plane.n.tolist(), "d": float(plane.d)} if plane is not None else None,
+                        build_frame=target_frame.tolist(), marker_visible=corner_tag is not None,
+                        speed=speed, guarded=guard, verify=bool(data.get("verify", True)))
         ST.sim_feed.clear()
         if not S.gl_available():
             job.log("no OpenGL backend: running the physics without video / simulated camera is impossible")
             raise RuntimeError("MuJoCo could not create an offscreen OpenGL context (tried egl, glfw, osmesa)")
         video = VideoSink(run_dir / "rollout.mp4", cfg["sim"]["video_fps"], feed=ST.sim_feed) if record_video else None
-        target_frame = simsetup.true_build_frame(cfg, plane)
-        corner_tag = M.tag_from_reference(reference) if reference else None
-        if reference and scan and "build_frame" in scan:
-            target_frame = np.array(scan["build_frame"])
-            corner_tag = M.tag_from_reference(reference, build_frame=target_frame) if scan["marker_visible"] else None
         sim = SimRobot(cfg, supply, video=video, block_kinds=kinds, table_plane=plane,
                        corner_tag=corner_tag)
         sim.stop_event = job.stop_event
@@ -386,7 +412,7 @@ def api_sim_start(data: dict = Body(...)):
                     f"{'recording rollout video' if record_video else 'wrist detections and final build photo'}")
             if scan is not None and ST.rec is not None:
                 ST.rec.note("twin_rendering", job=job.id, gl_renderer=renderer, record_video=record_video)
-            ex = Executor(cfg, sim, log=job.log, on_event=_progress_hook(job, None if video else ST.sim_feed))
+            ex = Executor(sim_cfg, sim, log=job.log, on_event=_progress_hook(job, None if video else ST.sim_feed))
             ex.set_speed(speed)
             ex.mo = dict(ex.mo, guarded_place=guard)
             ex.verify_each = bool(data.get("verify", True))
@@ -394,7 +420,8 @@ def api_sim_start(data: dict = Body(...)):
             targets = A.target_poses(s, cfg, target_frame)
             if not job.stop_event.is_set():
                 sim.wait(0.6)
-            errs = simsetup.placement_errors(targets, sim.block_poses(), target_kinds, kinds)
+            errs = simsetup.placement_errors(targets, sim.block_poses(), target_kinds, kinds,
+                                             placed_targets=ex.slot_of.keys() - ex.unconfirmed_existing.keys())
             if video is None and not job.stop_event.is_set():
                 try:
                     rgb = sim.render_build()
@@ -409,6 +436,20 @@ def api_sim_start(data: dict = Body(...)):
         if rep.ok and not ok:
             bad = [e["block"] for e in errs if not e["ok"]]
             rep.error = f"blocks {bad} did not end up at their target pose in the physics simulation"
+        elif scan is not None and rep.inventory and not rep.steps and not job.stop_event.is_set():
+            shortages = [kind for kind, stock in rep.inventory["by_kind"].items()
+                         if stock["available"] < stock["needed"]]
+            if shortages:
+                scanned, required = Counter(kinds), Counter(target_kinds)
+                detail = ", ".join(f"{kind} {scanned[kind]} in the snapshot / {required[kind]} in this design"
+                                   for kind in shortages)
+                if any(scanned[kind] < required[kind] for kind in shortages):
+                    rep.error = (f"Step 7 snapshot is short for this design ({detail}). "
+                                 "Scan the table with this design selected so missing stock gets another view. "
+                                 "To test the design with generated stock, clear the digital twin checkbox.")
+                else:
+                    rep.error += f" The Step 7 snapshot has enough material ({detail}), but the simulated wrist did not confirm enough usable blocks."
+                job.log(rep.error)
         job.result = {"ok": ok, "report": rep.to_json(), "placement": errs,
                       "video": f"/runs/{job.id}/rollout.mp4" if video and video.frames else None, "image": image,
                       "gl_renderer": renderer, "record_video": record_video,
@@ -545,12 +586,14 @@ def _preview_loop():
 
 def _status() -> dict:
     cfg = ST.cfg
+    scan = ST.scan
     out = {"connected": ST.robot is not None, "ros": ros_available(), "robot_name": robot_name(),
            "last_marker_check": ST.last_marker_check,
            "calibration": Config.calibration_status(robot_name()), "workspace": cfg["workspace"],
-           "gripper": cfg["gripper"], "scan": None if ST.scan is None else
-           {"count": len(ST.scan["detections"]), "age": time.time() - ST.scan["time"], "detections": ST.scan["detections"],
-            "inventory": ST.scan.get("inventory")},
+           "gripper": cfg["gripper"], "scan_error": ST.scan_error, "scan": None if scan is None else
+           {"count": len(scan["detections"]), "age": time.time() - scan["time"], "detections": scan["detections"],
+            "counts": None if scan.get("unconfirmed_existing") else dict(Counter(scan["kinds"])),
+            "inventory": scan.get("inventory")},
            "sim_ok": ST.last_sim_ok is not None, "max_speed": cfg["real"]["max_speed"],
            "depth_fit": cfg.depth_fit, "touch_ready": ST.touch_ref is not None, "force": False,
            "release_trim_mm": cfg.release_trim_mm, "release_hold": getattr(ST.robot, "release_hold", None),
@@ -1088,8 +1131,6 @@ def api_real_scan(data: dict = Body(default={})):
             _bad(verdict["errors"][0]["msg"])
 
     def run(job: Job):
-        ST.scan = None
-        ST.last_sim_ok = None
         ex = _executor(job.log, _progress_hook(job))
         ex.bk.stop_event = job.stop_event
         ex.set_speed(speed)
@@ -1105,13 +1146,14 @@ def api_real_scan(data: dict = Body(default={})):
         ex._report_inventory(need)
         scanned = ex.supply
         ex.go_home()
-        ST.scan = {"poses": [b.T.tolist() for b in scanned], "kinds": [b.kind for b in scanned],
+        ST.scan = {"job": job.id, "poses": [b.T.tolist() for b in scanned], "kinds": [b.kind for b in scanned],
                    "build_frame": ex.T_base_build.tolist(),
                    "marker_visible": any(m["status"] in ("aligned", "corrected") for m in ex.marker_checks),
                    "detections": [d.to_json() for d in dets], "inventory": ex.inventory,
                    "unconfirmed_existing": dict(ex.unconfirmed_existing), "plane": ex.table, "time": time.time()}
         if ST.rec is not None:
-            ST.rec.note("scan", speed=speed, detections=ST.scan["detections"], table={"n": ex.table.n.tolist(), "d": float(ex.table.d)})
+            ST.rec.note("scan", job=job.id, speed=speed, detections=ST.scan["detections"],
+                        table={"n": ex.table.n.tolist(), "d": float(ex.table.d)})
         job.result = {"ok": True, "speed": speed, "count": len(dets), "upright": sum(d.orient == "upright" for d in dets),
                       "inventory": ex.inventory, "unconfirmed_existing": dict(ex.unconfirmed_existing)}
 
