@@ -252,11 +252,20 @@ async def main():
             assert 'unknown' == await pg.inner_text('#gripState')
             assert 'thin 5 scanned' in await pg.inner_text('#scanInfo')
             assert 'thin 4 available / 5 needed' in await pg.inner_text('#runInventory')
+            failed = await pg.inner_text('#realResult')
+            assert job['error'] in failed and 'use ③ Execute with the same design' in failed
             height = await pg.inner_text('#openingHeight')
             assert 'block #2' in height and 'measured -126.4 mm' in height and 'contact -127.2 mm' in height
             await pg.click('#confirmGripOpen')
             await pg.wait_for_function("document.querySelector('#gripState').textContent === 'open'")
             assert observed_states == [False], observed_states
+            await pg.route('**/api/real/execute', lambda route: route.fulfill(
+                status=409, json={"detail": "Simulate this design first."}))
+            pg.once('dialog', lambda dialog: dialog.accept())
+            async with pg.expect_response('**/api/real/execute'):
+                await pg.click('#execBtn')
+            await pg.wait_for_function("document.querySelector('#log').textContent.includes('Simulate this design first.')")
+            assert await pg.inner_text('#realResult') == failed
             job.update(state="done", error="", result={"ok": True, "report": {"robot_time": 103, "verify": {"blocks": [
                 {"block": 2, "status": "occluded", "pose_verified": False, "offset_mm": [8, 6]},
                 {"block": 5, "status": "ok", "pose_verified": False, "top_dz_mm": 6, "height_referenced": False},
@@ -270,6 +279,7 @@ async def main():
             await pg.wait_for_function("document.querySelector('#realResult').textContent.includes('Covered at final check: #2')")
             timing = await pg.text_content('#realResult')
             assert "Execution elapsed 185 s" in timing and "18 s · dedicated corner-marker visits: 1" in timing
+            assert 'use ③ Execute with the same design' not in timing
             assert "full pose unmeasured: #5" in await pg.text_content('#realResult')
             await pg.click('#realResult summary')
             assert await pg.locator('#realResult li').all_inner_texts() == [

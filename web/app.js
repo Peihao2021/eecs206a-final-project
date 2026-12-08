@@ -1020,11 +1020,13 @@ $('#realSpeed').addEventListener('input', () => { $('#realSpeedLbl').textContent
 $('#execBtn').addEventListener('click', async () => {
   if (!S.check || !S.check.ok) { toast('The structure is not buildable.', true); return; }
   if (!releaseTrimSaved()) return;
-  if (!window.confirm('The real robot will start moving.\n\n• table matches the scan, including any blocks already placed\n• nobody inside the workspace\n• one hand on the E-stop\n\nStart?')) return;
+  if (!window.confirm('The real robot will start moving.\n\n• leave correctly placed blocks on the build area for the wrist to check\n• nobody inside the workspace\n• one hand on the E-stop\n\nStart?')) return;
+  const job = await act('/api/real/execute', { structure: structure(), speed: +$('#realSpeed').value / 100, verify: $('#realVerify').checked, guard: $('#realGuard').checked });
+  if (!job) return;
   $('#realResult').innerHTML = '';
   $('#runInventory').textContent = '';
   $('#placementCheck').textContent = '';
-  if (await act('/api/real/execute', { structure: structure(), speed: +$('#realSpeed').value / 100, verify: $('#realVerify').checked, guard: $('#realGuard').checked })) pollJob();
+  pollJob();
 });
 function inventoryText(inventory) {
   const materials = Object.entries(inventory.by_kind).map(([kind, v]) => {
@@ -1078,6 +1080,11 @@ function finishReal(j) {
   title.textContent = ok ? '✓ Structure built' : `✗ ${j.state === 'stopped' ? 'Stopped' : 'Build incomplete'}`;
   result.append(title);
   if (!ok && j.error) result.append(document.createTextNode(j.error));
+  if (!ok) {
+    const resume = document.createElement('p');
+    resume.textContent = 'Leave correctly placed blocks on the build area. After resolving the error, use ③ Execute with the same design. The wrist scans the table again and continues from the targets it can confirm.';
+    result.append(resume);
+  }
   if (Number.isFinite(j.elapsed)) {
     const timing = document.createElement('div');
     timing.textContent = `Execution elapsed ${Math.round(j.elapsed)} s`;
