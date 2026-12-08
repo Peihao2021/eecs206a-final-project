@@ -761,6 +761,7 @@ def api_real_gripper(data: dict = Body(...)):
             update = {"gripper": patch}
             if any(k in patch and not np.isclose(patch[k], ST.cfg["gripper"][k]) for k in ("finger_length", "body_length")):
                 Config.unset_done(robot_name(), ["touch"])
+                Config.write_calibration(robot_name(), {}, info={"touch": {"trim_mm": None}})   # never carried over
                 ST.touch_ref = None
                 patch["tcp_z_trim"] = 0.0
                 update["motion"] = {f"release_trim_{site}": 0.0 for site in RELEASE_TRIM_LIMIT_MM}
@@ -1035,16 +1036,21 @@ def api_calib_handeye(data: dict = Body(default={})):
     return {"job": job.id}
 
 
-CARRY_TOUCH_LIMIT = 0.006     # a larger change at the last touch-off point means something else changed: touch again
+# Different camera results of the same rig move the table at the touch-off point by up to ~10 mm (lab frames of
+# 12/6-12/7: 1.8-9.6 mm); the carried trim stays exact there. What it cannot see is a change of the surface itself,
+# so the point has to lie in the table plane around it, as it did at the touch-off.
+CARRY_TOUCH_LIMIT = 0.015         # beyond this the camera result itself is suspect: touch again
+CARRY_TOUCH_STEP = 0.0025         # point vs. the table plane fitted in the same image (touch-offs without a stored step)
+CARRY_TOUCH_STEP_CHANGE = 0.002   # the same, compared with the step stored at the touch-off
 
 
 def _carry_touch(job: Job, touch: dict | None, trim: float | None) -> bool:
     """Keep the fingertip touch-off through a new camera calibration.
 
     The touch-off ties "where the depth camera puts the table" to "where the fingertips touch it"
-    (calibration.touch_prepare). Neither the table nor the gripper changed, so measuring the same point
-    again with the new calibration and moving the trim by the change gives what a new touch-off would.
-    Returns True when Step 5 is done."""
+    (calibration.touch_prepare). If neither the fingertips nor the surface at the touch-off point changed,
+    measuring the same point again with the new calibration and moving the trim by the change gives what a
+    new touch-off would. Returns True when Step 5 is done."""
     if not touch or trim is None or touch.get("surface_z_mm") is None or not touch.get("xy"):
         return False
     if touch.get("trim_mm") is None or abs(float(touch["trim_mm"]) / 1000 - float(trim)) > 5e-5:
@@ -1058,25 +1064,40 @@ def _carry_touch(job: Job, touch: dict | None, trim: float | None) -> bool:
         ex.set_speed(min(ST.cfg["real"].get("calib_speed", 0.8), ST.cfg["real"]["max_speed"]))
         frame, _ = ex.look(xy, ST.cfg["workspace"]["observe_height"], None, "re-measure the touch-off point")
         z_new = C.surface_height(ex, frame, xy)
-    except (RobotError, P.PlanError, TaskError, C.CalibError) as e:
+        step = C.local_step(ex, frame, xy, z_new)
+    except Stopped:
+        raise
+    except Exception as e:  # noqa: BLE001 - the calibration is saved already; this only decides about step 5
         job.log(f"fingertip touch-off: could not measure the last touch-off point again ({e}); repeat step 5")
         return False
     change = z_new - float(touch["surface_z_mm"]) / 1000
     new_trim = float(trim) - change
-    if abs(change) > CARRY_TOUCH_LIMIT or not (-0.04 < new_trim < 0.06):
-        job.log(f"fingertip touch-off: the table at the last touch-off point now reads {change * 1000:+.1f} mm "
-                f"different (limit {CARRY_TOUCH_LIMIT * 1000:.0f} mm); repeat step 5")
+    old_step = None if touch.get("step_mm") is None else float(touch["step_mm"]) / 1000
+    why = None
+    if step is None:
+        why = "the table around the last touch-off point could not be measured"
+    elif old_step is not None and abs(step - old_step) > CARRY_TOUCH_STEP_CHANGE:
+        why = (f"the last touch-off point now sits {(step - old_step) * 1000:+.1f} mm differently from the table around "
+               f"it than at the touch-off - something was put on it or taken away")
+    elif old_step is None and abs(step) > CARRY_TOUCH_STEP:
+        why = f"the last touch-off point reads {step * 1000:+.1f} mm off the table around it - something lies on it"
+    elif abs(change) > CARRY_TOUCH_LIMIT or not (-0.04 < new_trim < 0.06):
+        why = (f"the table at the last touch-off point now reads {change * 1000:+.1f} mm different "
+               f"(limit {CARRY_TOUCH_LIMIT * 1000:.0f} mm)")
+    if why:
+        job.log(f"fingertip touch-off: {why}; repeat step 5")
         return False
     gr = ST.cfg["gripper"]
     nominal = gr["body_length"] + gr["finger_length"]
     Config.write_calibration(robot_name(), {"gripper": {"tcp_z_trim": new_trim}}, step="touch",
                              info={"touch": {"gripper_length_mm": (nominal + new_trim) * 1000, "trim_mm": new_trim * 1000,
                                              "how": "carried over", "surface_z_mm": z_new * 1000, "xy": xy.tolist(),
-                                             "previous_trim_mm": float(trim) * 1000}})
+                                             "previous_trim_mm": float(trim) * 1000, "step_mm": step * 1000}})
     ST.reload()
     job.log(f"fingertip touch-off carried over: the table at the last touch-off point moved {change * 1000:+.1f} mm "
             f"with the new camera calibration, trim {float(trim) * 1000:+.1f} -> {new_trim * 1000:+.1f} mm. "
-            "Step 5 is not needed (press Auto touch only if the fingers were changed).")
+            "Step 5 is not needed if the fingers and the gripper's mounting were not touched "
+            "(otherwise press Auto touch).")
     return True
 
 
@@ -1089,7 +1110,9 @@ def _save_touch(ex: Executor, res: dict, how: str) -> dict:
                                             "motion": {f"release_trim_{s}": 0.0 for s in RELEASE_TRIM_LIMIT_MM}}, step="touch",
                              info={"touch": {"gripper_length_mm": res["length"] * 1000, "trim_mm": trim * 1000, "how": how,
                                              "surface_z_mm": ST.touch_ref["z_surf"] * 1000 if ST.touch_ref else None,
-                                             "xy": ST.touch_ref["xy"] if ST.touch_ref else None}})
+                                             "xy": ST.touch_ref["xy"] if ST.touch_ref else None,
+                                             "step_mm": (ST.touch_ref["step"] * 1000 if ST.touch_ref
+                                                         and ST.touch_ref.get("step") is not None else None)}})
     ST.touch_ref = None
     ST.reload()
     return {"ok": True, "gripper_length_mm": res["length"] * 1000, "trim_mm": trim * 1000}

@@ -383,6 +383,20 @@ def check_touch_carry_over():
                 print(f"PASS: remounted camera, recalibration keeps the touch-off: trim "
                       f"{first['config']['gripper']['tcp_z_trim'] * 1000:+.2f} -> carried {trim_carried * 1000:+.2f} mm, "
                       f"a new Auto touch gives {trim_fresh * 1000:+.2f} mm")
+                # A 3 mm board slid under the last touch-off point (camera unchanged): the camera alone would
+                # move the trim by those 3 mm, so the point must still lie in the table plane around it.
+                now = Config.read_calibration("carry")
+                tag_geom = sims[-1].m.geom("tag")
+                tag_geom.pos[0], tag_geom.pos[1] = xy[0] + 0.03, xy[1] + 0.03
+                tag_geom.pos[2] += 0.003
+                sims[-1].mj.mj_forward(sims[-1].m, sims[-1].d)
+                from domino.jobs import Job
+                job = Job("calib", "carry over")              # on this thread: the touch-off rendered here last
+                ok = server._carry_touch(job, now["info"]["touch"], now["config"]["gripper"]["tcp_z_trim"])
+                lines = [e["text"] for e in job.snapshot()["log"]]
+                assert ok is False and any("differently from the table" in line for line in lines), lines
+                tag_geom.pos[2] -= 0.003
+                print("PASS: with a 3 mm board under the last touch-off point the touch-off is asked for again")
                 dims = cfg.dims_for(cfg.default_kind)
                 sims.append(station(cfg.T_flange_cam, [g.block_pose("flat", 0.0, xy, cfg.table_z, dims)]))
                 job = calibrate()

@@ -864,7 +864,18 @@ def touch_prepare(ex, xy, log=print, hover: float = 0.05) -> dict:
     ex.move_joint(best[1], "above the touch-off point", clearance=0.004, finger_clearance=0.004)
     log(f"touch-off point ({xy[0]:.3f}, {xy[1]:.3f}): the depth camera puts the surface at z = {z_surf * 1000:.1f} mm; "
         f"fingertips should now be ~{hover * 1000:.0f} mm above it")
-    return {"xy": [float(xy[0]), float(xy[1])], "z_surf": z_surf, "hover": hover}
+    return {"xy": [float(xy[0]), float(xy[1])], "z_surf": z_surf, "hover": hover, "step": local_step(ex, frame, xy, z_surf)}
+
+
+def local_step(ex, frame: Frame, xy, z_surf: float) -> float | None:
+    """How far the surface at ``xy`` lies above the table plane fitted in the same depth image (None: no plane).
+    A different camera calibration moves both by the same amount; something put on the point does not.
+    The plane keeps only points within 2 mm of it, so a sheet or board a few mm thick does not pull it up."""
+    Pc, _ = pc.deproject(frame.depth, frame.K)
+    T = ex.T_base_cam(frame.q)
+    Pb = (Pc @ T[:3, :3].T + T[:3, 3])[Pc[:, 2] > 0.22]
+    plane = pc.fit_table(Pb, z_guess=z_surf, band=0.002)
+    return None if plane is None else float(z_surf - plane.z_at(np.asarray(xy, float)[:2]))
 
 
 def touch_result(ex, ref: dict, q=None) -> dict:
