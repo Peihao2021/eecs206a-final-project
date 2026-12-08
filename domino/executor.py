@@ -1308,7 +1308,9 @@ class Executor:
     def _release_geometry(self, target, dims, supports, sliding, disp, guard, release_site=None):
         """Measured resting pose, nominal release displacement and release/probe trim in Z."""
         shift = disp.copy() if sliding else np.zeros(3)
-        shift[2] += self._support_height_adjustment(supports)
+        adjust = self._support_height_adjustment(supports)
+        # Open loop: a camera height may raise the release, never press the block into its bearing.
+        shift[2] += adjust if guard else max(adjust, 0.)
         resting = target.copy()
         resting[:3, 3] += shift
         gap = self._upper_upright_gap(resting, dims, supports) if not guard and not sliding else 0.
