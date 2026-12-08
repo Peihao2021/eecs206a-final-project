@@ -1089,7 +1089,18 @@ $('#execBtn').addEventListener('click', async () => {
   if (!S.check || !S.check.ok) { toast('The structure is not buildable.', true); return; }
   if (!releaseTrimSaved()) return;
   if (!window.confirm(`The real robot will start moving.\n\nPick routes: ${$('#realRoutes').selectedOptions[0].text}\n\n• leave correctly placed blocks on the build area for the wrist to check\n• nobody inside the workspace\n• one hand on the E-stop\n\nStart?`)) return;
-  const job = await act('/api/real/execute', { structure: structure(), speed: +$('#realSpeed').value / 100, verify: $('#realVerify').checked, guard: $('#realGuard').checked, routes: $('#realRoutes').value });
+  const body = { structure: structure(), speed: +$('#realSpeed').value / 100, verify: $('#realVerify').checked, guard: $('#realGuard').checked, routes: $('#realRoutes').value };
+  let job;
+  try {
+    job = await api('/api/real/execute', body);
+  } catch (e) {
+    // The digital-twin rehearsal (②) is optional: Execute scans the table itself.
+    if (!/simulate this structure/.test(e.message)
+        || !window.confirm('There is no simulation with these settings yet (② Simulate with the scanned blocks).\n\nExecute without it? The run scans the table itself.')) {
+      toast(e.message, true, 8000); logLine('ERROR: ' + e.message, 'e'); return;
+    }
+    job = await act('/api/real/execute', { ...body, skip_sim: true });
+  }
   if (!job) return;
   $('#realResult').innerHTML = '';
   $('#runInventory').textContent = '';

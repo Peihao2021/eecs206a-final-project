@@ -1447,7 +1447,8 @@ def api_real_execute(data: dict = Body(...)):
 
     try:
         with ST.lock:
-            if cfg is not ST.cfg or (ST.last_sim_ok != fp and not data.get("force")):
+            # skip_sim: the operator chose to run without the digital-twin rehearsal (the run scans the table itself)
+            if cfg is not ST.cfg or (ST.last_sim_ok != fp and not (data.get("force") or data.get("skip_sim"))):
                 _bad("simulate this structure with the current pick routes, release adjustment and contact setting "
                      "first (press ② again after changing any of them)", 409)
             job = ST.jobs.start("real", run, "real robot execution", sink=_sink())
