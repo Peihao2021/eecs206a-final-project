@@ -41,6 +41,14 @@ class BoundedPlacement(UncertainPlacement):
     """An observed occupied volume can remain in the plan while independent steps continue."""
 
 
+class MarkerStop(UncertainPlacement):
+    """The registered build corner disagrees: looking again cannot repair the build frame."""
+
+
+class Disturbed(UncertainPlacement):
+    """A block placed earlier no longer stands at its target."""
+
+
 class GraspError(TaskError):
     """The gripper reports that there is nothing between its fingers."""
 
@@ -238,6 +246,8 @@ class Executor:
         self.opening = self.open_w                 # believed finger gap (for collision checks)
         self.robot_time = 0.0
         self._manipulated_this_attempt = False
+        self._resurveys_left = 0                   # fresh looks at both areas left to repair a disturbed build
+        self._resurveyed = False                   # both areas were imaged again after a disturbance
         self._plan_t0: float | None = None         # first plan candidate since the robot last moved
         self._label = ""
         self.set_speed(self.mo["speed"])
@@ -1290,7 +1300,7 @@ class Executor:
         self.log(f"build corner ({phase}): {entry['status']} — {entry['message']}"
                  + ("; retaining the build frame and checking blocks with depth" if entry["fallback"] else ""))
         if entry["status"] not in ("aligned", "corrected", "unavailable"):
-            raise UncertainPlacement(f"build corner check stopped the run: {entry['message']}. "
+            raise MarkerStop(f"build corner check stopped the run: {entry['message']}. "
                                      "Keep the marker flat and fixed to the build plate. If either moved, repeat "
                                      "Step 6 registration. For repeated disagreement with both fixed, export "
                                      "the latest task in Lab data.")
@@ -2811,6 +2821,17 @@ class Executor:
         self._latest_verification = res
         self.emit(type="placement_check", block=step.block, decision=state, views=evidence)
 
+        # A falling block can take its neighbours with it. An earlier block whose unobstructed
+        # footprint now reads far below its top is gone; redoing this step alone cannot repair that.
+        gone = [bi for entry, bi, (lo, hi) in zip(res["blocks"], placed_ids, boxes) if bi != step.block
+                and entry.get("status") == "missing" and entry.get("match", 1) < 0.2 and entry.get("near", 1) < 0.4
+                and entry.get("expected_visible_fraction", 0) > 0.8
+                and entry.get("dz_mm", 0) < -max(8.0, 0.5 * (hi[2] - lo[2]))]
+        if gone:
+            if self._resurveys_left > 0:
+                raise Disturbed(f"block(s) {gone} placed earlier no longer stand at their targets")
+            self.log(f"  block(s) {gone} placed earlier may no longer stand at their targets")
+
         # A bounded height discrepancy or disagreeing contours at this site can be protected as a
         # collision volume. Its dependants must wait, but independent structures can still be built.
         if state in ("height", "unconfirmed"):
@@ -2908,6 +2929,43 @@ class Executor:
         self._search_stock(need, dets, alternative=blocked_pose, tried_slots=tried_slots)
         self._report_inventory(need)
         return dets + between
+
+    def _may_resurvey(self, error, active_step) -> bool:
+        """A build that no longer matches the belief is looked at again, not abandoned: only during a
+        step, with the fingers open and empty, and a bounded number of times per run."""
+        if self._resurveys_left <= 0 or active_step is None or isinstance(error, (MarkerStop, BoundedPlacement)):
+            return False
+        return self.bk.gripper_closed is False and self.world.held is None
+
+    def _resurvey(self, structure: Structure):
+        """Observe both areas from scratch. Blocks that still stand at their targets are kept, everything
+        else seen in the build area becomes stock again (used where it lies or carried away). A loose block
+        can hide another one under it: move the identified ones out first and look again."""
+        self._check_recovery_hand()
+        self.release_bias.clear()
+        self.emit(type="stage", stage="scan")
+        rounds = 3
+        for r in range(rounds):
+            dets = self.scan(need=0)
+            placed = self._adopt_existing(structure)
+            loose = [sb for sb in self.supply if not sb.used and _inside(self.cfg.build_polygon(0.03), sb.T[:2, 3])]
+            if placed or loose:
+                self.log(f"  build area now: {len(placed)} block(s) still at their targets {sorted(placed)}, "
+                         f"{len(loose)} loose block(s) to use again or move away")
+            try:
+                self._check_build_occupancy()
+                self._resurveyed = True
+                return dets, placed
+            except UncertainPlacement:
+                if not loose or r == rounds - 1:
+                    raise
+            self.log("  part of the build area is still unidentified; moving the loose block(s) out of the way "
+                     "and looking again")
+            for sb in loose:
+                if not self._evict(sb):
+                    raise UncertainPlacement(f"cannot move the loose {sb.kind} block out of the build area to "
+                                             "identify what lies under it")
+        raise AssertionError("unreachable")
 
     def _locate_failed_pick(self, step, remaining, source, *, source_slot=None):
         """Account for a missing piece before moving any more stock. Keep all other known volumes."""
@@ -3015,7 +3073,8 @@ class Executor:
                 continue                 # this step can use it where it is
             if fallen_post:
                 top_down_repair = True
-                if not self._evict(sb, observed_only=True):
+                # Free supply spots are depth-certified only by a survey of both areas after the fall.
+                if not self._evict(sb, observed_only=not self._resurveyed):
                     sb.used = True   # retain the measured obstacle for later steps
                     raise BoundedPlacement(f"could not clear fallen {sb.kind} block from above to a depth-checked "
                                            "patch; leaving it in place")
@@ -3394,194 +3453,213 @@ class Executor:
             dets = self.scan(need=0)
             placed = self._adopt_existing(structure)
             self._check_build_occupancy()
-            needed = self.complete_supply_scan(structure, placed, dets)
-            self._report_inventory(needed)
-            for kind in self.cfg.block_kinds:
-                have = sum(not s_.used and s_.kind == kind for s_ in self.supply)
-                need = needed[kind]
-                if have < need:
-                    raise TaskError(f"only {have} usable {kind} block(s) seen but {need} are needed. "
-                                    f"Separate the blocks so the camera can see each top face inside the supply area.")
-            self.emit(type="stage", stage="plan")
-            occupied = {i: (self.world.block_T[self.slot_of[i]], self.world.block_dims(self.slot_of[i]))
-                        for i in placed} if self.unconfirmed_existing else None
-            steps = A.plan_assembly(structure, self.cfg, self.gw, self.T_base_build, placed=placed,
-                                    occupied=occupied, skipped=self._blocked_by_existing(structure),
-                                    stock_orients={k: {s.orient for s in self.supply if s.kind == k and not s.used}
-                                                   for k in self.cfg.block_kinds} if occupied else None)
-            self.emit(type="plan", steps=[s_.to_json() for s_ in steps])
-            if len(self._routes()) < len(ROUTES):
-                self.log(f"pick routes permitted: {', '.join(self._routes())}")
-            shortfall = self.stock_shortfall(Counter((s_.kind, s_.orient) for s_ in steps))
-            if shortfall:
-                raise TaskError(shortfall)
-            if placed:
-                self.log(f"resuming: block(s) {sorted(placed)} of the structure already stand in the build area")
-            self.log("build order: " + ", ".join(f"#{s_.block}({s_.orient})" for s_ in steps))
-            self._side_left = Counter(st.kind for st in steps if st.orient == "side")
-            if self._side_left:
-                self._side_ok = {sb.idx for sb in self.supply if sb.orient == "upright" and self._side_left[sb.kind]
-                                 and not sb.used and self._side_capable(sb, steps)}
-                self.log(f"  {len(self._side_ok)} supply block(s) can be taken from the side - kept for the "
-                         f"{sum(self._side_left.values())} 'side' step(s)")
-            unavailable = dict(self.unconfirmed_existing)
-            done = sorted(placed - unavailable.keys())
-            for i, reason in unavailable.items():
-                rep.steps.append({"block": i, "kind": structure.blocks[i].kind or self.cfg.default_kind,
-                                  "state": "unconfirmed", "attempts": 0, "reason": reason})
-            tries = max(1, 1 + int(self.mo.get("step_retries", 2)))
-            for k, step in enumerate(steps):
-                self._future_orients = Counter((st.kind, st.orient) for st in steps[k + 1:])
-                self.bk.check_stop()
-                t0 = time.monotonic()
-                rt0 = self.robot_time
-                blocked_supports = sorted(set(step.supports) & unavailable.keys())
-                if blocked_supports:
-                    reason = f"depends on unconfirmed support(s) {blocked_supports}"
-                    unavailable[step.block] = reason
-                    rep.steps.append({"block": step.block, "kind": step.kind, "state": "skipped", "reason": reason})
-                    self.emit(type="step", index=k, total=len(steps), block=step.block, state="skipped", info={"reason": reason})
-                    self.log(f"skipping block #{step.block}: {reason}")
-                    continue
-                self.note(f"Step {k + 1}/{len(steps)}: block #{step.block} -> {step.orient}", A.MODE_TEXT[step.orient])
-                self.emit(type="step", index=k, total=len(steps), block=step.block, orient=step.orient, state="running")
-                # A step that goes wrong does not end the build: look again, put things right, try again.
-                repair_slot = None
-                fallen_slot = None
-                top_down_repair = False
-                searched_for_route = False
-                for attempt in range(tries):
-                    active_step = (k, step, attempt)
-                    final = attempt == tries - 1
-                    self._manipulated_this_attempt = False
-                    self._plan_t0 = None
-                    try:
-                        if self.supply_dirty:
-                            self.refresh_supply(steps[k:])
-                        if step.block not in self.slot_of:   # a failed camera move can leave a real block in the slot
-                            if self._clear_build(step, fallen_slot):
-                                top_down_repair = True
-                            fallen_slot = None
-                            if repair_slot is not None:
-                                self.do_pick_place(step, step.orient, "correcting a shifted block", source_slot=repair_slot)
-                            elif top_down_repair:
-                                try:
-                                    self.do_pick_place(step, "upright", "top-down replacement after a fall")
-                                except NoPickPlan as e:
-                                    if searched_for_route or final:
-                                        raise BoundedPlacement(f"no verified top-down replacement for upright "
-                                                               f"block #{step.block}: {e}") from e
-                                    self._recover(steps[k:], blocked_pose=(step.kind, "upright"))
+            self._resurveys_left = int(self.mo.get("build_resurveys", 2))
+            self._resurveyed = False
+            while True:
+                try:
+                    needed = self.complete_supply_scan(structure, placed, dets)
+                    self._report_inventory(needed)
+                    for kind in self.cfg.block_kinds:
+                        have = sum(not s_.used and s_.kind == kind for s_ in self.supply)
+                        need = needed[kind]
+                        if have < need:
+                            raise TaskError(f"only {have} usable {kind} block(s) seen but {need} are needed. "
+                                            f"Separate the blocks so the camera can see each top face inside the supply area.")
+                    self.emit(type="stage", stage="plan")
+                    occupied = {i: (self.world.block_T[self.slot_of[i]], self.world.block_dims(self.slot_of[i]))
+                                for i in placed} if self.unconfirmed_existing else None
+                    steps = A.plan_assembly(structure, self.cfg, self.gw, self.T_base_build, placed=placed,
+                                            occupied=occupied, skipped=self._blocked_by_existing(structure),
+                                            stock_orients={k: {s.orient for s in self.supply if s.kind == k and not s.used}
+                                                           for k in self.cfg.block_kinds} if occupied else None)
+                    self.emit(type="plan", steps=[s_.to_json() for s_ in steps])
+                    if len(self._routes()) < len(ROUTES):
+                        self.log(f"pick routes permitted: {', '.join(self._routes())}")
+                    shortfall = self.stock_shortfall(Counter((s_.kind, s_.orient) for s_ in steps))
+                    if shortfall:
+                        raise TaskError(shortfall)
+                    if placed:
+                        self.log(f"resuming: block(s) {sorted(placed)} of the structure already stand in the build area")
+                    self.log("build order: " + ", ".join(f"#{s_.block}({s_.orient})" for s_ in steps))
+                    self._side_left = Counter(st.kind for st in steps if st.orient == "side")
+                    if self._side_left:
+                        self._side_ok = {sb.idx for sb in self.supply if sb.orient == "upright" and self._side_left[sb.kind]
+                                         and not sb.used and self._side_capable(sb, steps)}
+                        self.log(f"  {len(self._side_ok)} supply block(s) can be taken from the side - kept for the "
+                                 f"{sum(self._side_left.values())} 'side' step(s)")
+                    unavailable = dict(self.unconfirmed_existing)
+                    done = sorted(placed - unavailable.keys())
+                    for i, reason in unavailable.items():
+                        rep.steps.append({"block": i, "kind": structure.blocks[i].kind or self.cfg.default_kind,
+                                          "state": "unconfirmed", "attempts": 0, "reason": reason})
+                    tries = max(1, 1 + int(self.mo.get("step_retries", 2)))
+                    for k, step in enumerate(steps):
+                        self._future_orients = Counter((st.kind, st.orient) for st in steps[k + 1:])
+                        self.bk.check_stop()
+                        t0 = time.monotonic()
+                        rt0 = self.robot_time
+                        blocked_supports = sorted(set(step.supports) & unavailable.keys())
+                        if blocked_supports:
+                            reason = f"depends on unconfirmed support(s) {blocked_supports}"
+                            unavailable[step.block] = reason
+                            rep.steps.append({"block": step.block, "kind": step.kind, "state": "skipped", "reason": reason})
+                            self.emit(type="step", index=k, total=len(steps), block=step.block, state="skipped", info={"reason": reason})
+                            self.log(f"skipping block #{step.block}: {reason}")
+                            continue
+                        self.note(f"Step {k + 1}/{len(steps)}: block #{step.block} -> {step.orient}", A.MODE_TEXT[step.orient])
+                        self.emit(type="step", index=k, total=len(steps), block=step.block, orient=step.orient, state="running")
+                        # A step that goes wrong does not end the build: look again, put things right, try again.
+                        repair_slot = None
+                        fallen_slot = None
+                        top_down_repair = False
+                        searched_for_route = False
+                        for attempt in range(tries):
+                            active_step = (k, step, attempt)
+                            final = attempt == tries - 1
+                            self._manipulated_this_attempt = False
+                            self._plan_t0 = None
+                            try:
+                                if self.supply_dirty:
+                                    self.refresh_supply(steps[k:])
+                                if step.block not in self.slot_of:   # a failed camera move can leave a real block in the slot
+                                    if self._clear_build(step, fallen_slot):
+                                        top_down_repair = True
+                                    fallen_slot = None
+                                    if repair_slot is not None:
+                                        self.do_pick_place(step, step.orient, "correcting a shifted block", source_slot=repair_slot)
+                                    elif top_down_repair:
+                                        try:
+                                            self.do_pick_place(step, "upright", "top-down replacement after a fall")
+                                        except NoPickPlan as e:
+                                            if searched_for_route or final:
+                                                raise BoundedPlacement(f"no verified top-down replacement for upright "
+                                                                       f"block #{step.block}: {e}") from e
+                                            self._recover(steps[k:], blocked_pose=(step.kind, "upright"))
+                                            searched_for_route = True
+                                            continue
+                                    else:
+                                        self._do_step(step)
+                                slot = self.slot_of[step.block]
+                                verify_release = self.verify_each or self.cfg["workspace"].get("corner_marker")
+                                occupied = done + [i for i in unavailable if i in self.slot_of] + [step.block]
+                                status = self.check_placed(structure, step, occupied) if verify_release else "ok"
+                            except BoundedPlacement as e:
+                                unavailable[step.block] = str(e)
+                                rep.steps.append({"block": step.block, "kind": step.kind, "state": "unconfirmed",
+                                                  "attempts": attempt + 1, "reason": str(e)})
+                                self.emit(type="step", index=k, total=len(steps), block=step.block,
+                                          state="unconfirmed", info={"reason": str(e)})
+                                self.log(f"  {e}; continuing independent steps")
+                                break
+                            except UncertainPlacement:
+                                raise
+                            except (TaskError, P.PlanError) as e:
+                                self._check_recovery_hand()
+                                empty_site = step.block not in self.slot_of and repair_slot is None and not top_down_repair
+                                plan_only = empty_site and isinstance(e, NoPickPlan) and not self._manipulated_this_attempt
+                                empty_pick = empty_site and isinstance(e, EmptyPick) and e.supply_slot is not None
+                                if isinstance(e, LostOnCarry):
+                                    if e.source is None:
+                                        raise UncertainPlacement(f"lost block {step.block}: unknown source") from e
+                                    recovered = self._locate_failed_pick(step, steps[k:], e.source.T.copy(), source_slot=e.source.idx)
+                                    if not final:
+                                        continue
+                                    if not empty_site:
+                                        raise
+                                else:
+                                    recovered = None
+                                if empty_pick:
+                                    # Nothing was lifted or carried. Reconcile the stock at the failed grasp.
+                                    self.refresh_supply(steps[k:])
+                                    if not final:
+                                        continue
+                                if recovered or empty_pick or (plan_only and (searched_for_route or final)):
+                                    reason = f"{e}; {recovered}" if recovered else str(e)
+                                    unavailable[step.block] = reason
+                                    rep.steps.append({"block": step.block, "kind": step.kind, "state": "failed", "placed": False,
+                                                      "attempts": attempt + 1, "reason": reason})
+                                    self.emit(type="step", index=k, total=len(steps), block=step.block,
+                                              state="failed", info={"reason": reason})
+                                    self.log(f"  block #{step.block}: {reason}; leaving its site empty "
+                                             "and continuing independent steps")
+                                    break
+                                item = next((s for s in self.supply if s.idx == repair_slot), None)
+                                if (final and isinstance(e, NoPickPlan) and not self._manipulated_this_attempt
+                                        and item is not None and self.world.block_T.get(repair_slot) is not None):
+                                    # The shifted block was measured and has not been touched since: as after a
+                                    # repeated shift, keep it as an obstacle and build what does not depend on it.
+                                    item.used = True
+                                    reason = f"left at its measured pose, {e}"
+                                    unavailable[step.block] = reason
+                                    rep.steps.append({"block": step.block, "kind": step.kind, "state": "failed",
+                                                      "attempts": attempt + 1, "reason": reason})
+                                    self.emit(type="step", index=k, total=len(steps), block=step.block,
+                                              state="failed", info={"reason": reason})
+                                    self.log(f"  block #{step.block} {reason}; continuing independent steps")
+                                    break
+                                if final:
+                                    raise
+                                if plan_only:
+                                    self.log(f"  {e} - checking for an alternative {step.kind} {step.orient} supply block")
+                                    self._recover(steps[k:], blocked_pose=(step.kind, step.orient))
                                     searched_for_route = True
                                     continue
-                            else:
-                                self._do_step(step)
-                        slot = self.slot_of[step.block]
-                        verify_release = self.verify_each or self.cfg["workspace"].get("corner_marker")
-                        occupied = done + [i for i in unavailable if i in self.slot_of] + [step.block]
-                        status = self.check_placed(structure, step, occupied) if verify_release else "ok"
-                    except BoundedPlacement as e:
-                        unavailable[step.block] = str(e)
-                        rep.steps.append({"block": step.block, "kind": step.kind, "state": "unconfirmed",
-                                          "attempts": attempt + 1, "reason": str(e)})
-                        self.emit(type="step", index=k, total=len(steps), block=step.block,
-                                  state="unconfirmed", info={"reason": str(e)})
-                        self.log(f"  {e}; continuing independent steps")
-                        break
-                    except UncertainPlacement:
-                        raise
-                    except (TaskError, P.PlanError) as e:
-                        self._check_recovery_hand()
-                        empty_site = step.block not in self.slot_of and repair_slot is None and not top_down_repair
-                        plan_only = empty_site and isinstance(e, NoPickPlan) and not self._manipulated_this_attempt
-                        empty_pick = empty_site and isinstance(e, EmptyPick) and e.supply_slot is not None
-                        if isinstance(e, LostOnCarry):
-                            if e.source is None:
-                                raise UncertainPlacement(f"lost block {step.block}: unknown source") from e
-                            recovered = self._locate_failed_pick(step, steps[k:], e.source.T.copy(), source_slot=e.source.idx)
-                            if not final:
+                                self.log(f"  {e} - looking at the table again and trying this step once more")
+                                self._recover(steps[k:])
                                 continue
-                            if not empty_site:
-                                raise
-                        else:
-                            recovered = None
-                        if empty_pick:
-                            # Nothing was lifted or carried. Reconcile the stock at the failed grasp.
-                            self.refresh_supply(steps[k:])
-                            if not final:
-                                continue
-                        if recovered or empty_pick or (plan_only and (searched_for_route or final)):
-                            reason = f"{e}; {recovered}" if recovered else str(e)
-                            unavailable[step.block] = reason
-                            rep.steps.append({"block": step.block, "kind": step.kind, "state": "failed", "placed": False,
-                                              "attempts": attempt + 1, "reason": reason})
-                            self.emit(type="step", index=k, total=len(steps), block=step.block,
-                                      state="failed", info={"reason": reason})
-                            self.log(f"  block #{step.block}: {reason}; leaving its site empty "
-                                     "and continuing independent steps")
-                            break
-                        item = next((s for s in self.supply if s.idx == repair_slot), None)
-                        if (final and isinstance(e, NoPickPlan) and not self._manipulated_this_attempt
-                                and item is not None and self.world.block_T.get(repair_slot) is not None):
-                            # The shifted block was measured and has not been touched since: as after a
-                            # repeated shift, keep it as an obstacle and build what does not depend on it.
-                            item.used = True
-                            reason = f"left at its measured pose, {e}"
-                            unavailable[step.block] = reason
-                            rep.steps.append({"block": step.block, "kind": step.kind, "state": "failed",
-                                              "attempts": attempt + 1, "reason": reason})
-                            self.emit(type="step", index=k, total=len(steps), block=step.block,
-                                      state="failed", info={"reason": reason})
-                            self.log(f"  block #{step.block} {reason}; continuing independent steps")
-                            break
-                        if final:
-                            raise
-                        if plan_only:
-                            self.log(f"  {e} - checking for an alternative {step.kind} {step.orient} supply block")
-                            self._recover(steps[k:], blocked_pose=(step.kind, step.orient))
-                            searched_for_route = True
+                            if status == "ok":
+                                break
+                            missing = status.startswith("is missing")
+                            if missing:
+                                last = self._last_place
+                                source = last.get("source_pose") if last and last["key"][0] == step.block else None
+                                recovered = self._locate_failed_pick(step, steps[k:], source)
+                            if final:
+                                if missing:
+                                    status = f"target empty in two views; {recovered}"
+                                else:
+                                    item = next((s for s in self.supply if s.idx == slot), None)
+                                    if item is None or self.world.block_T.get(slot) is None:
+                                        raise TaskError(f"lost block {step.block} after {tries} attempts: {status}")
+                                    item.used = True    # preserve the measured occupied volume in the planning scene
+                                unavailable[step.block] = status
+                                rep.steps.append({"block": step.block, "kind": step.kind, "state": "failed",
+                                                  "attempts": tries, "reason": status, **({"placed": False} if missing else {})})
+                                self.emit(type="step", index=k, total=len(steps), block=step.block, state="failed", info={"reason": status})
+                                self.log(f"  block #{step.block} after {tries} attempts: {status}; continuing independent steps")
+                                break
+                            self.log(f"  block #{step.block} {status} - doing this step again")
+                            repair_slot = slot if status.startswith("ended up") else None
+                            fallen_slot = slot if step.orient == "upright" and status.startswith("fell from") else None
+                            if step.orient == "upright":
+                                top_down_repair = True
+                        active_step = None
+                        self.release_bias.clear()  # a later disturbance needs a new measurement at that site
+                        if step.block in unavailable:
                             continue
-                        self.log(f"  {e} - looking at the table again and trying this step once more")
-                        self._recover(steps[k:])
-                        continue
-                    if status == "ok":
-                        break
-                    missing = status.startswith("is missing")
-                    if missing:
-                        last = self._last_place
-                        source = last.get("source_pose") if last and last["key"][0] == step.block else None
-                        recovered = self._locate_failed_pick(step, steps[k:], source)
-                    if final:
-                        if missing:
-                            status = f"target empty in two views; {recovered}"
-                        else:
-                            item = next((s for s in self.supply if s.idx == slot), None)
-                            if item is None or self.world.block_T.get(slot) is None:
-                                raise TaskError(f"lost block {step.block} after {tries} attempts: {status}")
-                            item.used = True    # preserve the measured occupied volume in the planning scene
-                        unavailable[step.block] = status
-                        rep.steps.append({"block": step.block, "kind": step.kind, "state": "failed",
-                                          "attempts": tries, "reason": status, **({"placed": False} if missing else {})})
-                        self.emit(type="step", index=k, total=len(steps), block=step.block, state="failed", info={"reason": status})
-                        self.log(f"  block #{step.block} after {tries} attempts: {status}; continuing independent steps")
-                        break
-                    self.log(f"  block #{step.block} {status} - doing this step again")
-                    repair_slot = slot if status.startswith("ended up") else None
-                    fallen_slot = slot if step.orient == "upright" and status.startswith("fell from") else None
-                    if step.orient == "upright":
-                        top_down_repair = True
-                active_step = None
-                self.release_bias.clear()  # a later disturbance needs a new measurement at that site
-                if step.block in unavailable:
+                        if step.orient == "side":
+                            self._side_left[step.kind] -= 1
+                        done.append(step.block)
+                        info = {"block": step.block, "kind": step.kind, "orient": step.orient, "attempts": attempt + 1,
+                                "plan_s": round(time.monotonic() - t0, 2),
+                                "robot_s": round(self.robot_time - rt0, 1)}
+                        rep.steps.append(info)
+                        self.emit(type="step", index=k, total=len(steps), block=step.block, orient=step.orient, state="done", info=info)
+                except UncertainPlacement as e:
+                    if not self._may_resurvey(e, active_step):
+                        raise
+                    self._resurveys_left -= 1
+                    index, step, attempt = active_step
+                    active_step = None
+                    rep.steps.append({"block": step.block, "kind": step.kind, "state": "disturbed",
+                                      "attempts": attempt + 1, "reason": str(e)})
+                    self.emit(type="step", index=index, total=len(steps), block=step.block,
+                              state="disturbed", info={"reason": str(e)})
+                    self.log(f"  {e} - the build area no longer matches what was placed; "
+                             "looking at both areas again to repair it")
+                    dets, placed = self._resurvey(structure)
                     continue
-                if step.orient == "side":
-                    self._side_left[step.kind] -= 1
-                done.append(step.block)
-                info = {"block": step.block, "kind": step.kind, "orient": step.orient, "attempts": attempt + 1,
-                        "plan_s": round(time.monotonic() - t0, 2),
-                        "robot_s": round(self.robot_time - rt0, 1)}
-                rep.steps.append(info)
-                self.emit(type="step", index=k, total=len(steps), block=step.block, orient=step.orient, state="done", info=info)
+                break
             if unavailable:
                 rep.verify = self.verify(structure) if final_verify else None
                 self.go_home()
