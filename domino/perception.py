@@ -500,6 +500,86 @@ def _settle_by_colour(lab, table, T_base_cam, K, dets, pending, footprints, reje
     return settled
 
 
+# A lying top identified by its appearance may read this far from the stock height.
+FLAT_MATERIAL_TOL = 0.009
+
+
+def _flat_material(lab, table, T_base_cam, K, dets, rejected, footprints, shapes, floor_at):
+    """Check the thickness of lying tops against standing tops of the same appearance.
+
+    Lying 50 x 25 mm tops differ only in height (10 vs 20 mm), and PLA often reads a few mm low in
+    stereo. A thick top can then fit the thin height or neither. Standing and side tops are typed by
+    their measured width instead, so in this frame they show what each stock looks like. A lying top
+    whose appearance matches only one type takes that type when its height is still plausible for
+    it; otherwise it is kept for re-observation. Appearances seen in both types decide nothing."""
+    references = []
+    for det in dets:
+        if det.orient == "flat":
+            continue
+        colour = _top_colour(lab, table, T_base_cam, K, det, *footprints[(det.kind, det.orient)])
+        if colour is not None:
+            references.append((det.kind, colour))
+    if len({kind for kind, _ in references}) < 2:
+        return
+
+    def material(det):
+        colour = _top_colour(lab, table, T_base_cam, K, det, *footprints[(det.kind, "flat")], shrink=0.5)
+        if colour is None:
+            return None
+        distance = [(kind, float(_colour_distance(colour, ref))) for kind, ref in references]
+        alike = [kind for kind, d in distance if d <= SAME_COLOUR]
+        other = {kind for kind, d in distance if d <= DISTINCT_COLOUR} - set(alike)
+        if len(set(alike)) != 1 or len(alike) < 2 or other:
+            return None
+        return alike[0]
+
+    def candidates(entry):
+        return [{"kind": kind, "orient": "flat"} for kind in sorted({k for k, o in shapes if o == "flat"})]
+
+    for det in [d for d in dets if d.orient == "flat"]:
+        kind = material(det)
+        if kind is None or kind == det.kind or (kind, "flat") not in shapes:
+            continue
+        stock = g.block_height("flat", shapes[(kind, "flat")])
+        dets.remove(det)
+        if abs(det.height - stock) <= FLAT_MATERIAL_TOL:
+            T = det.T.copy()
+            T[:3, 3] += table.n * (stock - g.block_height("flat", shapes[(det.kind, "flat")])) / 2
+            dets.append(Detection("flat", det.xy, det.yaw, det.height, det.size, det.score, T, kind,
+                                  det.outline_source + "+colour"))
+        else:
+            entry = {"orient": "flat", "x": float(det.xy[0]), "y": float(det.xy[1]), "yaw": float(det.yaw),
+                     "height": float(det.height), "size_mm": np.round(np.array(det.size) * 1000, 1).tolist(),
+                     "why": "uncertain material", "reobserve": True}
+            entry["candidates"] = candidates(entry)
+            rejected.append(entry)
+    # A lying top whose height fits neither stock, or whose depth and outline disagree about the
+    # material: accept it only with a complete 50 x 25 mm outline.
+    for entry in list(rejected):
+        if entry["why"] not in ("height", "uncertain material"):
+            continue
+        le, se = np.array(entry["size_mm"]) / 1000
+        for (kind, orient), dims in shapes.items():
+            if orient != "flat":
+                continue
+            long_e, short_e = footprints[(kind, orient)]
+            if not (0.85 * long_e <= le <= long_e + 0.010 and 0.80 * short_e <= se <= short_e + 0.009):
+                continue
+            xy = np.array([entry["x"], entry["y"]])
+            if any(np.linalg.norm(d.xy - xy) < 0.015 for d in dets):
+                break
+            probe = Detection("flat", xy, entry["yaw"], entry["height"], (le, se), 0.0, np.eye(4), kind)
+            if material(probe) != kind or abs(entry["height"] - g.block_height("flat", dims)) > FLAT_MATERIAL_TOL:
+                continue
+            F = table.frame(xy, entry["yaw"])
+            F[:3, 3] += table.n * floor_at(xy)
+            score = float(np.clip(1.0 - abs(le - long_e) / long_e - abs(se - short_e) / short_e, 0, 1))
+            dets.append(Detection("flat", xy, entry["yaw"], entry["height"], (le, se), score,
+                                  g.block_pose_on(F, "flat", dims), kind, "depth+colour"))
+            rejected.remove(entry)
+            break
+
+
 def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | None = None,
                   orients=("upright", "side", "flat"), table: Plane | None = None, *, colour_edges=False,
                   target=None, stock_overview=False) -> tuple[list[Detection], np.ndarray, Plane | None, dict]:
@@ -862,6 +942,11 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                     and np.all(np.array(fragment["size_mm"]) / 1000 <= footprint + 4 * max_rim))
 
         rejected = [r for r in rejected if not any(explained(r, face) for face in confirmed)]
+    if lab_img is not None and len(cfg.block_kinds) > 1:
+        def floor_at(xy):
+            fx, fy = np.clip(((np.asarray(xy) - [x0, y0]) / cell).astype(int), 0, [W - 1, H - 1])
+            return float(local_floor[fy, fx])
+        _flat_material(lab_img, table, T_base_cam, frame.K, dets, rejected, footprints, shapes, floor_at)
     for entry in rejected:
         if entry["why"] == "ambiguous":
             info["warnings"].append(f"block at ({entry['x']:.3f}, {entry['y']:.3f}) has an ambiguous size or orientation")

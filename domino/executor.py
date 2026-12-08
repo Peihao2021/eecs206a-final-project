@@ -940,6 +940,7 @@ class Executor:
         dets, dbg, table, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=self.cfg.supply_polygon(), stock_overview=True)
         pc.draw_polygon(dbg, self.cfg.supply_polygon(), table.z_at(sup["center"]) if table else self.cfg.table_z,
                         Tbc, frame.K, (90, 160, 255), 1, "supply")
+        self.supply_overlay = dbg
         self.bk.show_debug(dbg, 2.5)
         self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
         for wmsg in info["warnings"]:

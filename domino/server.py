@@ -423,6 +423,7 @@ def api_sim_start(data: dict = Body(...)):
             if scan is not None and ST.rec is not None:
                 ST.rec.note("twin_rendering", job=job.id, gl_renderer=renderer, record_video=record_video)
             ex = Executor(sim_cfg, sim, log=job.log, on_event=_progress_hook(job, None if video else ST.sim_feed))
+            _show_supply_summary(sim, job, kinds, supply, scan)
             ex.set_speed(speed)
             ex.mo = dict(ex.mo, guarded_place=guard)
             ex.verify_each = bool(data.get("verify", True))
@@ -1225,6 +1226,28 @@ def api_workspace_marker(data: dict = Body(...)):
     return {"job": job.id}
 
 
+def _show_supply_summary(sim, job, kinds, supply, scan, seconds: float = 4.0):
+    """Hold a still first shot of the twin: how many blocks were recognised, of which type and pose."""
+    counts = {}
+    for kind, T in zip(kinds, supply):
+        orient = g.classify_block_R(np.asarray(T)[:3, :3])[0]
+        counts.setdefault(kind, {}).setdefault(orient, 0)
+        counts[kind][orient] += 1
+    parts = [f"{sum(c.values())} {kind} (" + ", ".join(f"{n} {o}" for o, n in sorted(c.items())) + ")"
+             for kind, c in sorted(counts.items())]
+    title = f"{'Recognised on the real table' if scan is not None else 'Generated supply'}: {len(supply)} blocks"
+    sub = " + ".join(parts) or "none"
+    unknown = ((scan or {}).get("inventory") or {}).get("unidentified_supply_regions", 0)
+    if unknown:
+        sub += f" | {unknown} unidentified region(s): avoided, not in the twin"
+    job.log(f"{title}: {sub}")
+    sim.annotate(title, sub)
+    overlay = (scan or {}).get("overlay")
+    if overlay is not None:
+        sim.show_debug(overlay, seconds)        # the real wrist detection next to the twin
+    sim.wait(seconds)
+
+
 @app.post("/api/real/scan")
 def api_real_scan(data: dict = Body(default={})):
     robot = _robot()
@@ -1258,7 +1281,8 @@ def api_real_scan(data: dict = Body(default={})):
                    "build_frame": ex.T_base_build.tolist(),
                    "marker_visible": any(m["status"] in ("aligned", "corrected") for m in ex.marker_checks),
                    "detections": [d.to_json() for d in dets], "inventory": ex.inventory,
-                   "unconfirmed_existing": dict(ex.unconfirmed_existing), "plane": ex.table, "time": time.time()}
+                   "unconfirmed_existing": dict(ex.unconfirmed_existing), "plane": ex.table, "time": time.time(),
+                   "overlay": getattr(ex, "supply_overlay", None)}
         if ST.rec is not None:
             ST.rec.note("scan", job=job.id, speed=speed, detections=ST.scan["detections"],
                         table={"n": ex.table.n.tolist(), "d": float(ex.table.d)})
