@@ -553,8 +553,10 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, progress, settle, exclude_marke
     that is up to 2 mm off flat moves corners by 1-2 px between views, so strict gates only reject usable
     results after minutes of motion. This fails only when too few views see the marker, when the views
     clearly contradict each other (the marker or the camera moved), or when the result is physically
-    implausible. The depth correction is measured from the same views; the table plane comes from the
-    depth image at the start pose, or from the marker if too little bare table is visible there."""
+    implausible or rests on a guess: a typed side the depth camera contradicts (refused before the arm
+    moves), a side the arm's motion could not measure, or too few depth readings of the marker. The depth
+    correction is measured from the same views; the table plane comes from the depth image at the start
+    pose, or from the marker if too little bare table is visible there."""
     bk.settle_for_camera(settle)
     bk.annotate("Camera calibration", "identify marker")
     frame0 = bk.capture()
@@ -573,6 +575,12 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, progress, settle, exclude_marke
     size_depth = first.get("size_depth")
     log(f"camera calibration: tag {first['dict']} id {first['id']}, side {size * 1000:.1f} mm "
         f"({'given' if tag_size else 'measured from depth'}), {first['T_cam_tag'][2, 3] * 100:.0f} cm from the camera")
+    # The first motions are planned around the marker pose that the typed side implies. A side typed far too
+    # large puts that pose (and the table the planner keeps clear of) below the real table.
+    if tag_size and size_depth and not 0.8 <= size_depth / tag_size <= 1.25:
+        raise CalibError(f"the typed black square side ({tag_size * 1000:.0f} mm) disagrees with the depth camera "
+                         f"({size_depth * 1000:.0f} mm). Measure the black square without its white border, or leave "
+                         "the field blank, and calibrate again (the arm has not moved).")
     q0 = ex.q()
 
     first.update(T_bf=ur.fk_flange(frame0.q), q=frame0.q, kind="probe")
@@ -701,6 +709,13 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, progress, settle, exclude_marke
         raise CalibError(f"the views disagree (median corner error {median:.1f} px, limit {MEDIAN_LIMIT_PX:g} px; "
                          f"{far * 100:.0f} % of the corners far off, limit {FAR_CORNER_SHARE * 100:.0f} %): the marker "
                          "or the camera moved during the calibration. Fix it and calibrate again.")
+    if not scale_used:
+        # Without views from several distances around the marker the side (and with it the camera's distance
+        # along its axis, the depth scale and the table height) rests on the typed or depth-measured side.
+        caps = sum(s_["kind"] == "cap" for s_ in samples)
+        raise CalibError(f"could not measure the marker from the arm's motion ({caps} views around it were usable; "
+                         f"side {size_motion * 1000:.1f} +- {size_sigma * 1000:.1f} mm vs. {size_given * 1000:.1f} mm). Put "
+                         "the marker where the arm can circle it (closer to the robot) and calibrate again.")
     optical_axis = np.degrees(np.arccos(np.clip(X[:3, 2] @ [0.0, 0.0, 1.0], -1.0, 1.0)))
     if np.linalg.norm(X[:3, 3]) > 0.30 or optical_axis > 60:
         raise CalibError(f"implausible camera mount ({np.linalg.norm(X[:3, 3]) * 1000:.0f} mm from the flange, "
@@ -717,6 +732,11 @@ def _run_handeye(ex, bk, ur, cfg, log, tag_size, progress, settle, exclude_marke
     pairs = np.asarray(depth_pairs).reshape(-1, 2)
     dfit, dinfo = fit_depth(pairs[:, 0], pairs[:, 1])
     dinfo["diagonal_curvature_views"] = 0
+    if dinfo["n"] < 6:
+        # Without the depth check a depth image that reads several percent short stays uncorrected (Baymax: -6 %).
+        raise CalibError(f"the depth camera measured the marker in only {dinfo['n']} of {len(samples)} views, too few to "
+                         "check the depth scale. Use a matte print (no lamination or glossy paper), keep blocks off it "
+                         "and calibrate again.")
     if dinfo.get("ratio_median") is not None:
         log(f"depth check over {dinfo['n']} views ({pairs[:, 1].min() * 100:.0f}-{pairs[:, 1].max() * 100:.0f} cm): "
             f"the depth image reads {(dinfo['ratio_median'] - 1) * 100:+.1f} % vs. the tag geometry"
