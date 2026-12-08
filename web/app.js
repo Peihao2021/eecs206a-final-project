@@ -667,6 +667,8 @@ function finishSim(j) {
 // ------------------------------------------------------------------ jobs / log
 let pollTimer = null;
 function pollJob() { if (!pollTimer) pollTimer = setInterval(tickJob, 400); tickJob(); }
+// Touch-off, jogging and "go to observe pose" move the arm without a job: keep Stop on screen while connected.
+function showStop() { $('#stopBtn').classList.toggle('hidden', !(S.jobState === 'running' || S.connected)); }
 async function tickJob() {
   let j;
   try { j = await api(`/api/job?since=${S.logNext}`); } catch (e) { return; }
@@ -680,7 +682,7 @@ async function tickJob() {
   chip.classList.remove('hidden');
   chip.className = 'chip ' + (j.state === 'running' ? 'run' : j.state === 'done' ? 'ok' : 'bad');
   chip.textContent = `${j.title}: ${j.state}${j.state === 'running' ? ` (${j.elapsed.toFixed(0)} s)` : ''}`;
-  $('#stopBtn').classList.toggle('hidden', j.state !== 'running');
+  showStop();
   $('#logState').textContent = j.state === 'running' ? `· ${j.title}` : '';
   if (j.kind === 'sim') updateSim(j);
   if (j.kind === 'real') updateReal(j);
@@ -762,6 +764,7 @@ function renderStatus(st) {
   ++statusRequest;
   S.status = st;
   S.connected = !!st.connected;
+  showStop();
   const busy = S.jobState === 'running';
   showReleaseTrim(st.release_trim_mm);
   $('#saveReleaseTrim').disabled = busy;

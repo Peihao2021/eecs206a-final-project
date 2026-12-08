@@ -538,7 +538,7 @@ class Executor:
             # Planning preflights never get here. Do not let automatic task recovery, a new
             # Execute or a new Scan open the hand when execution stopped during a loaded cycle.
             if self.bk.gripper_closed is not False and any(a.kind == "grip" and a.z_ref is not None for a in acts):
-                self.bk.release_hold = (f"{e or 'placement stopped'}. Gripper may still hold the block. "
+                self.bk.release_hold = (f"{str(e) or 'Stopped during a loaded move'}. Gripper may still hold the block. "
                                         "Support or remove it and confirm the fingers are open before resuming.")
                 if not isinstance(e, Stopped):
                     raise RobotError(self.bk.release_hold) from e
