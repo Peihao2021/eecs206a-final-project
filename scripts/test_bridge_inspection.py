@@ -11,7 +11,7 @@ import numpy as np
 from domino import assembly, generator, geometry, perception
 from domino.config import Config
 from domino.executor import BoundedPlacement, Executor, SupplyBlock, UncertainPlacement
-from test_mixed_perception import render
+from test_mixed_perception import painted, render
 
 
 class BridgeInspection(unittest.TestCase):
@@ -129,6 +129,66 @@ class BridgeInspection(unittest.TestCase):
                 self.assertAlmostEqual(report["top_tilt_deg"], tilt, delta=0.6)
                 self.assertNotIn(5, self.ex.support_height_error)
                 self.assertIn(5, self.ex.slot_of)
+
+    def test_table_post_needs_correct_measured_height_after_depth_dropout(self):
+        from domino import structure
+        design = structure.make([("upright", 0, 0, 0)], self.cfg, kinds=["thin"])
+        target = assembly.target_poses(design, self.cfg)[0]
+        camera = geometry.make_T(np.diag([1, -1, -1]), [*target[:2, 3], self.cfg.table_z + .42])
+        step = assembly.Step(0, "upright", target, supports=[], kind="thin")
+        sb = SupplyBlock(0, "upright", target, used=True, kind="thin")
+        boxes = [(design.blocks[0].lo(self.cfg), design.blocks[0].hi(self.cfg))]
+        for height, dropout, surface, decision in [
+                (.050, "none", "ok", "ok"), (.050, "sparse", "unknown", "ok"),
+                (.038, "none", "height", "height"), (.038, "sparse", "unknown", "height"),
+                (.041, "rim", "unknown", "height"), (.041, "one side", "missing", "height"),
+                (0, "none", "missing", "absent")]:
+            with self.subTest(height=height, dropout=dropout):
+                tops = [(target[:2, 3], 0, height, .025, .010)] if height else []
+                frame = render(self.cfg, camera, self.plane, tops)
+                points, pixels = perception.deproject(frame.depth, frame.K)
+                world = points @ camera[:3, :3].T + camera[:3, 3]
+                is_top = world[:, 2] > self.cfg.table_z + .02
+                dx, dy = (world[:, :2] - target[:2, 3]).T
+                v, u = pixels.T
+                if dropout == "sparse":
+                    lost = (v % 3 != 0) | (u % 3 != 0)
+                elif dropout == "rim":
+                    lost = (abs(dx) <= .011) & (abs(dy) <= .0035)
+                elif dropout == "one side":
+                    lost = (dx > 0) & (abs(dy) <= .003)
+                if dropout != "none":
+                    frame.depth[v[is_top & lost], u[is_top & lost]] = 0
+                _, seen = self.ex._observe_release(frame, camera, boxes, 0, step, sb)
+                self.assertEqual(seen["surface"]["status"], surface)
+                self.assertEqual(seen["state"], decision)
+                if decision == "height":
+                    self.assertAlmostEqual(seen["surface"]["top_dz_mm"], height * 1000 - 50, delta=.5)
+
+    def test_colour_vote_cannot_certify_a_post_with_an_unknown_surface(self):
+        from domino import structure
+        design = structure.make([("upright", 0, 0, 0)], self.cfg, kinds=["thin"])
+        target = assembly.target_poses(design, self.cfg)[0]
+        xy = target[:2, 3]
+        cam = geometry.make_T(np.diag([1, -1, -1]), [*xy, self.cfg.table_z + .42])
+        # The centre footprint is 15 mm across and both stock types fit the depth.
+        tops = [(xy + [-.06, -.035], .2, .05, .025, .010), (xy + [-.06, .035], -.4, .05, .025, .010),
+                (xy + [.06, -.035], .6, .05, .025, .020), (xy + [.06, .035], 1.1, .05, .025, .020),
+                (xy, 0, .05, .025, .015)]
+        brown, grey = (150, 90, 55), (105, 108, 112)
+        frame, world, pixels = painted(self.cfg, cam, self.plane, tops, [brown, brown, grey, grey, brown])
+        dx, dy = (world[:, :2] - xy).T
+        rim_hole = (world[:, 2] > self.cfg.table_z + .03) & (abs(dx) < .011) & (abs(dy) < .0035)
+        v, u = pixels[rim_hole].T
+        frame.depth[v, u] = 0
+        step = assembly.Step(0, "upright", target, supports=[], kind="thin")
+        boxes = [(design.blocks[0].lo(self.cfg), design.blocks[0].hi(self.cfg))]
+        _, seen = self.ex._observe_release(frame, cam, boxes, 0, step, SupplyBlock(0, "upright", target, kind="thin"))
+        detections = next(e["detections"] for e in self.events if e["type"] == "detect")
+        at_target = [d for d in detections if np.linalg.norm(np.array([d["x"], d["y"]]) - xy) < .015]
+        self.assertEqual([(d["kind"], d["outline_source"]) for d in at_target], [("thin", "depth+colour")])
+        self.assertEqual(seen["surface"]["status"], "unknown")
+        self.assertEqual(seen["state"], "unknown")
 
     def test_height_compensation_requires_consistency_between_views(self):
         self.assertEqual(self.check(5, [(0, 0, 0.003, 0), (0, 0, 0.003, 0)]), "ok")

@@ -1097,7 +1097,7 @@ class Executor:
         for dz in (0.0, 0.045):
             try:
                 view_xy = c if tentative is None else tentative.xy
-                if tentative is not None and tentative.outline_source == "rgb+depth":
+                if tentative is not None and tentative.outline_source != "depth":
                     view_xy = c + 0.025 * np.array([np.cos(prior_yaw), np.sin(prior_yaw)])
                 elif tentative is not None and np.linalg.norm(view_xy - c) < 0.012:
                     view_xy = view_xy + 0.025 * np.array([np.cos(prior_yaw), np.sin(prior_yaw)])
@@ -1118,7 +1118,8 @@ class Executor:
             agrees_with_overview = (np.linalg.norm(dt.xy - c) <= 0.012
                                     and abs(g.wrap_pi(2 * (dt.yaw - prior_yaw))) <= np.radians(30))
             agrees_with_closeup = (tentative is not None
-                                   and _distinct_wrist_view(prior_view, (frame, Tbc), lateral=dt.outline_source == "rgb+depth")
+                                   and _distinct_wrist_view(prior_view, (frame, Tbc),
+                                                            lateral=dt.outline_source != "depth" or tentative.outline_source != "depth")
                                    and np.linalg.norm(dt.xy - tentative.xy) <= 0.006
                                    and abs(g.wrap_pi(2 * (dt.yaw - tentative.yaw))) <= np.radians(22))
             if (dt.outline_source == "depth" and agrees_with_overview) or agrees_with_closeup:
@@ -2317,8 +2318,13 @@ class Executor:
                                   (120, 255, 140), label=f"target #{step.block}: {r['status']}")
             self.bk.show_debug(dbg, 1.2)
             self.emit(type="detect", image=dbg, detections=[], warnings=[])
+        stock_dz_mm = None
         if not step.supports and d is not None:
             measured, orient = d.T.copy(), d.orient
+            # d.T uses the nominal dimensions even if the measured return is low.
+            # Only d.height can corroborate a table block's actual height.
+            lo, hi = boxes[idx]
+            stock_dz_mm = d.height * 1000 - (hi[2] - lo[2])
         elif "offset_mm" in r:
             measured = step.T_target.copy()
             Rbb = self.T_base_build[:3, :3]
@@ -2336,9 +2342,17 @@ class Executor:
         if measured is not None and state != "fallen":
             if orient != step.orient:
                 state = "fallen"
-            elif r["status"] == "height":
+            elif r["status"] == "height" or (stock_dz_mm is not None and abs(stock_dz_mm) >= 5):
+                # Use the same 5 mm acceptance band as measure_structure. Even a
+                # partial upright face here is occupied and may have to carry a beam.
                 state = "height"
-            elif r["status"] != "occluded" and (r["status"] != "unknown" or (not step.supports and d is not None)):
+                if stock_dz_mm is not None:
+                    r.setdefault("top_dz_mm", float(stock_dz_mm))
+            elif (r["status"] in ("ok", "shifted") or
+                  (r["status"] in ("unknown", "missing") and not step.supports and d is not None
+                   and d.outline_source == "depth")):
+                # A scene-colour vote for a thickness can guide a supply close-up.
+                # On an unverified build surface it needs another wrist view.
                 exy = np.linalg.norm(measured[:2, 3] - step.T_target[:2, 3])
                 da = self._release_yaw_difference(measured, step.T_target)
                 state = "ok" if exy <= self.mo["check_tol"] and da <= self.mo["check_tol_deg"] else "shifted"

@@ -4,6 +4,7 @@ import sys
 from collections import Counter
 from types import SimpleNamespace
 from time import perf_counter
+from unittest.mock import patch
 
 import numpy as np
 
@@ -202,6 +203,35 @@ def pregrasp_tracking():
             assert abs(sb.T[1, 3] - base[1] - observations[-1][0]) < 0.0015
         else:
             np.testing.assert_array_equal(sb.T, original)
+
+    # A colour-assisted edge may persist when the wrist only changes height.
+    # Exercise the measured camera poses used by refine, independently of its requested pose.
+    for moves_laterally in (False, True):
+        ex = Executor(cfg, RobotBackend(), log=lambda _: None)
+        captures = []
+
+        def look(xy, height, axis, label):
+            centre = xy if moves_laterally else base
+            cam = g.make_T(np.diag([1, -1, -1]), [*centre, cfg.table_z + height])
+            frame = render(cfg, cam, plane, [(base, 0, 0.050, 0.025, 0.010)])
+            captures.append(label)
+            frame.stamp = len(captures)
+            return frame, cam
+
+        ex.look = look
+        ex.scan(check_build=False)
+        stock, = ex.supply
+        detect = pc.detect_blocks
+
+        def colour_supported(*args, **kwargs):
+            detections, *rest = detect(*args, **kwargs)
+            for d in detections:
+                d.outline_source = "depth+colour"
+            return detections, *rest
+
+        with patch.object(pc, "detect_blocks", colour_supported):
+            assert ex.refine(stock) == moves_laterally
+        assert captures.count("close-up") == 2
 
 
 def damaged_prints(palette, mode="printed"):
