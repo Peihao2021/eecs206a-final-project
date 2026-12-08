@@ -1110,8 +1110,9 @@ class Executor:
             moved += changed
             if changed:
                 sb.refined = False
-            sb.orient, sb.T = dt.orient, dt.T
-            self.world.set_block(sb.idx, dt.T)
+            if not sb.refined:                            # an unchanged close-up pose stays: it is the finer one
+                sb.orient, sb.T = dt.orient, dt.T
+                self.world.set_block(sb.idx, dt.T)
         obscured = []
         for sb in mine:
             if sb.idx in matched:
