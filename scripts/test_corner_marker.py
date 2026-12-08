@@ -210,7 +210,9 @@ def offset_marker_overview(cfg):
         ex = Executor(cfg.copy({"workspace": {"corner_marker": ref}}), sim, log=lambda _: None)
         with patch.object(ex, "look", wraps=ex.look) as look:
             ex.scan()
-        assert [call.args[-1] for call in look.call_args_list] == ["scan supply", "scan build area"]
+        # Supply stock is identified in two closer views after the overview; the plate needs one view.
+        assert [call.args[-1] for call in look.call_args_list] == [
+            "scan supply", "scan supply closer 1/2", "scan supply closer 2/2", "scan build area"]
         assert [c["status"] for c in ex.marker_checks] == ["aligned"]
         ex._camera_half_fov = np.array([0.18, 0.16])  # both board and print cannot fit in this narrow overview
         np.testing.assert_allclose(M.overview_centre(ex), ex.cfg["workspace"]["build"]["center"])

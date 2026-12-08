@@ -142,6 +142,7 @@ perception:
   max_rim: 0.004               # stereo depth bleeds over edges: accept blobs up to this much larger per side
   refine_before_pick: true     # close-up look at every block right before it is picked
   refine_height: 0.33          # camera height above the table for that look (block top stays > 28 cm away)
+  closer_supply_views: true    # identify supply blocks in two views from ~34 cm instead of the ~48 cm overview
   depth_noise: 0.0008          # sim only: gaussian sigma at 0.4 m
   edge_dropout: 1              # sim only: invalidate this many pixels around depth edges
 

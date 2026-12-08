@@ -17,8 +17,12 @@ from domino.structure import Block, Structure
 from test_mixed_perception import render
 
 
-def scan(wide, close, expected_views):
-    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+# These cases script every wrist view in order; the two closer supply views are covered separately.
+SCRIPTED = {"block_set": "mixed", "perception": {"closer_supply_views": False}}
+
+def scan(wide, close, expected_views, closer=False):
+    """``wide`` is what the overview measures, ``close`` what every later (closer) view measures."""
+    cfg = Config.load(calib=None, overrides={"block_set": "mixed", "perception": {"closer_supply_views": closer}})
     ex = Executor(cfg, RobotBackend(), log=lambda m: None)
     centre = np.array(cfg["workspace"]["supply"]["center"])
     views = []
@@ -34,7 +38,8 @@ def scan(wide, close, expected_views):
 
     ex.look = look
     dets = ex.scan(need=0, check_build=False)
-    assert views == ["scan supply"] + ["identify supply block"] * expected_views, views
+    tiles = ["scan supply closer 1/2", "scan supply closer 2/2"] if closer else []
+    assert views == ["scan supply"] + tiles + ["identify supply block"] * expected_views, views
     # Unconfirmed volumes still constrain the collision checker, but are never grasp candidates.
     assert len(ex.world.block_T) == len(dets) + len(ex._unidentified)
     assert len(ex.supply) == len(dets) and {s.idx for s in ex.supply}.isdisjoint(ex._unidentified)
@@ -43,7 +48,7 @@ def scan(wide, close, expected_views):
 
 def lab_inventory(mode):
     """Four thin uprights, two thick beams and a flat thin supply part for the bridge cap."""
-    cfg = Config.load(calib=None, overrides={"block_set": "mixed", "workspace": {"supply": {
+    cfg = Config.load(calib=None, overrides={**SCRIPTED, "workspace": {"supply": {
         "size": [0.26, 0.30], "yaw_deg": 17}}})
     ex = Executor(cfg, RobotBackend(), log=lambda _: None)
     base = np.array(cfg["workspace"]["supply"]["center"])
@@ -138,7 +143,7 @@ def lab_inventory(mode):
 
 
 def local_floor():
-    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    cfg = Config.load(calib=None, overrides=SCRIPTED)
     plane = pc.Plane.level(cfg.table_z)
     base = np.array([0.5, 0.0])
     roi = base + np.array([[-.14, -.09], [.14, -.09], [.14, .09], [-.14, .09]])
@@ -177,7 +182,7 @@ def local_floor():
 
 
 def pregrasp_tracking():
-    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    cfg = Config.load(calib=None, overrides=SCRIPTED)
     base = np.array(cfg["workspace"]["supply"]["center"])
     plane = pc.Plane.level(cfg.table_z)
     for observations, yaws, expected in [([[0.002]], [0], True), ([[0.020], [0.019]], [0, 0], True),
@@ -236,7 +241,7 @@ def pregrasp_tracking():
 
 def damaged_prints(palette, mode="printed"):
     """Six thin prints, four complete depth faces, two eroded tops in one sector, two thick neighbours."""
-    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    cfg = Config.load(calib=None, overrides=SCRIPTED)
     ex = Executor(cfg, RobotBackend(), log=lambda _: None)
     centre = np.array(cfg["workspace"]["supply"]["center"])
     plane = pc.Plane.level(cfg.table_z)
@@ -315,7 +320,7 @@ def damaged_prints(palette, mode="printed"):
 
 
 def sparse_upright_overview():
-    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    cfg = Config.load(calib=None, overrides=SCRIPTED)
     centre = np.array(cfg["workspace"]["supply"]["center"])
     plane = pc.Plane.level(cfg.table_z)
     camera = g.make_T(np.diag([1, -1, -1]), [*centre, cfg.table_z + .36])
@@ -346,7 +351,7 @@ def sparse_upright_overview():
 
 def skewed_stock_edges():
     """Stereo loses the edges towards one mismatched depth stripe on the measured PLA stock."""
-    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    cfg = Config.load(calib=None, overrides=SCRIPTED)
     centre = np.array(cfg["workspace"]["supply"]["center"])
     plane = pc.Plane.level(cfg.table_z)
     sites = centre + [[-.045, -.038], [.038, -.035], [-.04, .045], [.043, .039]]
@@ -389,7 +394,7 @@ def skewed_stock_edges():
 
 def uncertain_flat_stock():
     """The upper tail of a noisy 15 mm return cannot by itself prove a 20 mm material."""
-    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    cfg = Config.load(calib=None, overrides=SCRIPTED)
     centre = np.array(cfg["workspace"]["supply"]["center"])
     table = pc.Plane.level(cfg.table_z)
     camera = g.make_T(np.diag([1, -1, -1]), [*centre, cfg.table_z + .36])
@@ -419,7 +424,7 @@ def uncertain_flat_stock():
 
 
 def tilted_colour_outlines():
-    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    cfg = Config.load(calib=None, overrides=SCRIPTED)
     centre = np.array([.50, 0])
     normal = np.array([.045, -.030, 1.0])
     normal /= np.linalg.norm(normal)
@@ -463,7 +468,7 @@ def blocked_pick_with_sufficient_stock():
     from domino.backends.sim import SimRobot
     from domino.planner import PlanError
 
-    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    cfg = Config.load(calib=None, overrides=SCRIPTED)
     base = np.array(cfg["workspace"]["supply"]["center"])
     hidden = base + [-.085, .075]
     kinds = ["thick", "thin", "thin", "thick"]
@@ -534,7 +539,7 @@ def rendered_stereo_prints():
     from domino import assembly, generator, simsetup
     from domino.backends.sim import SimRobot
 
-    cfg = Config.load(calib=None, overrides={"block_set": "mixed"})
+    cfg = Config.load(calib=None, overrides=SCRIPTED)
     sites = np.array(cfg["workspace"]["supply"]["center"]) + np.array(
         [[-.05, -.04], [-.12, -.05], [-.13, .055], [-.05, .115], [.035, .025], [.102, .11], [.07, -.095], [-.11, -.12]])
     kinds = ["thin"] * 6 + ["thick"] * 2
@@ -621,6 +626,15 @@ if __name__ == "__main__":
     xs = (-0.09, -0.03, 0.03, 0.09)
     assert len(scan([(x, 0.015) for x in xs], [(x, 0.010) for x in xs], 3)) == 3
     print("OK: clean overview, resolved material, persistent ambiguity, neighbour association and three-view budget")
+    # Two closer views replace a misleading overview. A block in their overlap is counted once.
+    found = scan(wide, actual, 0, closer=True)
+    assert [kind for _, kind in found] == ["thin", "thick"], found
+    assert np.allclose([x for x, _ in found], [0, 0.065], atol=0.002), found
+    overlap = [(0, 0.010), (0.065, 0.020), (-0.065, 0.010)]
+    found = scan([(x, 0.015) for x, _ in overlap], overlap, 0, closer=True)
+    assert [kind for _, kind in found] == ["thin", "thin", "thick"], found
+    assert np.allclose([x for x, _ in found], [-0.065, 0, 0.065], atol=0.002), found
+    print("OK: closer supply views identify stock the overview misreads, without duplicates")
     for palette in ("light", "dark", "hue", "no-contrast"):
         damaged_prints(palette)
     for mode in ("no-depth", "half-thick", "single-view", "sticker"):

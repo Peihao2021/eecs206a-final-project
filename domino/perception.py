@@ -522,14 +522,18 @@ def _flat_material(lab, table, T_base_cam, K, dets, rejected, footprints, shapes
     if len({kind for kind, _ in references}) < 2:
         return
 
-    def material(det):
-        colour = _top_colour(lab, table, T_base_cam, K, det, *footprints[(det.kind, "flat")], shrink=0.5)
+    def material(det, shape=None, single=False):
+        """The one stock this top looks like. ``single`` accepts one matching reference when every
+        reference of another stock is at least twice the distinct-colour distance away."""
+        colour = _top_colour(lab, table, T_base_cam, K, det, *footprints[shape or (det.kind, "flat")], shrink=0.5)
         if colour is None:
             return None
         distance = [(kind, float(_colour_distance(colour, ref))) for kind, ref in references]
         alike = [kind for kind, d in distance if d <= SAME_COLOUR]
         other = {kind for kind, d in distance if d <= DISTINCT_COLOUR} - set(alike)
-        if len(set(alike)) != 1 or len(alike) < 2 or other:
+        if len(set(alike)) != 1 or other:
+            return None
+        if len(alike) < 2 and not (single and all(d > 2 * DISTINCT_COLOUR for kind, d in distance if kind != alike[0])):
             return None
         return alike[0]
 
@@ -578,6 +582,33 @@ def _flat_material(lab, table, T_base_cam, K, dets, rejected, footprints, shapes
                                   g.block_pose_on(F, "flat", dims), kind, "depth+colour"))
             rejected.remove(entry)
             break
+    # A standing top that reads 11-15 mm wide fits neither jaw model with confidence, and a blind
+    # stereo band beside it can hide the drop that proves it is not half of a thick top. When it
+    # looks like the thin stock and unlike every thick top in this frame, it is the thin stock.
+    # Colour never makes a narrow top thick: that could be half of a thick top or a thin print
+    # in the thick colour. Those stay for a closer look.
+    thin = [kind for kind, o in shapes if o == "upright"]
+    thin = min(thin, key=lambda kind: footprints[(kind, "upright")][1]) if len(thin) > 1 else None
+    for entry in list(rejected) if thin else []:
+        if entry["why"] not in ("ambiguous", "unseen edge") or entry["orient"] != "upright":
+            continue
+        dims = shapes[(thin, "upright")]
+        long_e, short_e = footprints[(thin, "upright")]
+        le, se = np.array(entry["size_mm"]) / 1000
+        xy = np.array([entry["x"], entry["y"]])
+        if (not (0.75 * long_e <= le <= long_e + 0.006 and se <= 0.015)
+                or abs(entry["height"] - g.block_height("upright", dims)) > 0.015
+                or any(np.linalg.norm(d.xy - xy) < 0.015 for d in dets)):
+            continue
+        probe = Detection("upright", xy, entry["yaw"], entry["height"], (le, se), 0.0, np.eye(4), thin)
+        if material(probe, (thin, "upright"), single=True) != thin:
+            continue
+        F = table.frame(xy, entry["yaw"])
+        F[:3, 3] += table.n * floor_at(xy)
+        score = float(np.clip(1.0 - abs(le - long_e) / long_e - abs(se - short_e) / short_e, 0, 1))
+        dets.append(Detection("upright", xy, entry["yaw"], entry["height"], (le, se), score,
+                              g.block_pose_on(F, "upright", dims), thin, "depth+colour"))
+        rejected.remove(entry)
 
 
 def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | None = None,

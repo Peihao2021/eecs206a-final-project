@@ -943,6 +943,10 @@ class Executor:
         self.supply_overlay = dbg
         self.bk.show_debug(dbg, 2.5)
         self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
+        if table is not None:
+            closer = self._closer_supply_views(sup, long_axis)
+            if closer is not None:
+                dets, info = closer
         for wmsg in info["warnings"]:
             self.log("perception warning: " + wmsg)
         if table is None:
@@ -1003,6 +1007,80 @@ class Executor:
             self.emit(type="detect", image=dbg, detections=[], warnings=[])
             self._build_view = (frame, Tbc, junk)        # run() decides what the blocks seen there are
         return dets
+
+    def _supply_tiles(self, sup, long_axis):
+        """Two closer views that together show every supply top whole, as (height, centres).
+
+        The overview must see the whole rectangle from ~48 cm, where stereo reads PLA tops several
+        mm low and narrow tops several mm wide: thick tops then pass as thin, or fit nothing. At the
+        close-up height (~33 cm) the same tops measure within ~1 mm. Two views split across the
+        short side overlap by more than a domino's diagonal, so each block is whole in one of them."""
+        if not self.cfg["perception"].get("closer_supply_views", True):
+            return None
+        cam = self.cfg["camera"]
+        tallest = max(self.cfg.block_spec(k)["L"] for k in self.cfg.block_kinds)
+        long_s, short_s = sorted(np.array(sup["size"], float))[::-1]
+        d = max(self.cfg["perception"]["refine_height"] - tallest, (long_s + 0.020) * cam["fx"] / cam["width"])
+        across = d * cam["height"] / cam["fy"]          # image extent across the region, at upright tops
+        overlap = 2 * across - (short_s + 0.020)
+        height = d + tallest
+        if overlap < 0.060 or height > self.cfg.supply_observe_height - 0.05:
+            return None
+        offset = (short_s + 0.020 - across) / 2
+        side = np.array([-np.sin(long_axis), np.cos(long_axis)])
+        centre = np.asarray(sup["center"], float)
+        return height, [centre - offset * side, centre + offset * side]
+
+    def _closer_supply_views(self, sup, long_axis):
+        """Detect the supply in two closer views; agreeing duplicates merge, disagreeing ones are re-observed."""
+        tiles = self._supply_tiles(sup, long_axis)
+        if tiles is None:
+            return None
+        height, centres = tiles
+        views = []
+        for i, c in enumerate(centres):
+            try:
+                frame, Tbc = self.look(c, height, long_axis, f"scan supply closer {i + 1}/{len(centres)}")
+            except (TaskError, P.PlanError) as e:
+                self.log(f"  closer supply view {i + 1} unavailable ({e}); keeping the overview")
+                return None
+            dets, dbg, table, info = pc.detect_blocks(frame, Tbc, self.cfg, roi=self.cfg.supply_polygon(), stock_overview=True)
+            if table is None:
+                self.log(f"  closer supply view {i + 1} found no table; keeping the overview")
+                return None
+            pc.draw_polygon(dbg, self.cfg.supply_polygon(), table.z_at(sup["center"]), Tbc, frame.K, (90, 160, 255), 1, "supply")
+            self.bk.show_debug(dbg, 1.5)
+            self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
+            views.append((c, dets, info, dbg))
+        found = [(d, c) for c, dets, _, _ in views for d in dets]
+        accepted, rejected, used = [], [], set()
+        for k, (d, _) in enumerate(found):
+            if k in used:
+                continue
+            group = [(j, e, c) for j, (e, c) in enumerate(found) if j not in used and np.linalg.norm(e.xy - d.xy) < 0.020]
+            used.update(j for j, _, _ in group)
+            types = sorted({(e.kind, e.orient) for _, e, _ in group})
+            if len(types) == 1:
+                # The same block in both views: keep the measurement nearer its image centre.
+                accepted.append(min(group, key=lambda t: np.linalg.norm(t[1].xy - t[2]))[1])
+            else:
+                rejected.append({"orient": d.orient, "x": float(d.xy[0]), "y": float(d.xy[1]), "yaw": float(d.yaw),
+                                 "height": float(d.height), "size_mm": np.round(np.array(d.size) * 1000, 1).tolist(),
+                                 "why": "views disagree", "reobserve": True,
+                                 "candidates": [{"kind": kind, "orient": orient} for kind, orient in types]})
+        for _, _, info, _ in views:
+            for r in info["rejected"]:
+                xy = np.array([r["x"], r["y"]])
+                if any(np.linalg.norm(a.xy - xy) < 0.020 for a in accepted):
+                    continue                      # the other view saw this top whole
+                if any(np.linalg.norm(np.array([q["x"], q["y"]]) - xy) < 0.020 for q in rejected):
+                    continue
+                rejected.append(r)
+        warnings = list(dict.fromkeys(w for _, _, info, _ in views for w in info["warnings"]))
+        self.supply_overlay = np.hstack([dbg for _, _, _, dbg in views])
+        self.log(f"  closer supply views ({height * 100:.0f} cm): {len(accepted)} blocks, "
+                 f"{len(rejected)} region(s) left for a closer look")
+        return accepted, {"warnings": warnings, "rejected": rejected}
 
     def _preflight_marker(self, frame, Tbc, objects_seen):
         """Establish emptiness by depth, and protect an occupied plate during a marker-only camera move."""
