@@ -2431,6 +2431,12 @@ class Executor:
             # Only d.height can corroborate a table block's actual height.
             lo, hi = boxes[idx]
             stock_dz_mm = d.height * 1000 - (hi[2] - lo[2])
+            if orient == step.orient and "offset_mm" in r:
+                # detect_blocks removes a 5 mm skirt around every taller detection, so a lower
+                # block that touches one loses that end and its centre reads about 3 mm off. The
+                # outline at the expected height is complete: take the horizontal position from it.
+                offset = self.T_base_build[:3, :3] @ (np.r_[r["offset_mm"], 0.0] / 1000)
+                measured[:2, 3] = step.T_target[:2, 3] + offset[:2]
         elif "offset_mm" in r:
             measured = step.T_target.copy()
             Rbb = self.T_base_build[:3, :3]
