@@ -63,6 +63,10 @@ class NoPickPlan(TaskError):
     """No pick-and-place could be planned. No grasp or release was attempted."""
 
 
+class PlanBudget(NoPickPlan):
+    """The search for a plan ran too long without the robot moving."""
+
+
 def _route_summary(examples: dict[str, str], fallback: str) -> str:
     """Each named strategy or leg contributes one representative rejection."""
     return " | ".join(f"{route}: {reason}" for route, reason in examples.items()) or fallback
@@ -221,6 +225,7 @@ class Executor:
         self.opening = self.open_w                 # believed finger gap (for collision checks)
         self.robot_time = 0.0
         self._manipulated_this_attempt = False
+        self._plan_t0: float | None = None         # first plan candidate since the robot last moved
         self._label = ""
         self.set_speed(self.mo["speed"])
         self.world.set_seed(self._home_seed())
@@ -399,6 +404,16 @@ class Executor:
         self._execute_timed(tr)
         self.robot_time += tr.duration
 
+    def _plan_tick(self):
+        """Between plan candidates: honour Stop, and give up a search that keeps the arm standing still."""
+        self.bk.check_stop()
+        budget = self.mo.get("plan_budget_s", 60.0)
+        now = time.monotonic()
+        if self._plan_t0 is None:
+            self._plan_t0 = now
+        elif budget and now - self._plan_t0 > budget:
+            raise PlanBudget(f"no plan found within {budget:.0f} s of planning without robot motion")
+
     def _execute_timed(self, traj, force=None):
         started = time.monotonic()
         outcome = "interrupted"
@@ -411,6 +426,7 @@ class Executor:
             outcome = "contact" if hit is not None else "finished"
             return hit
         finally:
+            self._plan_t0 = None
             if self.bk.name == "real":
                 self.emit(type="trajectory_time", label=traj.label, guarded=force is not None,
                           outcome=outcome, planned_s=traj.duration, wall_s=time.monotonic() - started)
@@ -1789,6 +1805,7 @@ class Executor:
                         options = self._turn_options(sb, opts, q0)
                     options = iter(options)
                     for option in options:
+                        self._plan_tick()
                         gr, T_place, fc = option
                         if self.refine_on and not sb.refined:
                             # Only pre-screen the pick. The complete collision-checked cycle needs the fresh pose.
@@ -2158,6 +2175,7 @@ class Executor:
     def _stage(self, step: A.Step, source: str = "upright",
                stage_orient: str = "upright") -> tuple[SupplyBlock, np.ndarray | None]:
         """Set a block onto a known, empty patch in a pose permitting the next pick or knock-down."""
+        self._plan_tick()
         sources = [b for b in self.supply if not b.used and b.orient == source and b.kind == step.kind]
         if not sources:
             raise NoPickPlan(f"no {source} {step.kind} block left to stage")
@@ -2209,6 +2227,7 @@ class Executor:
                     if not G.pick_ok(sb.T, gr):
                         continue
                     for T_place in G.place_poses(T_stage, gr):
+                        self._plan_tick()
                         Tp = T_place.copy()
                         Tp[2, 3] += self.mo["place_drop"]
                         snap = self._snapshot()
@@ -2304,6 +2323,7 @@ class Executor:
         moved_stock = False
         missed = set()
         for attempt in range(4):
+            self._plan_tick()
             sb, d, planned = None, None, None
             if mode in ("auto", "inplace"):
                 cands = [s for s in self.supply if not s.used and s.orient == "upright" and s.kind == step.kind
@@ -2311,6 +2331,7 @@ class Executor:
                 cands.sort(key=lambda s: (s.failed, self._keep(s), -self._isolation(s)))
                 mid = np.array(self.cfg["workspace"]["supply"]["center"])
                 for c in cands:
+                    self._plan_tick()
                     try:
                         heading, trial = self._plan_supply_knock(step, c, mid)
                         if self.refine_on and not c.refined:
@@ -3019,6 +3040,7 @@ class Executor:
         for _, source, staged_move in sorted(choices):
             route = f"{'stage' if staged_move else 'direct'} {source} to {step.orient}"
             try:
+                self._plan_tick()
                 if not staged_move:
                     try:
                         return self.do_pick_place(step, source, f"{source} to {step.orient}")
@@ -3222,6 +3244,7 @@ class Executor:
                     active_step = (k, step, attempt)
                     final = attempt == tries - 1
                     self._manipulated_this_attempt = False
+                    self._plan_t0 = None
                     try:
                         if self.supply_dirty:
                             self.refresh_supply(steps[k:])
