@@ -126,6 +126,29 @@ def _top_valley(pts: np.ndarray, z: np.ndarray, c: np.ndarray, yaw: float, lengt
     return float(min(np.nanmax(level[1:5]), np.nanmax(level[7:11])) - np.nanmin(level[3:9]))
 
 
+def _colour_slot(grey, table, T_base_cam, K, c, yaw, length, width, top_height) -> float:
+    """Fraction by which the middle of a top is darker than both of its ends in the RGB image.
+
+    The slot between two standing blocks is a dark stripe across the whole top even where depth
+    smears over it; a single top is evenly lit.
+    """
+    if grey is None:
+        return 0.0
+    ax = np.array([np.cos(yaw), np.sin(yaw)])
+    ay = np.array([-ax[1], ax[0]])
+    a, b = np.meshgrid((np.arange(24) + 0.5) / 24 - 0.5, np.linspace(-0.3, 0.3, 5), indexing="ij")
+    xy = c + (a * length).reshape(-1, 1) * ax + (b * width).reshape(-1, 1) * ay
+    z = -(xy @ table.n[:2] + table.d) / table.n[2]
+    world = np.column_stack([xy, z]) + table.n * top_height
+    u, v = np.round(project(world, T_base_cam, K)).astype(int).T
+    h, w = grey.shape
+    if u.min() < 0 or v.min() < 0 or u.max() >= w or v.max() >= h:
+        return 0.0
+    level = np.median(grey[v, u].reshape(24, 5), axis=1)
+    ends = min(level[2:10].max(), level[14:22].max())
+    return float((ends - level[6:18].min()) / max(ends, 1.0))
+
+
 def _pca_rect(pts: np.ndarray) -> tuple[np.ndarray, float, float, float]:
     """(centre, yaw, long, short) of the oriented rectangle around 2D points (robust to stray cells)."""
     c = pts.mean(0)
@@ -720,6 +743,8 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
             groups.append([o])
     # Ambiguous widths can be compared to the appearance of measured tops from this view.
     lab_img = _lab_image(frame.color) if frame.color.shape[:2] == frame.depth.shape else None
+    grey_img = (cv2.cvtColor(frame.color, cv2.COLOR_RGB2GRAY).astype(np.float32)
+                if frame.color.ndim == 3 and frame.color.shape[:2] == frame.depth.shape else None)
     by_colour: list[tuple[dict, list[Detection]]] = []
     for gi, grp in enumerate(groups):
         low, high = heights[grp[-1]] - tols[grp[-1]], heights[grp[0]] + tols[grp[0]]
@@ -764,9 +789,13 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                     area = core_stats[best, cv2.CC_STAT_AREA]
             pts = np.column_stack([xx[comp], yy[comp]]).astype(np.float64) * cell + [x0 + cell / 2, y0 + cell / 2]
             c0, yaw0, le, se = _pca_rect(pts)
-            if uniform and top_count == 1 and _top_valley(pts, hmap[comp], c0, yaw0, le) >= 0.003:
-                # Lab tops of single blocks dip at most ~2 mm; two thin posts 10 mm apart read as
-                # one 30 x 25 mm top (a thick one with stereo bleed) with a 4-6 mm valley between them.
+            if uniform and top_count == 1 and (
+                    _top_valley(pts, hmap[comp], c0, yaw0, le) >= 0.003
+                    or _colour_slot(grey_img, table, T_base_cam, frame.K, c0, yaw0, le, se,
+                                    float(np.median(hmap[comp] + local_floor[comp]))) >= 0.6):
+                # Two thin posts 10 mm apart read as one 30 x 25 mm top (a thick one with stereo bleed).
+                # The slot between them dips 4-6 mm in depth or shows as a dark stripe (middle 76-83 %
+                # darker than both ends). Single tops in the lab bundles: at most 2.1 mm and 42 %.
                 top_count = 2
             side = cv2.pointPolygonTest(roi_cv, (float(c0[0]), float(c0[1])), True)     # > 0 inside [m]
             if side < 0:
