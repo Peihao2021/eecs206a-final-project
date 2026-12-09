@@ -2953,6 +2953,8 @@ class Executor:
             viewed = "two" if len(views) == 2 else str(len(views))
             raise UncertainPlacement(f"cannot localise block #{step.block} safely after {viewed} depth views; kept in place")
         measured = chosen["pose"]
+        if measured is not None and step.supports and state in ("ok", "shifted"):
+            measured = self._seated_on_supports(step, measured, sb.kind)
         if state == "ok":
             if measured is not None:
                 self.world.set_block(sb.idx, measured)
@@ -3220,12 +3222,34 @@ class Executor:
             sb = SupplyBlock(slot, step.orient, step.T_target.copy(), kind=step.kind)
             self.supply.append(sb)
         sb.used, sb.orient, sb.refined = True, step.orient, True
-        sb.T = step.T_target.copy()
         sb.support_slots = tuple(self.slot_of[k] for k in step.supports if k in self.slot_of)
         self.slot_of[step.block] = sb.idx
+        sb.T = self._seated_on_supports(step, step.T_target, sb.kind)
         self.shift[step.block] = np.zeros(3)
         self.world.set_block(sb.idx, sb.T, kind=sb.kind)
         return True
+
+    def _seated_on_supports(self, step, T, kind):
+        """A measured pose for a block resting on other blocks, set down on the top of its supports.
+
+        The height is known once the supports are placed; the camera only adds its own bias (correctly
+        placed blocks read 1-2 mm low, views of one block spread 1.3 mm). Copying that reading would put
+        the block inside its support, and a later re-pick of it could not even start its lift. Only the
+        horizontal offset and the heading are taken from the measurement. A top that stands clearly
+        high is judged before this, as the "height" state."""
+        T = np.array(T, float)
+        tops = []
+        for k in step.supports:
+            i = self.slot_of.get(k)
+            Ts = self.world.block_T.get(i) if i is not None else None
+            if Ts is None:
+                continue
+            half = self.cfg.dims_for(self.world.block_kinds[i]) / 2
+            tops.append(Ts[2, 3] + (np.abs(Ts[:3, :3]) @ half)[2])
+        if tops:
+            bottom = T[2, 3] - (np.abs(T[:3, :3]) @ (self.cfg.dims_for(kind) / 2))[2]
+            T[2, 3] += max(tops) - bottom
+        return T
 
     def _check_existing_layers(self, structure, boxes, supports, targets, res, frame, Tbc):
         """An unbuilt crown must not hide an occupied beam in the resume depth comparison."""
