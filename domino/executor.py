@@ -43,6 +43,14 @@ class BoundedPlacement(UncertainPlacement):
     """An observed occupied volume can remain in the plan while independent steps continue."""
 
 
+class FallenPost(BoundedPlacement):
+    """A post fell over and the permitted routes cannot put an upright block at its target."""
+
+    def __init__(self, msg, block=None):
+        super().__init__(msg)
+        self.block = block       # the fallen SupplyBlock, if known
+
+
 class GraspError(TaskError):
     """The gripper reports that there is nothing between its fingers."""
 
@@ -241,6 +249,8 @@ class Executor:
         self.opening = self.open_w                 # believed finger gap (for collision checks)
         self.robot_time = 0.0
         self._manipulated_this_attempt = False
+        self._fallen_post = None                   # the post of the current step that fell over (SupplyBlock)
+        self._stand_failed: set[int] = set()       # fallen posts that could not be turned upright this step
         self._plan_t0: float | None = None         # first plan candidate since the robot last moved
         self._label = ""
         self.set_speed(self.mo["speed"])
@@ -3140,14 +3150,82 @@ class Executor:
                 continue                 # this step can use it where it is
             if fallen_post:
                 top_down_repair = True
+                self._fallen_post = sb
                 if not self._evict(sb, observed_only=True):
                     sb.used = True   # retain the measured obstacle for later steps
-                    raise BoundedPlacement(f"could not clear fallen {sb.kind} block from above to a depth-checked "
-                                           "patch; leaving it in place")
+                    raise FallenPost(f"could not clear fallen {sb.kind} block from above to a depth-checked "
+                                     "patch; leaving it in place", sb)
             elif not self._evict(sb):
                 raise TaskError(f"a block lies {sb.orient} in the build area and the arm cannot move it away - "
                                 f"take it out by hand and press Execute again (the build continues where it stopped)")
         return top_down_repair
+
+    def _stand_up_fallen(self, step: A.Step, fallen_slot: int | None = None) -> bool:
+        """A post of this step lies where it fell (seen lying by the placement check in two agreeing views, or by
+        the scan of a resumed run). With the `turn` route permitted, pick it as it lies and turn it upright in the
+        hand onto its target. False when the routes do not permit it or no such cycle can be planned."""
+        if step.orient != "upright" or "turn" not in self._routes():
+            return False
+        poly = self.cfg.build_polygon(0.03)
+        lying = [s for s in self.supply if not s.used and s.kind == step.kind and s.orient in ("side", "flat")
+                 and s.idx not in self._stand_failed and (s.idx == fallen_slot or _inside(poly, s.T[:2, 3]))]
+        lying.sort(key=lambda s: s.idx != fallen_slot)
+        for sb in lying:
+            self._fallen_post = sb
+            self.log(f"  standing the fallen {sb.kind} block #{step.block} back up: "
+                     f"picking it {POSE_TEXT[sb.orient]} and turning it upright in the hand")
+            try:
+                self.do_pick_place(step, sb.orient, "standing a fallen block back up", source_slot=sb.idx)
+                return True
+            except NoPickPlan as e:
+                self._stand_failed.add(sb.idx)
+                self.log(f"  cannot turn the fallen block upright in the hand ({e}); "
+                         "clearing it away and using an upright spare instead")
+        return False
+
+    def _operator_stands_up(self, step: A.Step, error: FallenPost) -> bool:
+        """No permitted route puts an upright block back at a fallen post's target: ask the person at the robot.
+        True when they stood it upright at its target by hand; the placement check then looks at it as usual."""
+        if self.ask is None or not self.mo.get("ask_operator", True):
+            return False
+        sb = error.block
+        self.log(f"  block #{step.block} fell over and cannot be stood back up with the permitted pick routes "
+                 f"({', '.join(self._routes())}): {error} - waiting for the operator")
+        self.emit(type="phase", phase=f"waiting for the operator: block #{step.block} fell over")
+        where = ""
+        if sb is not None and sb.T is not None:
+            where = f" It now lies {POSE_TEXT.get(sb.orient, sb.orient)} at ({sb.T[0, 3]:.3f}, {sb.T[1, 3]:.3f}) m."
+        choice = self.ask({
+            "title": f"Block #{step.block} fell over",
+            "text": (f"Block #{step.block} ({step.kind}, standing) fell over after release and the robot cannot "
+                     f"stand it back up with the permitted pick routes ({', '.join(self._routes())}); there is no "
+                     f"usable standing {step.kind} spare either.{where} Keep clear of the arm: it holds still until "
+                     "you answer. You can stand the block upright at its place by hand (square to the others) and "
+                     "continue - the wrist camera then checks it as usual."),
+            "options": [{"value": "continue", "label": "I stood it upright at its place - continue"},
+                        {"value": "skip", "label": "Leave it and build only what does not depend on it"},
+                        {"value": "stop", "label": "Stop the build"}]})
+        if choice == "skip":
+            self.log(f"  operator: leave block #{step.block} and continue with independent steps")
+            return False
+        if choice != "continue":
+            self.bk.check_stop()
+            self.log(f"  operator: stop at block #{step.block}")
+            raise UncertainPlacement(f"stopped by the operator: block #{step.block} fell over") from error
+        self.log(f"  operator: block #{step.block} stood back up by hand - checking it")
+        if sb is None or sb not in self.supply:
+            slot = self._free_slot()
+            if slot is None:
+                raise UncertainPlacement(f"no planning slot left for block #{step.block}") from error
+            sb = SupplyBlock(slot, step.orient, step.T_target.copy(), kind=step.kind)
+            self.supply.append(sb)
+        sb.used, sb.orient, sb.refined = True, step.orient, True
+        sb.T = step.T_target.copy()
+        sb.support_slots = tuple(self.slot_of[k] for k in step.supports if k in self.slot_of)
+        self.slot_of[step.block] = sb.idx
+        self.shift[step.block] = np.zeros(3)
+        self.world.set_block(sb.idx, sb.T, kind=sb.kind)
+        return True
 
     def _check_existing_layers(self, structure, boxes, supports, targets, res, frame, Tbc):
         """An unbuilt crown must not hide an occupied beam in the resume depth comparison."""
@@ -3575,6 +3653,8 @@ class Executor:
                 fallen_slot = None
                 top_down_repair = False
                 searched_for_route = False
+                self._fallen_post = None
+                self._stand_failed = set()
                 for attempt in range(tries):
                     active_step = (k, step, attempt)
                     final = attempt == tries - 1
@@ -3584,23 +3664,33 @@ class Executor:
                         if self.supply_dirty:
                             self.refresh_supply(steps[k:])
                         if step.block not in self.slot_of:   # a failed camera move can leave a real block in the slot
-                            if self._clear_build(step, fallen_slot):
-                                top_down_repair = True
-                            fallen_slot = None
-                            if repair_slot is not None:
-                                self.do_pick_place(step, step.orient, "correcting a shifted block", source_slot=repair_slot)
-                            elif top_down_repair:
-                                try:
-                                    self.do_pick_place(step, "upright", "top-down replacement after a fall")
-                                except NoPickPlan as e:
-                                    if searched_for_route or final:
-                                        raise BoundedPlacement(f"no verified top-down replacement for upright "
-                                                               f"block #{step.block}: {e}") from e
-                                    self._recover(steps[k:], blocked_pose=(step.kind, "upright"))
-                                    searched_for_route = True
-                                    continue
-                            else:
-                                self._do_step(step)
+                            try:
+                                if repair_slot is None and self._stand_up_fallen(step, fallen_slot):
+                                    fallen_slot = None   # the fallen post itself, turned upright in the hand
+                                else:
+                                    if self._clear_build(step, fallen_slot):
+                                        top_down_repair = True
+                                    fallen_slot = None
+                                    if repair_slot is not None:
+                                        self.do_pick_place(step, step.orient, "correcting a shifted block",
+                                                           source_slot=repair_slot)
+                                    elif top_down_repair:
+                                        try:
+                                            self.do_pick_place(step, "upright", "top-down replacement after a fall")
+                                        except NoPickPlan as e:
+                                            if searched_for_route or final:
+                                                msg = f"no verified top-down replacement for upright block #{step.block}: {e}"
+                                                if self._fallen_post is not None:
+                                                    raise FallenPost(msg, self._fallen_post) from e
+                                                raise BoundedPlacement(msg) from e
+                                            self._recover(steps[k:], blocked_pose=(step.kind, "upright"))
+                                            searched_for_route = True
+                                            continue
+                                    else:
+                                        self._do_step(step)
+                            except FallenPost as e:
+                                if not self._operator_stands_up(step, e):
+                                    raise
                         slot = self.slot_of[step.block]
                         verify_release = self.verify_each or self.cfg["workspace"].get("corner_marker")
                         occupied = done + [i for i in unavailable if i in self.slot_of] + [step.block]

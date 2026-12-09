@@ -55,15 +55,28 @@ camera:
   # correct side during first-time hand-eye; a saved calibration or local mount wins.
   mount_priors:
     baymax: {xyz: [-0.028, 0.134, 0.021], rpy: [-0.0031, -0.0069, -0.0072]}
-  # Flange-to-outside reach estimated on Baymax. Width, thickness and tip extension
-  # bound the printed support; replace with measured dimensions for a different mount.
+  # Printed Baymax mount (photos of Dec 9): a thin (~7 mm) plate clamped on the collar between wrist 3 and
+  # the Hand-E runs sideways in the flange plane, bowing sideways in plan view, to a box that wraps the camera
+  # and hangs ~30 mm toward the tool. outer_radius is measured; the other sizes are generous photo estimates.
+  #   outer_radius   flange axis -> outermost edge of the holder (measured ~0.150, +20 mm margin)
+  #   width          plate envelope across (covers the curved bow, real plate is narrower)
+  #   thickness      plate envelope along flange z, centred on plate_z (flange z of the plate mid-plane)
+  #   holder_*       holder box: radial depth, width across, flange z of its lower face; it always encloses
+  #                  the camera housing (plus lens_to_center_allowance along optical x)
+  #   clearance      kept from robot links (wrist 1/2, forearm, fingers): the real plate hit wrist 1
+  #   scene_clearance  kept from the table and blocks
+  # The loose USB cable is not modelled.
   bracket:
-    outer_radius: 0.150
-    overhang: 0.015
-    width: 0.050
+    outer_radius: 0.170                # measured ~0.150 + 0.020 margin
+    width: 0.070
     thickness: 0.020
+    plate_z: 0.004
+    holder_depth: 0.055
+    holder_width: 0.055
+    holder_bottom: 0.035
     lens_to_center_allowance: 0.030    # unknown housing / rail midpoint along optical x
-    clearance: 0.010
+    clearance: 0.025
+    scene_clearance: 0.015
   depth_min: 0.12
   depth_max: 1.20
 

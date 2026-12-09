@@ -14,10 +14,12 @@ from domino.config import Config
 from domino.executor import Executor
 
 
-def exercise(name, design, cfg, poses, kinds, prepare=None):
+def exercise(name, design, cfg, poses, kinds, prepare=None, routes=None):
     sim = SimRobot(cfg, poses, block_kinds=kinds)
     try:
         ex = Executor(cfg, sim, log=print if "-v" in sys.argv else lambda _: None, verify=True)
+        if routes is not None:
+            ex.mo = dict(ex.mo, routes=list(routes))
         if prepare:
             prepare(sim, ex)
         labels = []
@@ -41,19 +43,39 @@ def exercise(name, design, cfg, poses, kinds, prepare=None):
 
 
 def test_fallen_thin_post(cfg):
+    """Real-page routes: Direct + knock clears a fallen post from above and uses a standing spare (the operator is
+    asked when there is none); with `turn` permitted the fallen post itself is picked lying and stood back up."""
     design = structure.make([("upright", 90, 0, 0)], cfg, kinds=["thin"])
     target = assembly.target_poses(design, cfg)[0]
     fallen = geometry.block_pose("flat", 0.35, target[:2, 3] + [.017, .012],
                                  cfg.table_z, cfg.dims_for("thin"))
     stock = simsetup.random_supply(cfg, 2, 7, kinds=["thin", "thin"])
+    no_turn, turn = ("same", "knock"), ("same", "turn", "knock")
 
-    for resume, spare in ((False, True), (True, True), (True, False)):
+    # (resume, spare, routes, operator answer)
+    cases = [(False, True, no_turn, None), (True, True, no_turn, None), (True, False, no_turn, None),
+             (False, False, no_turn, "skip"), (False, False, no_turn, "continue"),
+             (False, False, turn, None), (True, False, turn, None)]
+    for resume, spare, routes, answer in cases:
         poses = [fallen if resume else stock[0]] + ([stock[1]] if spare else [])
         repair_closes = []
+        questions = []
 
         def observe(sim, ex):
             toggle, move = sim.set_gripper, sim.execute
             fallen_seen = resume
+
+            if answer is not None:
+                def ask(question):
+                    questions.append(question)
+                    if answer == "continue":
+                        # The operator stands the fallen post upright at its target by hand.
+                        assert sim.n == 1
+                        sim.sc.set_block(sim.d, 0, target)
+                        sim.mj.mj_forward(sim.m, sim.d)
+                        sim.wait(.3)
+                    return answer
+                ex.ask = ask
 
             def grip(closed):
                 if closed and fallen_seen:
@@ -73,13 +95,26 @@ def test_fallen_thin_post(cfg):
 
             sim.set_gripper, sim.execute = grip, execute
 
-        report, errors = exercise(f"fallen thin post (resume={resume}, spare={spare})", design, cfg, poses,
-                                  ["thin"] * len(poses), observe)
-        assert report.ok == spare, report.error
+        report, errors = exercise(f"fallen thin post (resume={resume}, spare={spare}, routes={','.join(routes)}, "
+                                  f"operator={answer})", design, cfg, poses, ["thin"] * len(poses), observe, routes)
+        if resume and not spare and "turn" not in routes:
+            # Only a lying post and no route that stands it up: the run names the missing stock before moving.
+            assert not report.ok and "put down" in report.error and not repair_closes, (report.error, repair_closes)
+            continue
+        if "turn" in routes:
+            # One pinch of the lying post with a pitched wrist; it is turned upright onto its target.
+            assert report.ok, report.error
+            assert len(repair_closes) == 1, repair_closes
+            assert np.linalg.norm(repair_closes[0][:2, 3] - fallen[:2, 3]) < .03, repair_closes
+            assert repair_closes[0][2, 2] > -.99, repair_closes
+            assert errors[0]["ok"], errors
+            continue
+        assert report.ok == (spare or answer == "continue"), report.error
         assert len(repair_closes) == (2 if spare else 1), repair_closes
         assert np.linalg.norm(repair_closes[0][:2, 3] - fallen[:2, 3]) < .008
         assert all(tcp[2, 2] < -.99 for tcp in repair_closes), repair_closes
-        if spare:
+        assert len(questions) == (answer is not None), questions
+        if spare or answer == "continue":
             assert errors[0]["ok"]
         else:
             assert report.steps[0]["state"] == "unconfirmed", report.steps

@@ -30,7 +30,11 @@ class _Dist:
         self.table_gid = int(np.where(kind == S.K_TABLE)[0][0])
         self.robot_g = np.array([i for i in range(m.ngeom) if kind[i] in _ROBOT], int)
         self.robot_k = kind[self.robot_g]
-        self.camera_clearance = float(self.cfg["camera"]["bracket"]["clearance"])
+        bracket = self.cfg["camera"]["bracket"]
+        # camera_clearance: mount vs robot links; camera_scene_clearance: mount vs table / blocks / held block
+        self.camera_clearance = float(bracket["clearance"])
+        self.camera_scene_clearance = float(bracket.get("scene_clearance", bracket["clearance"]))
+        self.camera_dmax = max(self.camera_clearance, self.camera_scene_clearance)
         self.block_g = sc.block_gid.copy()
         self.rb = m.geom_rbound
         self.block_kinds = [self.cfg.default_kind] * sc.n_blocks
@@ -70,7 +74,7 @@ class _Dist:
         if kind == S.K_FINGER:
             return finger
         if kind == S.K_CAMERA:
-            return max(self.camera_clearance, body)
+            return max(self.camera_scene_clearance, body)
         return body
 
     def _resize_block(self, i: int, kind: str):
@@ -126,9 +130,28 @@ class PlanningWorld(_Dist):
                 pairs.append((g1, g2))
         self.self_pairs = np.array(pairs, int).reshape(-1, 2)
         camera_pair = (self.sc.geom_kind[self.self_pairs] == S.K_CAMERA).any(axis=1)
-        # The camera keeps its own bracket margin (it sits a fixed ~15 mm from wrist 2 by design).
+        # The camera mount keeps its own margin from the other links (the real plate hit wrist 1). A pair
+        # whose distance no joint motion changes (the plate root vs the wrist-2 capsule coaxial with the
+        # tool) is a fixed fit of the clamp, not an approach: it only has to stay apart.
+        fixed = self._fixed_pairs(camera_pair & (self.sc.geom_kind[self.self_pairs] == S.K_ARM).any(axis=1))
         self.self_clearances = np.where(camera_pair, max(0.002, self.camera_clearance),
                                         float(self.cfg["robot"].get("self_clearance", 0.002)))
+        self.self_clearances[fixed] = 0.002
+
+    def _fixed_pairs(self, mask) -> np.ndarray:
+        """Self pairs (among ``mask``) whose distance is the same in every arm posture."""
+        rng = np.random.default_rng(0)
+        lo, hi = self.sc.joint_lo, self.sc.joint_hi
+        D = []
+        for q in [self.seed] + [rng.uniform(np.maximum(lo, -np.pi), np.minimum(hi, np.pi)) for _ in range(6)]:
+            self.sc.set_arm(self.d, q)
+            self.mj.mj_kinematics(self.m, self.d)
+            D.append([self._dist(a, b, 0.5) if k else 0.0 for (a, b), k in zip(self.self_pairs, mask)])
+        self.sc.set_arm(self.d, self.seed)
+        self.mj.mj_kinematics(self.m, self.d)
+        D = np.array(D)
+        # mj_geomDistance on box/capsule pairs is only converged to a fraction of a millimetre
+        return mask & (D.max(axis=0) - D.min(axis=0) < 1.5e-3) & (D.min(axis=0) < 0.5)
 
     # ------------------------------------------------------------------ joint limits
     def set_seed(self, seed):
@@ -222,7 +245,7 @@ class PlanningWorld(_Dist):
         self.checks += 1
         X = d.geom_xpos
         rb = self.rb
-        dmax = max(clearance, finger_clearance, held_clearance, self.camera_clearance, 0.002) + 2e-4
+        dmax = max(clearance, finger_clearance, held_clearance, self.camera_dmax, 0.002) + 2e-4
         Xr = X[self.robot_g]
         rr = rb[self.robot_g]
         # --- robot vs table
@@ -270,10 +293,10 @@ class PlanningWorld(_Dist):
                 elif dist < held_clearance:
                     return f"held block hits block {i}"
             Dh = np.linalg.norm(Xr - xh, axis=1) - rr - rh
-            for a in np.nonzero(Dh < self.camera_clearance)[0]:
+            for a in np.nonzero(Dh < self.camera_scene_clearance)[0]:
                 if self.robot_k[a] == S.K_FINGER:
                     continue
-                limit = self.camera_clearance if self.robot_k[a] == S.K_CAMERA else -0.0005
+                limit = self.camera_scene_clearance if self.robot_k[a] == S.K_CAMERA else -0.0005
                 if Dh[a] < limit and self._dist(self.robot_g[a], gh, dmax) < limit:
                     return "held block hits the " + self._part(self.robot_g[a])
         # --- self collision
@@ -334,7 +357,7 @@ class GripperWorld(_Dist):
         sc.set_opening(d, opening)
         self.mj.mj_kinematics(self.m, d)
         X, rb = d.geom_xpos, self.rb
-        dmax = max(clearance, finger_clearance, table_clearance, self.camera_clearance) + 2e-4
+        dmax = max(clearance, finger_clearance, table_clearance, self.camera_dmax) + 2e-4
         for cam in self.camera_g:
             distances = np.linalg.norm(X[self.finger_g] - X[cam], axis=1) - rb[self.finger_g] - rb[cam]
             for finger in self.finger_g[distances < self.camera_clearance]:

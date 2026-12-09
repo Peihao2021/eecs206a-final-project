@@ -1111,7 +1111,9 @@ $('#realSpeed').addEventListener('input', () => { $('#realSpeedLbl').textContent
 $('#execBtn').addEventListener('click', async () => {
   if (!S.check || !S.check.ok) { toast('The structure is not buildable.', true); return; }
   if (!releaseTrimSaved()) return;
-  if (!window.confirm(`The real robot will start moving.\n\nPick routes: ${$('#realRoutes').selectedOptions[0].text}\n\n• leave correctly placed blocks on the build area for the wrist to check\n• nobody inside the workspace\n• one hand on the E-stop\n\nStart?`)) return;
+  const turning = $('#realRoutes').value.split(',').includes('turn')
+    ? '\n(turning tilts the wrist: the camera bracket comes closer to the table and the blocks)' : '';
+  if (!window.confirm(`The real robot will start moving.\n\nPick routes: ${$('#realRoutes').selectedOptions[0].text}${turning}\n\n• leave correctly placed blocks on the build area for the wrist to check\n• nobody inside the workspace\n• one hand on the E-stop\n\nStart?`)) return;
   const body = { structure: structure(), speed: +$('#realSpeed').value / 100, verify: $('#realVerify').checked, guard: $('#realGuard').checked, routes: $('#realRoutes').value };
   let job;
   try {
