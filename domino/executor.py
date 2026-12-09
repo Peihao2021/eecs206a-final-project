@@ -2866,7 +2866,8 @@ class Executor:
                 {k: model.get(k) for k in ("present", "kind", "offset_mm", "yaw_error_deg", "tilt_deg", "confident",
                                            "spread_mm", "spread_deg", "costs", "views")}, default=lambda o: o.tolist()
                 if hasattr(o, "tolist") else float(o)))})
-            if model["present"] and model["kind"] not in (None, step.kind) and model["confident"]:
+            # assess() names a stock type only with a clear cost margin over every other type.
+            if model["present"] and model["kind"] not in (None, step.kind):
                 if not self._operator_confirms(structure, step, "kind", views, model):
                     raise UncertainPlacement(f"block #{step.block} looks like a {model['kind']} block, not the planned "
                                              f"{step.kind} one; kept in place")
