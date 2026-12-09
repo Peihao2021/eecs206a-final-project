@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter
-from itertools import groupby, islice
+from itertools import count, groupby, islice
 from dataclasses import dataclass, field, replace
 from typing import Callable
 
@@ -94,6 +94,64 @@ def _route_summary(examples: dict[str, str], fallback: str) -> str:
     return " | ".join(f"{route}: {reason}" for route, reason in examples.items()) or fallback
 
 
+def _footprints_overlap(Ta: np.ndarray, da, Tb: np.ndarray, db, tol: float = 0.003) -> bool:
+    """Separating axes of two resting boxes, in the table plane, with ``tol`` of noise allowed."""
+    axes = np.vstack((Ta[:2, :3].T, Tb[:2, :3].T))
+    axes = axes[np.linalg.norm(axes, axis=1) > 0.8]
+    gap = np.abs(axes @ (Ta[:2, 3] - Tb[:2, 3]))
+    radii = (np.abs(axes @ Ta[:2, :3]) @ np.asarray(da) + np.abs(axes @ Tb[:2, :3]) @ np.asarray(db)) / 2
+    return bool(np.all(gap <= radii + tol))
+
+
+def _clip(text: str, cap: int) -> str:
+    return text if len(text) <= cap else text[:cap - 3].rstrip() + "..."
+
+
+class _Failures:
+    """Every candidate's rejection in one multi-candidate search, for the operator message.
+
+    ``summary`` names each candidate once with its latest reason, grouping candidates that share
+    one ('supply #1, #3: no free space ...; #5: fingers hit block 9'). ``frequent`` counts every
+    rejection seen, most frequent first, for a search that ran out of planning time."""
+
+    def __init__(self, cap: int = 420):
+        self.cap = cap
+        self.latest: dict[str, str] = {}
+        self.counts: Counter = Counter()
+
+    def __bool__(self) -> bool:
+        return bool(self.latest)
+
+    def add(self, candidate, reason) -> None:
+        reason = " ".join(str(reason).split())
+        self.latest.pop(str(candidate), None)          # insertion order follows the latest rejection
+        self.latest[str(candidate)] = reason
+        self.counts[reason] += 1
+
+    def summary(self, prefix: str = "supply ") -> str:
+        groups: dict[str, list[str]] = {}
+        for candidate, reason in self.latest.items():
+            groups.setdefault(reason, []).append(f"#{candidate}")
+        parts = [f"{', '.join(names)}: {reason}"
+                 for reason, names in sorted(groups.items(), key=lambda kv: -len(kv[1]))]
+        return _clip(prefix + "; ".join(parts), self.cap) if parts else ""
+
+    def frequent(self, top: int = 4) -> str:
+        if not self.counts:
+            return ""
+        common = self.counts.most_common()
+        text = "; ".join(f"{n}x {_clip(reason, 140)}" for reason, n in common[:top])
+        if len(common) > top:
+            text += f" (+{len(common) - top} other reason(s))"
+        return _clip(f"rejections before the budget ran out: {text}", self.cap)
+
+
+def _with_reasons(error: "PlanBudget", failures: "_Failures") -> "PlanBudget":
+    """The same planning-budget stop, with what the search had rejected so far."""
+    note = failures.frequent()
+    return PlanBudget(f"{error}; {note}" if note else str(error))
+
+
 class _stage:
     """Prefix planning errors with the phase they came from ('place: fingers hit block 3')."""
 
@@ -152,6 +210,7 @@ class SupplyBlock:
     refined: bool = False         # pose comes from a close-up look (not only from the overview scan)
     kind: str | None = None
     support_slots: tuple[int, ...] = ()   # original supports of a displaced upper-storey block
+    stale: bool = False           # identity kept from an earlier view; the last overview did not re-identify it
 
 
 # no collision checks: for the last millimetres of a move that is meant to end in contact
@@ -222,6 +281,7 @@ class Executor:
         self.table_build: pc.Plane | None = None      # ... and in the build area (they differ by mm)
         self.supply: list[SupplyBlock] = []
         self._unidentified: set[int] = set()
+        self._origin: dict[int, str] = {}          # world slot -> which observation put it there (diagnostics)
         self.slot_of: dict[int, int] = {}          # structure block id -> world slot
         self.shift: dict[int, np.ndarray] = {}     # structure block id -> deliberate offset from its design pose
         self.support_height_error: dict[int, float] = {}   # verified exposed top vs design [m], base Z
@@ -526,6 +586,43 @@ class Executor:
         elif budget and now - self._plan_t0 > budget:
             raise PlanBudget(f"no plan found within {budget:.0f} s of planning without robot motion")
 
+    def _closeup_first(self, sb: SupplyBlock) -> bool:
+        """A pick of ``sb`` waits for a close-up: always for a block kept from an earlier view."""
+        return not sb.refined and (self.refine_on or sb.stale)
+
+    def _log_occupants(self, step: A.Step, radius: float = 0.09):
+        """One line: what the planning world holds around this step's stock candidates, and why."""
+        cands = [s for s in self.supply if not s.used and s.kind == step.kind]
+        if not cands:
+            return
+        centres = np.array([s.T[:2, 3] for s in cands])
+        built = {slot: i for i, slot in self.slot_of.items()}
+        stock = {s.idx: s for s in self.supply}
+        items = []
+        for slot, T in sorted(self.world.block_T.items()):
+            if np.min(np.linalg.norm(centres - T[:2, 3], axis=1)) > radius:
+                continue
+            sb = stock.get(slot)
+            kind = self.world.block_kinds[slot]
+            if slot in built:
+                role = f"{kind} build #{built[slot]}"
+            elif sb is not None and not sb.used:
+                role = (f"{kind} {sb.orient} supply" + (" (close-up)" if sb.refined else "")
+                        + (" (kept, not re-seen)" if sb.stale else ""))
+            elif slot in self._unidentified:
+                role = "untyped obstacle"
+            elif sb is not None:
+                role = f"{kind or 'untyped'} used block"
+            else:
+                role = f"{kind or 'untyped'} measured volume"
+            source = self._origin.get(slot)
+            size = "x".join(f"{v:.0f}" for v in self.world.block_dims(slot) * 1000)
+            items.append(f"#{slot} {role} ({T[0, 3] * 1000:.0f}, {T[1, 3] * 1000:.0f}) {size}"
+                         + (f" [{source}]" if source else ""))
+        names = ", ".join(f"#{s.idx}" for s in cands)
+        self.log(f"  planning world (centre / size mm) near the {step.kind} candidates ({names}) of block #{step.block}: "
+                 + ("; ".join(items) or "nothing else"))
+
     def _execute_timed(self, traj, force=None):
         started = time.monotonic()
         outcome = "interrupted"
@@ -822,6 +919,7 @@ class Executor:
             T[:3, 3] += T[:3, 2] * size[2] / 2
             self.world.set_observed_obstacle(slot, T, size)
             self._unidentified.add(slot)
+            self._origin[slot] = f"region: {item['why']}"
             if not item.get("reobserve"):
                 continue
             # The top might have been split from a neighbour. Look only at separated components.
@@ -855,22 +953,18 @@ class Executor:
             self.world.set_block(slot, d.T, d.kind)
             self._unidentified.remove(slot)
             self.supply.append(SupplyBlock(slot, d.orient, d.T, kind=d.kind))
+            self._origin[slot] = "close-up of a region"
             dets.append(d)
             self.log(f"  close-up confirmed another {d.kind} {d.orient} supply block")
 
-    def _merge_stock(self, d: pc.Detection, dets, confirmed: bool):
+    def _merge_stock(self, d: pc.Detection, dets, confirmed: bool, origin: str = "1 sector view"):
         """Associate by occupied footprint, including the untyped obstacles from the first view."""
         dims = self.cfg.dims_for(d.kind)
         overlaps = []
         for slot, T in self.world.block_T.items():
-            old_dims = self.world.block_dims(slot)
-            # Separating axes of the two resting boxes. Include calibration and outline noise
-            # in the widths; a nearby centre alone cannot establish a second physical block.
-            axes = np.vstack((d.T[:2, :3].T, T[:2, :3].T))
-            axes = axes[np.linalg.norm(axes, axis=1) > 0.8]
-            gap = np.abs(axes @ (d.T[:2, 3] - T[:2, 3]))
-            radii = (np.abs(axes @ d.T[:2, :3]) @ dims + np.abs(axes @ T[:2, :3]) @ old_dims) / 2
-            if np.all(gap <= radii + 0.003):
+            # Include calibration and outline noise in the widths; a nearby
+            # centre alone cannot establish a second physical block.
+            if _footprints_overlap(d.T, dims, T, self.world.block_dims(slot)):
                 overlaps.append(slot)
         if len(overlaps) > 1:
             return
@@ -911,10 +1005,12 @@ class Executor:
             self.world.set_block(slot, d.T, d.kind)
             self.supply.append(SupplyBlock(slot, d.orient, d.T, kind=d.kind))
             dets.append(d)
+            self._origin[slot] = "2 sector views"
             self.log(f"  two close views confirmed supply #{slot}: {d.kind} {d.orient} ({d.outline_source} outline)")
         else:
             self.world.set_observed_obstacle(slot, d.T, dims + 0.006)
             self._unidentified.add(slot)
+            self._origin[slot] = origin
 
     def _blocked_by_existing(self, structure):
         blocked = set(self.unconfirmed_existing)
@@ -1080,6 +1176,7 @@ class Executor:
         self.supply_overlay = dbg
         self.bk.show_debug(dbg, 2.5)
         self.emit(type="detect", image=dbg, detections=[d.to_json() for d in dets], warnings=info["warnings"])
+        closer = None
         if table is not None:
             closer = self._closer_supply_views(sup, long_axis)
             if closer is not None:
@@ -1101,9 +1198,12 @@ class Executor:
         self.supply = []
         self.world.clear_blocks()
         self._unidentified.clear()
+        self._origin.clear()
         for k, dt in enumerate(dets):
             self.supply.append(SupplyBlock(k, dt.orient, dt.T, kind=dt.kind))
             self.world.set_block(k, dt.T, dt.kind)
+            self._origin[k] = "closer views" if closer is not None else "overview"
+
         self._reobserve_supply(dets, rej, view=(frame, Tbc))
         counts = Counter(d.orient for d in dets)
         orientations = ", ".join(f"{counts[o]} {o}" for o in g.ORIENTS)
@@ -1338,6 +1438,7 @@ class Executor:
                 continue
             free.remove(dt)
             matched.add(sb.idx)
+            sb.stale = False
             changed = dist > 0.004 or dt.orient != sb.orient
             moved += changed
             if changed:
@@ -1345,32 +1446,70 @@ class Executor:
             if not sb.refined:                            # an unchanged close-up pose stays: it is the finer one
                 sb.orient, sb.T = dt.orient, dt.T
                 self.world.set_block(sb.idx, dt.T)
-        obscured = []
+        # Identified stock the overview did not re-identify. From ~48 cm stereo misses or misreads
+        # narrow tops that the closer views identified; such a block is still there, usable, and
+        # occupies its true footprint. Only bare table in valid depth at its site, or a detection
+        # elsewhere that can only be this block, ends its track. A kept block is confirmed by a
+        # close-up before any pick (see _closeup_first).
+        obscured, kept, left = [], [], []
+        claimed, confirmed = [], set()
         for sb in mine:
             if sb.idx in matched:
                 continue
+            dims = self.cfg.dims_for(sb.kind)
+            bare = self._visible_supply_floor(frame, Tbc, sb.T, dims)
+            elsewhere = self._moved_stock(sb, free, claimed)
+            if not bare and elsewhere is None:
+                kept.append(sb)
+                continue
+            if elsewhere is not None:
+                claimed.append(elsewhere)
+            left.append(f"#{sb.idx} " + ("gone from its site" if elsewhere is None else
+                                          f"now at ({elsewhere.xy[0]:.3f}, {elsewhere.xy[1]:.3f})"))
             self.supply.remove(sb)
             self.world.set_block(sb.idx, None)
-            # An empty patch of measured table clears an old track. With poor depth its
-            # previous location is still occupied for planning, even though it cannot be picked.
-            orient, yaw, _ = g.classify_block_R(sb.T[:3, :3])
-            dims = self.cfg.dims_for(sb.kind)
-            if not self._visible_supply_floor(frame, Tbc, sb.T, dims):
+            self._origin.pop(sb.idx, None)
+            if not bare:
+                # Moved, but its old site still does not read as table: keep that volume occupied.
+                orient, yaw, _ = g.classify_block_R(sb.T[:3, :3])
                 obscured.append(pc.Detection(orient, sb.T[:2, 3], yaw, g.block_height(orient, dims),
                                              g.block_footprint(orient, dims), 0.0, sb.T, sb.kind))
+        for dt in list(free):
+            # The overview typed a kept block differently (thick tops pass as thin from far away).
+            owners = [sb for sb in kept if _footprints_overlap(dt.T, self.cfg.dims_for(dt.kind),
+                                                               sb.T, self.cfg.dims_for(sb.kind))]
+            if not owners:
+                continue
+            if len(owners) == 1:
+                sb = owners[0]
+                self.log(f"  supply re-scan reads supply #{sb.idx} ({sb.kind} {sb.orient}) as {dt.kind} "
+                         f"{dt.orient}; checking it in a close-up")
+                if not self.refine(sb):
+                    kept.remove(sb)
+                    self.supply.remove(sb)
+                    self.world.set_block(sb.idx, None)
+                    self._origin.pop(sb.idx, None)
+                    left.append(f"#{sb.idx} re-identified as {dt.kind} {dt.orient}")
+                    continue
+                confirmed.add(sb.idx)
+            free.remove(dt)
+        for sb in kept:
+            if sb.idx not in confirmed:
+                sb.refined, sb.stale = False, True     # its last measured pose, until a close-up
         for dt in free:                                   # blocks we did not know about (or that moved far)
             slot = self._free_slot()
             if slot is None:
                 raise TaskError("no space in the planning world for a newly seen supply block")
             self.supply.append(SupplyBlock(slot, dt.orient, dt.T, kind=dt.kind))
             self.world.set_block(slot, dt.T, dt.kind)
+            self._origin[slot] = "re-scan"
         # The overview can break a block that is still there into pieces it rejects. Keep such a
         # track as ONE obstacle, its last confirmed volume, so that two agreeing close views can
         # restore it. Its own pieces stacked on top would make that association ambiguous.
         held = []
         for dt in obscured:
             known = set(self._unidentified)
-            self._merge_stock(dt, dets, confirmed=False)
+            self._merge_stock(dt, dets, confirmed=False, origin="old site of a moved block")
             if self._unidentified - known:
                 held.append(dt)
 
@@ -1379,18 +1518,64 @@ class Executor:
             return r["why"] not in ("merged", "cut off") and any(
                 np.all(abs((xy - dt.T[:2, 3]) @ dt.T[:2, :3]) <= self.cfg.dims_for(dt.kind) / 2 + 0.010) for dt in held)
 
-        self._reobserve_supply(dets, [r for r in info.get("rejected", []) if not own_piece(r)], view=(frame, Tbc))
+        # An untyped region lying wholly on identified stock is that stock (e.g. two close thin
+        # uprights merged into one outline). Anything else stays an untyped obstacle.
+        current = {id(s) for s in self.supply}
+        identified = [sb for sb in mine if id(sb) in current]
+        regions = [r for r in info.get("rejected", []) if not own_piece(r) and not self._on_stock(r, identified)]
+        self._reobserve_supply(dets, regions, view=(frame, Tbc))
         for dt in obscured:
             if all(dt is not h for h in held):
-                self._merge_stock(dt, dets, confirmed=False)
+                self._merge_stock(dt, dets, confirmed=False, origin="old site of a moved block")
+        for sb in kept:
+            # Kept stock still counts as seen stock for the inventory and later association.
+            orient, yaw, _ = g.classify_block_R(sb.T[:3, :3])
+            dims = self.cfg.dims_for(sb.kind)
+            dets.append(pc.Detection(orient, sb.T[:2, 3].copy(), yaw, g.block_height(orient, dims),
+                                     g.block_footprint(orient, dims), 0.0, sb.T.copy(), sb.kind, outline_source="kept"))
         if remaining:
             need = Counter(st.kind for st in remaining if st.block not in self.slot_of)
             self._search_stock(need, dets)
             self._report_inventory(need)
         self.supply_dirty = False
+        moved += len(left)
         if moved:
-            self.log(f"  supply re-scan: {moved} block(s) were not where they had been left")
+            self.log(f"  supply re-scan: {moved} block(s) were not where they had been left"
+                     + (f" ({'; '.join(left)})" if left else ""))
+        if kept:
+            self.log(f"  supply re-scan: kept {len(kept)} identified block(s) the overview did not re-identify "
+                     f"({', '.join(f'#{sb.idx} {sb.kind} {sb.orient}' for sb in kept)}); "
+                     "each is confirmed in a close-up before it is picked")
         return dets
+
+    def _moved_stock(self, sb: SupplyBlock, free: list[pc.Detection], claimed: list[pc.Detection]):
+        """A detection away from ``sb``'s site that can only be ``sb``: same material and resting pose,
+        within 8 cm, on a patch no other tracked volume (block, untyped region) explains."""
+        def untracked(dt):
+            dims = self.cfg.dims_for(dt.kind)
+            return not any(_footprints_overlap(dt.T, dims, T, self.world.block_dims(i))
+                           for i, T in self.world.block_T.items() if i != sb.idx)
+
+        options = [dt for dt in free if (dt.kind, dt.orient) == (sb.kind, sb.orient)
+                   and np.linalg.norm(dt.xy - sb.T[:2, 3]) <= 0.08
+                   and all(dt is not c for c in claimed) and untracked(dt)]
+        return min(options, key=lambda d: np.linalg.norm(d.xy - sb.T[:2, 3]), default=None)
+
+    def _on_stock(self, region: dict, blocks: list[SupplyBlock]) -> bool:
+        """Every part of an untyped overview region lies on one of these identified blocks."""
+        if not blocks:
+            return False
+        xy = np.array([region["x"], region["y"]])
+        half = np.maximum(np.array(region["size_mm"], float) / 2000 - 0.003, 0)
+        u = np.array([np.cos(region["yaw"]), np.sin(region["yaw"])])
+        v = np.array([-u[1], u[0]])
+        a, b = np.meshgrid(np.linspace(-1, 1, 5) * half[0], np.linspace(-1, 1, 3) * half[1])
+        points = xy + a.ravel()[:, None] * u + b.ravel()[:, None] * v
+        covered = np.zeros(len(points), bool)
+        for sb in blocks:
+            local = (points - sb.T[:2, 3]) @ sb.T[:2, :3]
+            covered |= np.all(np.abs(local) <= self.cfg.dims_for(sb.kind) / 2 + 0.010, axis=1)
+        return bool(covered.all())
 
     def refine(self, sb: SupplyBlock) -> bool:
         """Close-up look at one supply block right before it is picked.  The block then sits in the
@@ -1441,7 +1626,7 @@ class Executor:
             sb.failed += 1
             self.log(f"  close-up: could not confirm supply #{sb.idx} ({sb.kind} {sb.orient}) in two views")
             return False
-        sb.refined = True
+        sb.refined, sb.stale = True, False
 
         def adopt(o: SupplyBlock, d: pc.Detection):
             o.T = d.T
@@ -1985,6 +2170,13 @@ class Executor:
                       angled_upright: bool = False) -> SupplyBlock:
         """Find a feasible (supply block, grasp, place pose), take a close-up look at that block, plan
         again with the refined pose and execute the whole cycle."""
+        fails = _Failures()
+        try:
+            return self._pick_place_search(step, sb_filter, label, source_slot, angled_upright, fails)
+        except PlanBudget as e:
+            raise _with_reasons(e, fails) from None
+
+    def _pick_place_search(self, step, sb_filter, label, source_slot, angled_upright, fails: _Failures) -> SupplyBlock:
         supports = tuple(self.slot_of[s] for s in step.supports)
         opts = self._place_options(step, sb_filter, angled_upright=angled_upright)
         if not opts:
@@ -2017,13 +2209,13 @@ class Executor:
             for self._bias_on, levels in passes:
                 for sb in cands:
                     options = opts
-                    if opts[0][0].kind in ("turn", "angled_upright") and (sb.refined or not self.refine_on):
+                    if opts[0][0].kind in ("turn", "angled_upright") and not self._closeup_first(sb):
                         options = self._turn_options(sb, opts, q0)
                     options = iter(options)
                     for option in options:
                         self._plan_tick()
                         gr, T_place, fc = option
-                        if self.refine_on and not sb.refined:
+                        if self._closeup_first(sb):
                             # Only pre-screen the pick. The complete collision-checked cycle needs the fresh pose.
                             if not G.pick_ok(sb.T, gr):
                                 continue
@@ -2031,6 +2223,7 @@ class Executor:
                                 self._supply_pick_ik(sb, gr, q0, min(levels))
                             except P.PlanError as e:
                                 last = f"supply #{sb.idx} pick: {e}"
+                                fails.add(sb.idx, f"pick: {e}")
                                 continue
                             look_at = sb
                             break
@@ -2040,6 +2233,7 @@ class Executor:
                         except P.PlanError as e:
                             if "resting pose" not in str(e):
                                 last = f"supply #{sb.idx}: {e}"
+                                fails.add(sb.idx, e)
                             self._restore(snap)
                             continue
                         tight = self._pick_fc < 0.006
@@ -2080,7 +2274,8 @@ class Executor:
                 break
             if not self.refine(look_at):
                 missed.add(look_at.idx)
-        raise NoPickPlan(f"no feasible pick-and-place for block {step.block} ({label}): {last}")
+                fails.add(look_at.idx, "close-up could not confirm it")
+        raise NoPickPlan(f"no feasible pick-and-place for block {step.block} ({label}): {fails.summary() or last}")
 
     # ------------------------------------------------------------------ knock-down
     def _corridor_clear(self, c: np.ndarray, d: np.ndarray, skip: int, kind: str, margin: float = 0.010) -> bool:
@@ -2417,18 +2612,25 @@ class Executor:
         last = ("no observed patch with room for the gripper and block. Leave a visible empty patch "
                 "in the supply area or in the strip between the supply and build areas.")
         examples = {}
+        fails = _Failures()
         knock = stage_orient == "upright" and step.orient == "flat"
-        for xy, heading, dirs, turn_clear in self._observed_staging_sites(step.kind, knock, allow_turn=source != "upright"):
-            try:
-                return self._stage_at(step, xy, heading, dirs, turn_clear, sources, grasps, stage_orient, missed, examples)
-            except P.PlanError as e:
-                last = str(e)
-                if len(missed) == len(sources):
-                    break
-        raise NoPickPlan(_route_summary(examples, last))
+        try:
+            for xy, heading, dirs, turn_clear in self._observed_staging_sites(step.kind, knock, allow_turn=source != "upright"):
+                try:
+                    return self._stage_at(step, xy, heading, dirs, turn_clear, sources, grasps, stage_orient, missed,
+                                          examples, fails)
+                except P.PlanError as e:
+                    last = str(e)
+                    if len(missed) == len(sources):
+                        break
+        except PlanBudget as e:
+            raise _with_reasons(e, fails) from None
+        per_candidate = fails.summary()
+        raise NoPickPlan(_route_summary(examples, last) + (f" [last per candidate: {per_candidate}]" if per_candidate else ""))
 
     def _stage_at(self, step: A.Step, xy, u, dirs, turn_clear, sources, grasps, stage_orient, missed,
-                  examples: dict[str, str]) -> tuple[SupplyBlock, np.ndarray | None]:
+                  examples: dict[str, str], fails: _Failures | None = None) -> tuple[SupplyBlock, np.ndarray | None]:
+        fails = _Failures() if fails is None else fails
         source = sources[0].orient
         plane = self.plane_at(xy)
         T_stage = g.block_pose_on(plane.frame(xy, float(np.arctan2(u[1], u[0]))), stage_orient, self.cfg.dims_for(step.kind))
@@ -2457,9 +2659,10 @@ class Executor:
                             if "resting pose" not in str(e):
                                 last = str(e)
                                 examples.setdefault(leg, f"supply #{sb.idx}, patch XY ({xy[0]:.3f}, {xy[1]:.3f}) m: {e}")
+                                fails.add(sb.idx, f"{leg}: {e}")
                             self._restore(snap)
                             continue
-                        if self.refine_on and not sb.refined:
+                        if self._closeup_first(sb):
                             self._restore(snap)
                             look_at = sb
                             break
@@ -2485,6 +2688,7 @@ class Executor:
                 missed.add(look_at.idx)
                 last = f"could not confirm the {source} {step.kind} staging pick in a close view"
                 examples.setdefault("staging close-up", f"supply #{look_at.idx}: {last}")
+                fails.add(look_at.idx, "staging close-up: could not confirm it")
         raise P.PlanError(last)
 
     def _staged_followup(self, step, ghost, q_end, dirs, turn_clear):
@@ -2528,8 +2732,24 @@ class Executor:
     def do_flat(self, step: A.Step) -> SupplyBlock:
         """Flat target.  Preference: a block that already lies flat -> knock one over where it stands
         (only if there is generous room) -> carry one to the staging spot and knock it over there."""
-        mode = self.mo.get("knock_mode", "auto")
         problems = {}
+        tally = _Failures()
+        try:
+            return self._produce_flat(step, problems, tally)
+        except PlanBudget as e:
+            so_far = _route_summary(problems, "")
+            raise PlanBudget(f"{_with_reasons(e, tally)}" + (f" | {_clip(so_far, 600)}" if so_far else "")) from None
+
+    def _produce_flat(self, step: A.Step, problems: dict[str, str], tally: _Failures) -> SupplyBlock:
+        mode = self.mo.get("knock_mode", "auto")
+        per_route: dict[str, _Failures] = {}
+
+        def reject(route, slot, reason):
+            """Every candidate keeps its own reason; the route reports all of them."""
+            per_route.setdefault(route, _Failures()).add(slot, reason)
+            tally.add(slot, f"{route}: {reason}")
+            problems[route] = per_route[route].summary()
+
         if any(s.orient == "flat" and s.kind == step.kind and not s.used for s in self.supply):
             try:
                 return self.do_pick_place(step, "flat", "flat block")
@@ -2550,16 +2770,16 @@ class Executor:
                     self._plan_tick()
                     try:
                         heading, trial = self._plan_supply_knock(step, c, mid)
-                        if self.refine_on and not c.refined:
+                        if self._closeup_first(c):
                             if not self.refine(c):
                                 missed.add(c.idx)
-                                problems.setdefault("in-place knock-down", f"could not confirm supply #{c.idx} in a close-up")
+                                reject("in-place knock-down", c.idx, "could not confirm it in a close-up")
                                 continue
                             # The closer observation can change both the push axis
                             # and robot joints. Recheck the corridor and entire plan.
                             heading, trial = self._plan_supply_knock(step, c, mid)
                     except P.PlanError as e:
-                        problems.setdefault("in-place knock-down", f"supply #{c.idx}: {e}")
+                        reject("in-place knock-down", c.idx, e)
                         continue
                     sb, d, planned = c, heading, trial
                     break
@@ -2578,18 +2798,18 @@ class Executor:
                 moved_stock = True
                 landed_flat = self._execute_knock(sb, *planned)
             except P.PlanError as e:
-                problems.setdefault("knock-down", f"supply #{sb.idx}: {e}")
+                reject("knock-down", sb.idx, e)
                 sb.failed += 1
                 continue
             if not landed_flat:
                 sb.failed += 1
-                problems.setdefault("landing", f"supply #{sb.idx} did not fall flat")
+                reject("landing", sb.idx, "did not fall flat")
                 self.log("  the block did not fall flat - trying again")
                 continue
             try:
                 return self.do_pick_place(step, "flat", "after knock-down", source_slot=sb.idx)
             except NoPickPlan as e:
-                problems.setdefault("pick after knock-down", str(e))
+                reject("pick after knock-down", sb.idx, e)
                 sb.failed += 1
                 self.log(f"  could not pick the knocked-down block ({e}) - trying another one")
         error = TaskError if moved_stock else NoPickPlan
@@ -2602,7 +2822,9 @@ class Executor:
     # ------------------------------------------------------------------ checking a placement, putting things right
     def _free_slot(self) -> int | None:
         taken = {s_.idx for s_ in self.supply} | set(self.world.block_T)
-        return next((k for k in range(self.world.n_blocks) if k not in taken), None)
+        slot = next((k for k in range(self.world.n_blocks) if k not in taken), None)
+        self._origin.pop(slot, None)                # an empty slot has no observation behind it
+        return slot
 
     def _check_view(self, boxes, target, height):
         """Nearest close view that contains all placed footprints, with bare table around them."""
@@ -3052,7 +3274,8 @@ class Executor:
         occupied = [T[:2, 3].copy() for slot, T in self.world.block_T.items() if slot != source_slot]
         other_stock = [sb.T[:2, 3].copy() for sb in self.supply if not sb.used and sb.idx != source_slot
                        and sb.kind == step.kind and _inside(supply, sb.T[:2, 3])]
-        observed = self._recover(remaining)
+        # Stock kept from earlier views was not measured again: it cannot account for anything here.
+        observed = [d for d in self._recover(remaining) if d.outline_source != "kept"]
 
         def unaccounted(why):
             # The stock was re-measured just above. One block that cannot be found again must not end the build.
@@ -3209,46 +3432,92 @@ class Executor:
                         {"value": "stop", "label": "Stop the build"}]})
         if choice == "skip":
             self.log(f"  operator: leave block #{step.block} and continue with independent steps")
+            self._operator_skipped = step.block
             return False
         if choice != "continue":
             self.bk.check_stop()
             self.log(f"  operator: stop at block #{step.block}")
             raise UncertainPlacement(f"stopped by the operator: block #{step.block} fell over") from error
         self.log(f"  operator: block #{step.block} stood back up by hand - checking it")
+        self._adopt_by_hand(step, sb)
+        return True
+
+    def _adopt_by_hand(self, step: A.Step, sb: "SupplyBlock | None" = None):
+        """The operator put block #step.block at its target: track it there (the placement check then looks)."""
+        if sb is None and step.block in self.slot_of:
+            sb = next((s for s in self.supply if s.idx == self.slot_of[step.block]), None)
         if sb is None or sb not in self.supply:
             slot = self._free_slot()
             if slot is None:
-                raise UncertainPlacement(f"no planning slot left for block #{step.block}") from error
+                raise UncertainPlacement(f"no planning slot left for block #{step.block}")
             sb = SupplyBlock(slot, step.orient, step.T_target.copy(), kind=step.kind)
             self.supply.append(sb)
-        sb.used, sb.orient, sb.refined = True, step.orient, True
+        sb.used, sb.orient, sb.refined, sb.kind = True, step.orient, True, step.kind
         sb.support_slots = tuple(self.slot_of[k] for k in step.supports if k in self.slot_of)
         self.slot_of[step.block] = sb.idx
         sb.T = self._seated_on_supports(step, step.T_target, sb.kind)
         self.shift[step.block] = np.zeros(3)
         self.world.set_block(sb.idx, sb.T, kind=sb.kind)
+        return sb
+
+    def _operator_lays_out_stock(self, shortfall: str) -> bool:
+        """The stock on the table cannot make the design: before any motion, ask for it instead of stopping."""
+        if self.ask is None or not self.mo.get("ask_operator", True):
+            return False
+        self.log(f"{shortfall} - waiting for the operator")
+        self.emit(type="phase", phase="waiting for the operator: stock")
+        choice = self.ask({
+            "title": "More stock is needed",
+            "text": (f"{shortfall}. The robot has not moved yet. Lay out the missing blocks in the supply area "
+                     "(2 cm apart, as the design needs them) and scan again."),
+            "options": [{"value": "retry", "label": "I laid out the blocks - scan again"},
+                        {"value": "stop", "label": "Stop"}]})
+        if choice != "retry":
+            self.bk.check_stop()
+            return False
+        self.log("  operator: stock laid out - scanning the supply area again")
         return True
 
-    def _seated_on_supports(self, step, T, kind):
-        """A measured pose for a block resting on other blocks, set down on the top of its supports.
+    def _operator_resolves(self, step: A.Step, reason: str, *, retry: bool = True, skip: bool = True):
+        """A step cannot be finished automatically: ask the person at the robot instead of stopping.
+        Returns "placed", "retry", "skip" or "stop"; None without an operator (simulation keeps its behaviour)."""
+        if self.ask is None or not self.mo.get("ask_operator", True):
+            return None
+        if getattr(self, "_operator_skipped", None) == step.block:
+            return "skip"          # already answered for this block
+        self.log(f"  block #{step.block}: {reason} - waiting for the operator")
+        self.emit(type="phase", phase=f"waiting for the operator: block #{step.block}")
+        pose = POSE_TEXT.get(step.orient, step.orient)
+        options = [{"value": "placed", "label": f"I put block #{step.block} at its place by hand - check it and continue"}]
+        if retry:
+            options.append({"value": "retry", "label": f"I laid out a {step.kind} block {pose} in the supply area - "
+                                                       "scan again and retry"})
+        if skip:
+            options.append({"value": "skip", "label": "Skip it and build only what does not depend on it"})
+        options.append({"value": "stop", "label": "Stop the build"})
+        choice = self.ask({
+            "title": f"Block #{step.block} needs your help",
+            "text": (f"The robot could not finish block #{step.block} ({step.kind}, {pose}) by itself: {reason}. "
+                     "It holds still until you answer; keep clear of the arm while you work at the table. "
+                     "You can put the block at its place by hand, or lay out a suitable block in the supply "
+                     "area, and continue."),
+            "options": options})
+        if choice not in [o["value"] for o in options]:
+            self.bk.check_stop()
+            choice = "stop"
+        self.log(f"  operator: {dict((o['value'], o['label']) for o in options)[choice]}")
+        return choice
 
-        The height is known once the supports are placed; the camera only adds its own bias (correctly
-        placed blocks read 1-2 mm low, views of one block spread 1.3 mm). Copying that reading would put
-        the block inside its support, and a later re-pick of it could not even start its lift. Only the
-        horizontal offset and the heading are taken from the measurement. A top that stands clearly
-        high is judged before this, as the "height" state."""
+    def _seated_on_supports(self, step, T, kind):
+        """A measured pose for a block resting on other blocks, at its design height.
+
+        Its height is known from the block sizes stacked on the build plate (the design target);
+        the camera only adds its own bias (correctly placed blocks read 1-2 mm low, views of one
+        block spread 1.3 mm). Only the offset along the plate and the heading come from the
+        measurement. A top that stands clearly high is judged before this, as the "height" state."""
         T = np.array(T, float)
-        tops = []
-        for k in step.supports:
-            i = self.slot_of.get(k)
-            Ts = self.world.block_T.get(i) if i is not None else None
-            if Ts is None:
-                continue
-            half = self.cfg.dims_for(self.world.block_kinds[i]) / 2
-            tops.append(Ts[2, 3] + (np.abs(Ts[:3, :3]) @ half)[2])
-        if tops:
-            bottom = T[2, 3] - (np.abs(T[:3, :3]) @ (self.cfg.dims_for(kind) / 2))[2]
-            T[2, 3] += max(tops) - bottom
+        n = self.T_base_build[:3, 2]
+        T[:3, 3] -= n * float(n @ (T[:3, 3] - step.T_target[:3, 3]))
         return T
 
     def _check_existing_layers(self, structure, boxes, supports, targets, res, frame, Tbc):
@@ -3640,6 +3909,9 @@ class Executor:
             if len(self._routes()) < len(ROUTES):
                 self.log(f"pick routes permitted: {', '.join(self._routes())}")
             shortfall = self.stock_shortfall(Counter((s_.kind, s_.orient) for s_ in steps))
+            while shortfall and self._operator_lays_out_stock(shortfall):
+                self.refresh_supply(steps)
+                shortfall = self.stock_shortfall(Counter((s_.kind, s_.orient) for s_ in steps))
             if shortfall:
                 raise TaskError(shortfall)
             if placed:
@@ -3679,7 +3951,24 @@ class Executor:
                 searched_for_route = False
                 self._fallen_post = None
                 self._stand_failed = set()
-                for attempt in range(tries):
+                def by_hand(sb=None):
+                    # The operator put the block at its target: check it like any release.
+                    self._adopt_by_hand(step, sb)
+                    if not (self.verify_each or self.cfg["workspace"].get("corner_marker")):
+                        return True
+                    occupied = done + [i for i in unavailable if i in self.slot_of] + [step.block]
+                    try:
+                        result = self.check_placed(structure, step, occupied)
+                    except (BoundedPlacement, UncertainPlacement) as check:
+                        result = str(check)
+                    if result != "ok":
+                        self.log(f"  block #{step.block} placed by hand: {result}")
+                    return result == "ok"
+                hand_placed = False
+                self._operator_skipped = None
+                for attempt in count():
+                    if attempt >= tries:
+                        break
                     active_step = (k, step, attempt)
                     final = attempt == tries - 1
                     self._manipulated_this_attempt = False
@@ -3720,6 +4009,12 @@ class Executor:
                         occupied = done + [i for i in unavailable if i in self.slot_of] + [step.block]
                         status = self.check_placed(structure, step, occupied) if verify_release else "ok"
                     except BoundedPlacement as e:
+                        choice = self._operator_resolves(step, str(e), retry=False)
+                        if choice == "stop":
+                            raise UncertainPlacement(f"stopped by the operator: {e}") from e
+                        if choice == "placed" and by_hand():
+                            hand_placed = True
+                            break
                         unavailable[step.block] = str(e)
                         rep.steps.append({"block": step.block, "kind": step.kind, "state": "unconfirmed",
                                           "attempts": attempt + 1, "reason": str(e)})
@@ -3727,12 +4022,22 @@ class Executor:
                                   state="unconfirmed", info={"reason": str(e)})
                         self.log(f"  {e}; continuing independent steps")
                         break
-                    except UncertainPlacement:
+                    except UncertainPlacement as e:
+                        if str(e).startswith("stopped by the operator"):
+                            raise
+                        if self._operator_resolves(step, str(e), retry=False, skip=False) == "placed" and by_hand():
+                            hand_placed = True
+                            break
                         raise
                     except (TaskError, P.PlanError) as e:
                         self._check_recovery_hand()
                         empty_site = step.block not in self.slot_of and repair_slot is None and not top_down_repair
                         plan_only = empty_site and isinstance(e, NoPickPlan) and not self._manipulated_this_attempt
+                        if isinstance(e, NoPickPlan) and not self._manipulated_this_attempt:
+                            try:
+                                self._log_occupants(step)
+                            except Exception as diag:    # diagnostics never change the outcome
+                                self.log(f"  (planning-world listing unavailable: {diag})")
                         empty_pick = empty_site and isinstance(e, EmptyPick) and e.supply_slot is not None
                         if isinstance(e, LostOnCarry):
                             if e.source is None:
@@ -3751,6 +4056,17 @@ class Executor:
                                 continue
                         if recovered or empty_pick or (plan_only and (searched_for_route or final)):
                             reason = f"{e}; {recovered}" if recovered else str(e)
+                            choice = self._operator_resolves(step, reason)
+                            if choice == "stop":
+                                raise UncertainPlacement(f"stopped by the operator: {reason}") from e
+                            if choice == "placed" and by_hand():
+                                hand_placed = True
+                                break
+                            if choice == "retry":
+                                self.refresh_supply(steps[k:])
+                                searched_for_route = False
+                                tries = max(tries, attempt + 2)
+                                continue
                             unavailable[step.block] = reason
                             rep.steps.append({"block": step.block, "kind": step.kind, "state": "failed", "placed": False,
                                               "attempts": attempt + 1, "reason": reason})
@@ -3764,8 +4080,14 @@ class Executor:
                                 and item is not None and self.world.block_T.get(repair_slot) is not None):
                             # The shifted block was measured and has not been touched since: as after a
                             # repeated shift, keep it as an obstacle and build what does not depend on it.
-                            item.used = True
                             reason = f"left at its measured pose, {e}"
+                            choice = self._operator_resolves(step, reason, retry=False)
+                            if choice == "stop":
+                                raise UncertainPlacement(f"stopped by the operator: {reason}") from e
+                            if choice == "placed" and by_hand(item):
+                                hand_placed = True
+                                break
+                            item.used = True
                             unavailable[step.block] = reason
                             rep.steps.append({"block": step.block, "kind": step.kind, "state": "failed",
                                               "attempts": attempt + 1, "reason": reason})
@@ -3791,6 +4113,18 @@ class Executor:
                         source = last.get("source_pose") if last and last["key"][0] == step.block else None
                         recovered = self._locate_failed_pick(step, steps[k:], source)
                     if final:
+                        choice = self._operator_resolves(step, status, retry=missing)
+                        if choice == "stop":
+                            raise UncertainPlacement(f"stopped by the operator: block #{step.block} {status}")
+                        if choice == "placed" and by_hand(next((s for s in self.supply if s.idx == slot), None)):
+                            hand_placed = True
+                            break
+                        if choice == "retry":
+                            self.refresh_supply(steps[k:])
+                            tries = max(tries, attempt + 2)
+                            repair_slot = fallen_slot = None
+                            top_down_repair = False
+                            continue
                         if missing:
                             status = f"target empty in two views; {recovered}"
                         else:

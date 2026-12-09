@@ -121,10 +121,10 @@ def lab_inventory(mode):
     assert required == {"thin": 5, "thick": 2}
     assert first["thin"] == (5 if mode == "clean" or mode.startswith("refresh") else 4), (mode, first)
     assert Counter(s.kind for s in ex.supply) == accepted, (mode, ex.supply)
-    if mode in ("absent", "ghost", "different-material", "refresh-unknown", "refresh-empty", "fixed-camera", "replayed-frame"):
+    if mode in ("absent", "ghost", "different-material", "refresh-empty", "fixed-camera", "replayed-frame"):
         assert accepted["thin"] == 4 and views.count("search supply sector") == 4
         assert accepted["thick"] == (3 if mode == "different-material" else 2)
-        if mode in ("ghost", "refresh-unknown", "fixed-camera", "replayed-frame"):
+        if mode in ("ghost", "fixed-camera", "replayed-frame"):
             assert ex._unidentified
         if mode == "refresh-empty":
             assert not ex._unidentified
@@ -133,12 +133,19 @@ def lab_inventory(mode):
         dt = min(dets, key=lambda d: np.linalg.norm(d.xy - last))
         assert (dt.kind, dt.orient) == ("thin", "flat") and np.linalg.norm(dt.xy - last) < 0.002
         assert not ex._unidentified
+        if mode in ("refresh-dropout", "refresh-unknown"):
+            # Identified stock the re-scan cannot see again keeps its identity, pose and true
+            # footprint (not an inflated untyped obstacle); a close-up confirms it before a pick.
+            sb = min(ex.supply, key=lambda s: np.linalg.norm(s.T[:2, 3] - last))
+            assert (sb.kind, sb.orient, sb.stale, sb.refined) == ("thin", "flat", True, False), sb
+            assert np.allclose(ex.world.block_dims(sb.idx), cfg.dims_for("thin"))
+            assert "search supply sector" not in views, views
     assert len(views) <= 9 and (len(views) == 1) == (mode == "clean")
     assert len(ex.world.block_T) == len(dets) + len(ex._unidentified)
     if mode == "refresh-unknown":
         slots = ex._unidentified.copy()
         ex.refresh_supply()
-        assert ex._unidentified == slots
+        assert ex._unidentified == slots and Counter(s.kind for s in ex.supply) == required
     return len(views)
 
 
