@@ -23,6 +23,9 @@ class Job:
         self._lock = threading.Lock()
         self.thread: threading.Thread | None = None
         self.sink = None                  # optional callable(str): also write every log line somewhere
+        self.question: dict | None = None # waiting for the operator: {id, title, text, options: [{value, label}]}
+        self._answered = threading.Event()
+        self._answer: str | None = None
 
     def log(self, text: str):
         with self._lock:
@@ -38,12 +41,37 @@ class Job:
         with self._lock:
             self.progress.update(kw)
 
+    def ask(self, question: dict) -> str | None:
+        """Hold the job thread until the operator picks one of ``question['options']`` in the UI.
+        Returns the chosen value, or None when the job is stopped meanwhile."""
+        with self._lock:
+            self._answer = None
+            self._answered.clear()
+            self.question = dict(question, id=f"q{time.monotonic_ns()}")
+        try:
+            while not self._answered.wait(0.2):
+                if self.stop_event.is_set():
+                    return None
+            return self._answer
+        finally:
+            with self._lock:
+                self.question = None
+
+    def answer(self, question_id: str, choice: str) -> bool:
+        with self._lock:
+            q = self.question
+            if q is None or q["id"] != question_id or choice not in [o["value"] for o in q["options"]]:
+                return False
+            self._answer = choice
+            self._answered.set()
+            return True
+
     def snapshot(self, since: int = 0) -> dict:
         with self._lock:
             return {
                 "id": self.id, "kind": self.kind, "title": self.title, "state": self.state, "error": self.error,
                 "elapsed": (self.ended or time.monotonic()) - self.started, "progress": dict(self.progress),
-                "result": self.result, "log": [{"i": i, "t": round(t, 1), "text": s} for i, t, s in self._log[since:]],
+                "result": self.result, "question": self.question, "log": [{"i": i, "t": round(t, 1), "text": s} for i, t, s in self._log[since:]],
                 "log_next": len(self._log),
             }
 

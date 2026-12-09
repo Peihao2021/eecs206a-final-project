@@ -268,6 +268,15 @@ def api_job(since: int = 0):
     return j.snapshot(since)
 
 
+@app.post("/api/job/answer")
+def api_job_answer(data: dict = Body(...)):
+    """The operator's answer to the question the running job is waiting on."""
+    j = ST.jobs.current
+    if j is None or not j.answer(str(data.get("id", "")), str(data.get("choice", ""))):
+        _bad("that question is no longer open", 409)
+    return {"ok": True}
+
+
 @app.post("/api/stop")
 def api_stop():
     ST.jobs.stop()
@@ -1469,6 +1478,13 @@ def api_real_execute(data: dict = Body(...)):
         ex.bk.stop_event = job.stop_event
         ex.set_speed(speed)
         ex.verify_each = bool(data.get("verify", True))          # look at every block after placing it, put it right
+
+        def ask(question: dict) -> str | None:
+            choice = job.ask(question)
+            if ST.rec is not None:
+                ST.rec.note("operator_answer", job=job.id, question=question, answer=choice)
+            return choice
+        ex.ask = ask                                              # a person at the robot decides what depth cannot
         ex.mo = dict(ex.mo, guarded_place=guard, routes=routes)
         job.log(f"executing on the real robot at {speed * 100:.0f} % speed, pick routes: {', '.join(routes)} "
                 f"- keep a hand on the E-stop")

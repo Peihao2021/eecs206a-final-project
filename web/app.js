@@ -676,6 +676,7 @@ async function tickJob() {
   if (j.id !== S.jobId) { S.jobId = j.id; S.logNext = 0; logLine(`── ${j.title} ──`, 'g'); return tickJob(); }
   for (const l of j.log) logLine(`${String(l.t.toFixed(1)).padStart(6)}s  ${l.text}`, /ERROR|FAILED/.test(l.text) ? 'e' : '');
   S.logNext = j.log_next;
+  showQuestion(j.state === 'running' ? j.question : null);
   const was = S.jobState;
   S.jobKind = j.kind; S.jobState = j.state;
   const chip = $('#jobChip');
@@ -716,6 +717,28 @@ async function tickJob() {
     }
     updateView();
   }
+}
+// A running job can wait for the operator (e.g. a placement the wrist camera cannot confirm).
+let askId = null;
+function showQuestion(q) {
+  const box = $('#askBox');
+  if (!q) { box.classList.add('hidden'); askId = null; return; }
+  if (q.id === askId) return;
+  askId = q.id;
+  $('#askTitle').textContent = q.title;
+  $('#askText').textContent = q.text;
+  $('#askBtns').replaceChildren(...q.options.map((o, i) => {
+    const b = document.createElement('button');
+    b.textContent = o.label;
+    b.className = i === 0 ? 'go' : 'danger';
+    b.addEventListener('click', async () => {
+      try { await api('/api/job/answer', { id: q.id, choice: o.value }); box.classList.add('hidden'); }
+      catch (e) { toast(e.message, true, 6000); }
+    });
+    return b;
+  }));
+  box.classList.remove('hidden');
+  logLine(`>> waiting for you: ${q.title}`, 'e');
 }
 $('#stopBtn').addEventListener('click', async () => { try { await api('/api/stop', {}); toast('Stop requested.'); } catch (e) { toast(e.message, true); } });
 

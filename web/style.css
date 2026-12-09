@@ -122,3 +122,10 @@ footer { background: #0b0d10; border-top: 1px solid var(--line); display: grid; 
 .switch { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .switch button { border: 0; border-radius: 0; padding: 5px 12px; background: transparent; }
 .switch button.on { background: var(--accent); color: #fff; font-weight: 600; }
+
+/* the running job waits for the operator's answer */
+#askBox { position: absolute; left: 50%; top: 16px; transform: translateX(-50%); z-index: 20; width: min(560px, 92%);
+  background: var(--panel); border: 2px solid var(--warn); border-radius: 10px; padding: 14px 16px; box-shadow: 0 8px 30px #000a; }
+#askBox .t { font-weight: 700; color: var(--warn); margin-bottom: 6px; }
+#askBox #askText { font-size: 13px; line-height: 1.45; margin-bottom: 12px; }
+#askBox .row { display: flex; gap: 10px; flex-wrap: wrap; }

@@ -270,6 +270,28 @@ class BridgeInspection(unittest.TestCase):
                     self.assertIn(1, self.ex.slot_of)
                     self.assertEqual(len(self.views), 3)
 
+    def test_operator_decides_an_undecidable_post(self):
+        from domino import structure
+        for answer in ("continue", "stop"):
+            with self.subTest(answer=answer):
+                self.setUp()
+                self.design = structure.make([("flat", 0, 0, 0), ("upright", 90, 0, 0), ("flat", 0, 0, 0)],
+                                             self.cfg, kinds=["thin"] * 3)
+                self.targets = assembly.target_poses(self.design, self.cfg)
+                self.ex.ask = Mock(return_value=answer)
+                frames = [(0, 0, 0, 0, a) for a in [4.5, 7.5, 12.5]]
+                if answer == "continue":
+                    self.assertEqual(self.check(1, frames), "ok")
+                else:
+                    with self.assertRaises(BoundedPlacement):
+                        self.check(1, frames)
+                self.assertIn(1, self.ex.slot_of)
+                self.ex.ask.assert_called_once()
+                question = self.ex.ask.call_args[0][0]
+                self.assertEqual([o["value"] for o in question["options"]], ["continue", "stop"])
+                self.assertIn("block #1", question["title"])
+                self.assertIn("on block #0", question["text"])
+
     def test_visible_ends_identify_rotated_support_under_a_cap(self):
         from domino import structure
         self.design = structure.make([("flat", 90, 0, 0), ("upright", 90, 0, 2.5), ("flat", 0, 0, 0)],

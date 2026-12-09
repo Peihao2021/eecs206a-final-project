@@ -199,6 +199,7 @@ class Executor:
         self.log = log
         self.on_event = on_event or (lambda e: None)
         self.verify_each = verify
+        self.ask = None                  # callable(question) -> chosen value | None: a person at the robot decides
         self._pace: list[float] | None = []    # measured / planned duration of the first real trajectories
         slots = sum(cfg.inventory.values()) + 48    # stock, plus every unidentified outline of several views
         self.world = PlanningWorld(cfg, slots)
@@ -2762,6 +2763,35 @@ class Executor:
         hi = np.max(centres + extents, axis=0) + margin
         return g.make_T(p=(lo + hi) / 2), hi - lo
 
+    def _operator_confirms(self, structure: Structure, step: A.Step, state: str, views: list[dict]) -> bool:
+        """The wrist camera cannot decide and there is no safe automatic repair: ask the person at the robot.
+        True when they confirm the block stands correctly; the run then treats it as released on target."""
+        if self.ask is None or not self.mo.get("ask_operator", True):
+            return False
+        on = [i for i, _ in structure.supporters(step.block, self.cfg)]
+        where = f"on block{'s' if len(on) > 1 else ''} {', '.join(f'#{i}' for i in on)}" if on else "on the table"
+        doubt = ("its top reads at a different height than planned" if state == "height"
+                 else "the views do not agree on where it is")
+        seen = " / ".join(v["state"] for v in views)
+        self.log(f"  block #{step.block}: the wrist camera cannot decide ({doubt}; views: {seen}) - "
+                 "waiting for the operator")
+        self.emit(type="phase", phase=f"waiting for the operator: block #{step.block}")
+        choice = self.ask({
+            "title": f"Please check block #{step.block}",
+            "text": (f"Block #{step.block} ({step.kind} {step.orient}, {where}) was released, but the wrist camera "
+                     f"could not confirm it after {len(views)} view{'s' if len(views) > 1 else ''} ({doubt}). "
+                     "Look at it on the table: is it at its place, square to the others, not leaning or turned? "
+                     "The robot holds still until you answer. If you straighten the block by hand, keep clear "
+                     "of the arm and answer afterwards."),
+            "options": [{"value": "continue", "label": "It stands correctly - continue"},
+                        {"value": "stop", "label": "Stop the build"}]})
+        if choice == "continue":
+            self.log(f"  operator: block #{step.block} stands correctly - continuing")
+            return True
+        self.bk.check_stop()
+        self.log(f"  operator: stop at block #{step.block}")
+        return False
+
     def check_placed(self, structure: Structure, step: A.Step, placed_ids: list[int]) -> str:
         """One view on a normal release. Require parallax and agreeing evidence before moving a block again."""
         ws = self.cfg["workspace"]
@@ -2842,6 +2872,8 @@ class Executor:
                 and not contradicted and not (state == "unconfirmed" and require_still)):
             self.log(f"  block #{step.block}: the wrist camera could not confirm it ({state}); "
                      "assuming it stands where it was released and continuing")
+            return "ok"
+        if state in ("height", "unconfirmed") and self._operator_confirms(structure, step, state, views):
             return "ok"
         if state in ("height", "unconfirmed"):
             volume = self._release_volume(views, sb.kind, step.orient)
