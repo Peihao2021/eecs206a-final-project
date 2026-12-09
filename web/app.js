@@ -1171,7 +1171,9 @@ function updateReal(j) {
       const xy = v.offset_mm ? `XY ${Math.hypot(...v.offset_mm).toFixed(1)} mm` : '';
       const z = Number.isFinite(v.top_dz_mm) ? `top ΔZ ${v.top_dz_mm.toFixed(1)} mm` : '';
       return [`view ${i + 1} ${v.state}`, xy, z].filter(Boolean).join(', ');
-    }).join(' / ') : '';
+    }).join(' / ') + (check.model ? ` · model (${check.model.views} view(s)): ` + (check.model.present === false ? 'absent'
+      : `${check.model.kind || 'kind ?'}, lean ${Number(check.model.tilt_deg).toFixed(1)}°` +
+        (check.model.confident ? '' : ', not sure')) : '') : '';
   if (j.progress?.build_marker) $('#markerInfo').textContent = markerText(j.progress.build_marker);
   renderSteps($('#realSteps'), (j.progress || {}).steps, (j.progress || {}).current, true); }
 function finishReal(j) {

@@ -2861,13 +2861,15 @@ class Executor:
         if len(views) > 1:
             self.log(f"  block #{step.block} wrist depth: {' / '.join(v['state'] for v in views)} -> {state}")
         model = self._model_check(structure, step, placed_ids, views)
+        model_log = None
         if model is not None:
-            evidence.append({"model": json.loads(json.dumps(
+            model_log = (json.loads(json.dumps(
                 {k: model.get(k) for k in ("present", "kind", "offset_mm", "yaw_error_deg", "tilt_deg", "confident",
                                            "spread_mm", "spread_deg", "costs", "views")}, default=lambda o: o.tolist()
-                if hasattr(o, "tolist") else float(o)))})
+                if hasattr(o, "tolist") else float(o))))
             # assess() names a stock type only with a clear cost margin over every other type.
-            if model["present"] and model["kind"] not in (None, step.kind):
+            # Its hypotheses all stand in the planned orientation, so it cannot name the stock of a fallen block.
+            if state not in ("fallen", "absent") and model["present"] and model["kind"] not in (None, step.kind):
                 if not self._operator_confirms(structure, step, "kind", views, model):
                     raise UncertainPlacement(f"block #{step.block} looks like a {model['kind']} block, not the planned "
                                              f"{step.kind} one; kept in place")
@@ -2877,22 +2879,32 @@ class Executor:
                 off = self.T_base_build[:3, :3].T @ np.r_[np.asarray(model["offset_mm"], float) / 1000, 0.0]
                 near = (np.linalg.norm(off[:2]) <= self.mo["check_tol"]
                         and model["yaw_error_deg"] <= self.mo["check_tol_deg"])
-                state = "ok" if near else "shifted"
-                chosen = dict(first, state=state, pose=np.asarray(model["T"], float), orient=step.orient)
-                self.log(f"  block #{step.block}: depth + RGB edges + appearance over {model['views']} view(s) -> {state}")
+                # The model may only confirm a block as placed. It never authorises a regrasp on its own:
+                # repeated or stale frames count as one view, and its pose is not yet validated for repairs.
+                if near:
+                    state = "ok"
+                    chosen = dict(first, state=state, pose=np.asarray(model["T"], float), orient=step.orient)
+                self.log(f"  block #{step.block}: depth + RGB edges + appearance over {model['views']} view(s) -> "
+                         + ("ok" if near else f"{np.linalg.norm(off[:2]) * 1000:.1f} mm / "
+                                              f"{model['yaw_error_deg']:.1f} deg off; left to the depth checks"))
         result = dict((chosen or first)["surface"])
         result["views"] = evidence
         if chosen is not None:
             # A table block can be localised from its stock footprint even when its
             # height-map outline is incomplete. Record the view used for the decision.
             result["decision_view"] = next((i for i, view in enumerate(views) if view is chosen), "model")
+        if model_log is not None:
+            result["model"] = model_log
+            if result.get("decision_view") == "model":
+                off = self.T_base_build[:3, :3].T @ np.r_[np.asarray(model["offset_mm"], float) / 1000, 0.0]
+                result.update(offset_mm=(off[:2] * 1000).tolist(), yaw_error_deg=float(model["yaw_error_deg"]))
         result["status"] = {"unconfirmed": "unknown", "absent": "missing", "fallen": "missing"}.get(state, state)
         res["blocks"][idx] = result
         for entry, bi in zip(res["blocks"], placed_ids):
             entry["block"] = bi
         res["ok"] = all(entry["status"] in ("ok", "occluded") for entry in res["blocks"]) and state == "ok"
         self._latest_verification = res
-        self.emit(type="placement_check", block=step.block, decision=state, views=evidence)
+        self.emit(type="placement_check", block=step.block, decision=state, views=evidence, model=model_log)
 
         # A bounded height discrepancy or disagreeing contours at this site can be protected as a
         # collision volume. Its dependants must wait, but independent structures can still be built.
