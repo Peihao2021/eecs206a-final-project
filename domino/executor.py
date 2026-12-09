@@ -10,6 +10,7 @@ moves, so an infeasible candidate is discarded without touching anything.
 """
 from __future__ import annotations
 
+import json
 import time
 from collections import Counter
 from itertools import groupby, islice
@@ -22,6 +23,7 @@ from . import assembly as A
 from . import geometry as g
 from . import grasps as G
 from . import perception as pc
+from . import placement_model as PM
 from . import planner as P
 from .backends.base import RobotBackend, RobotError, Stopped
 from .config import Config
@@ -2694,7 +2696,7 @@ class Executor:
                 da = self._release_yaw_difference(measured, step.T_target)
                 state = "ok" if exy <= self.mo["check_tol"] and da <= self.mo["check_tol_deg"] else "shifted"
         return res, {"state": state, "camera": Tbc[:2, 3].copy(), "pose": measured, "orient": orient,
-                     "surface": r}
+                     "surface": r, "frame": frame, "Tbc": Tbc}
 
     @staticmethod
     def _release_yaw_difference(T1, T2):
@@ -2763,7 +2765,7 @@ class Executor:
         hi = np.max(centres + extents, axis=0) + margin
         return g.make_T(p=(lo + hi) / 2), hi - lo
 
-    def _operator_confirms(self, structure: Structure, step: A.Step, state: str, views: list[dict]) -> bool:
+    def _operator_confirms(self, structure: Structure, step: A.Step, state: str, views: list[dict], model=None) -> bool:
         """The wrist camera cannot decide and there is no safe automatic repair: ask the person at the robot.
         True when they confirm the block stands correctly; the run then treats it as released on target."""
         if self.ask is None or not self.mo.get("ask_operator", True):
@@ -2771,6 +2773,7 @@ class Executor:
         on = [i for i, _ in structure.supporters(step.block, self.cfg)]
         where = f"on block{'s' if len(on) > 1 else ''} {', '.join(f'#{i}' for i in on)}" if on else "on the table"
         doubt = ("its top reads at a different height than planned" if state == "height"
+                 else f"it looks like a {model['kind']} block" if state == "kind"
                  else "the views do not agree on where it is")
         seen = " / ".join(v["state"] for v in views)
         self.log(f"  block #{step.block}: the wrist camera cannot decide ({doubt}; views: {seen}) - "
@@ -2791,6 +2794,31 @@ class Executor:
         self.bk.check_stop()
         self.log(f"  operator: stop at block #{step.block}")
         return False
+
+    def _model_check(self, structure: Structure, step: A.Step, placed_ids: list[int], views: list[dict]):
+        """Render-and-compare of the released block over every view taken (see placement_model)."""
+        if not self.mo.get("placement_model", True) or not hasattr(PM, "assess"):
+            return None
+        frames = [v for v in views if v.get("frame") is not None]
+        if not frames:
+            return None
+        try:
+            pm_views = [PM.View(v["frame"].color, v["frame"].depth, v["frame"].K, v["Tbc"]) for v in frames]
+            others = []
+            for j in placed_ids:
+                if j == step.block or j not in self.slot_of:
+                    continue
+                sbj = next((s for s in self.supply if s.idx == self.slot_of[j]), None)
+                if sbj is not None:
+                    others.append(PM.Box(sbj.T, self.cfg.dims_for(sbj.kind) / 2))
+            half = self.cfg.dims_for(step.kind) / 2
+            corners = (PM._CORNERS * half) @ step.T_target[:3, :3].T + step.T_target[:3, 3]
+            dims = {k: self.cfg.dims_for(k) for k in self.cfg.block_kinds}
+            table = self.table_build or self.table
+            return PM.assess(pm_views, table, others, step.T_target, step.kind, dims, float(corners[:, 2].min()))
+        except Exception as e:  # noqa: BLE001 - the model only adds evidence; never let it break a check
+            self.log(f"  placement model skipped ({e.__class__.__name__}: {e})")
+            return None
 
     def check_placed(self, structure: Structure, step: A.Step, placed_ids: list[int]) -> str:
         """One view on a normal release. Require parallax and agreeing evidence before moving a block again."""
@@ -2832,12 +2860,31 @@ class Executor:
         state = chosen["state"] if chosen is not None else "unconfirmed"
         if len(views) > 1:
             self.log(f"  block #{step.block} wrist depth: {' / '.join(v['state'] for v in views)} -> {state}")
+        model = self._model_check(structure, step, placed_ids, views)
+        if model is not None:
+            evidence.append({"model": json.loads(json.dumps(
+                {k: model.get(k) for k in ("present", "kind", "offset_mm", "yaw_error_deg", "tilt_deg", "confident",
+                                           "spread_mm", "spread_deg", "costs", "views")}, default=lambda o: o.tolist()
+                if hasattr(o, "tolist") else float(o)))})
+            if model["present"] and model["kind"] not in (None, step.kind) and model["confident"]:
+                if not self._operator_confirms(structure, step, "kind", views, model):
+                    raise UncertainPlacement(f"block #{step.block} looks like a {model['kind']} block, not the planned "
+                                             f"{step.kind} one; kept in place")
+            elif (state in ("unconfirmed", "height") and model["present"] and model["confident"]
+                  and model["kind"] == step.kind and model["tilt_deg"] <= self.mo.get("model_tilt_deg", 4.0)):
+                # Depth outlines could not decide; depth, RGB edges and appearance over all views can.
+                off = self.T_base_build[:3, :3].T @ np.r_[np.asarray(model["offset_mm"], float) / 1000, 0.0]
+                near = (np.linalg.norm(off[:2]) <= self.mo["check_tol"]
+                        and model["yaw_error_deg"] <= self.mo["check_tol_deg"])
+                state = "ok" if near else "shifted"
+                chosen = dict(first, state=state, pose=np.asarray(model["T"], float), orient=step.orient)
+                self.log(f"  block #{step.block}: depth + RGB edges + appearance over {model['views']} view(s) -> {state}")
         result = dict((chosen or first)["surface"])
         result["views"] = evidence
         if chosen is not None:
             # A table block can be localised from its stock footprint even when its
             # height-map outline is incomplete. Record the view used for the decision.
-            result["decision_view"] = next(i for i, view in enumerate(views) if view is chosen)
+            result["decision_view"] = next((i for i, view in enumerate(views) if view is chosen), "model")
         result["status"] = {"unconfirmed": "unknown", "absent": "missing", "fallen": "missing"}.get(state, state)
         res["blocks"][idx] = result
         for entry, bi in zip(res["blocks"], placed_ids):

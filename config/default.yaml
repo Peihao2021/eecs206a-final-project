@@ -143,6 +143,9 @@ motion:
                                # than planned. false: log it and keep building (one-shot demo)
   ask_operator: true           # real robot: when a placement check cannot decide and would keep the block as an
                                # obstacle or stop, ask the person at the robot in the UI whether it stands correctly
+  placement_model: true        # after each release, also judge the block by rendering the known blocks into every
+                               # check view (depth + RGB edges + appearance): stock type, heading, lean, position
+  model_tilt_deg: 4.0          # a lean the model may accept as standing
   knock_mode: auto             # auto | inplace | staging  (where upright blocks get knocked over)
   push_height: 0.040
   push_standoff: 0.012
