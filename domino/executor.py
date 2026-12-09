@@ -2824,8 +2824,13 @@ class Executor:
         # wrong place (a neighbour placed next would hit it); also a thin upper post that turned between views.
         # Views that only lose depth, contradict each other or read a top low are mostly depth noise.
         surfaces = [v["surface"] for v in views]
-        raised = any(s.get("top_dz_mm", 0.0) >= 2.0 or s.get("top_tilt_deg", 0.0) >= 4.0
-                     or s.get("top_rise_mm", 0.0) >= 5.0 for s in surfaces)
+        # A plane fitted to a narrow top (a thin post: 10 x 25 mm, 6 mm wide inside the rim) has no
+        # usable slope: lab views of posts confirmed upright read 8-15 deg and up to 6 mm rise. Only its
+        # height is evidence there.
+        lo, hi = boxes[idx]
+        narrow_top = min(hi[0] - lo[0], hi[1] - lo[1]) < 15.0
+        raised = any(s.get("top_dz_mm", 0.0) >= 2.0 or not narrow_top and (
+                     s.get("top_tilt_deg", 0.0) >= 4.0 or s.get("top_rise_mm", 0.0) >= 5.0) for s in surfaces)
         seen = [v for v in views if v["state"] != "unknown"]
         contradicted = state == "unconfirmed" and (
             any(v["state"] in ("fallen", "absent") or (v["surface"].get("visible")

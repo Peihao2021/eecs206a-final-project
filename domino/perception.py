@@ -108,6 +108,24 @@ def fit_table(P: np.ndarray, z_guess: float | None = None, band: float = 0.006) 
     return plane
 
 
+def _top_valley(pts: np.ndarray, z: np.ndarray, c: np.ndarray, yaw: float, length: float) -> float:
+    """Depth [m] of a dip across the middle of a top, below the lower of its two ends.
+
+    Two standing blocks a few mm apart: the slot between them is blind to an oblique camera and
+    reads a few mm below their tops instead of table height, so the pair passes as one wider top.
+    """
+    a = (pts - c) @ np.array([np.cos(yaw), np.sin(yaw)])
+    edges = np.linspace(-length / 2, length / 2, 13)
+    level = np.full(12, np.nan)
+    for i in range(12):
+        sel = (a >= edges[i]) & (a < edges[i + 1])
+        if np.count_nonzero(sel) >= 3:
+            level[i] = np.percentile(z[sel], 75)
+    if not all(np.isfinite(level[s]).any() for s in (slice(1, 5), slice(7, 11), slice(3, 9))):
+        return 0.0
+    return float(min(np.nanmax(level[1:5]), np.nanmax(level[7:11])) - np.nanmin(level[3:9]))
+
+
 def _pca_rect(pts: np.ndarray) -> tuple[np.ndarray, float, float, float]:
     """(centre, yaw, long, short) of the oriented rectangle around 2D points (robust to stray cells)."""
     c = pts.mean(0)
@@ -746,6 +764,10 @@ def detect_blocks(frame, T_base_cam: np.ndarray, cfg: Config, roi: np.ndarray | 
                     area = core_stats[best, cv2.CC_STAT_AREA]
             pts = np.column_stack([xx[comp], yy[comp]]).astype(np.float64) * cell + [x0 + cell / 2, y0 + cell / 2]
             c0, yaw0, le, se = _pca_rect(pts)
+            if uniform and top_count == 1 and _top_valley(pts, hmap[comp], c0, yaw0, le) >= 0.003:
+                # Lab tops of single blocks dip at most ~2 mm; two thin posts 10 mm apart read as
+                # one 30 x 25 mm top (a thick one with stereo bleed) with a 4-6 mm valley between them.
+                top_count = 2
             side = cv2.pointPolygonTest(roi_cv, (float(c0[0]), float(c0[1])), True)     # > 0 inside [m]
             if side < 0:
                 if side > -0.03 and area > 0.6 * A_min:
