@@ -672,3 +672,4 @@ html[data-theme="light"] .xmark{text-shadow:0 3px 12px rgba(255,255,255,.8)}
   .steps3{grid-template-columns:1fr}.st-arrow{transform:rotate(90deg);justify-self:center;line-height:1}
   .goal-res{padding:22px}.gr-head h3{font-size:1.6rem}.wb{padding:22px;gap:14px}.wb h3{font-size:1.25rem}.lead-xl{font-size:1.1rem!important}}
 @media (max-width:480px){.wh-grid,.gr-stats,.before-after{grid-template-columns:1fr}}
+.wb-list{grid-template-columns:repeat(3,1fr)}@media (max-width:1000px){.wb-list{grid-template-columns:1fr}}

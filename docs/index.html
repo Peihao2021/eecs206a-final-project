@@ -13,7 +13,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/style.css?v=202612190514">
+<link rel="stylesheet" href="css/style.css?v=202612190522">
 </head>
 <body data-page="home">
 <div class="progress" id="progress"></div>
@@ -146,25 +146,21 @@
   <div class="wrap">
     <div class="section-head reveal">
       <span class="kicker">03</span>
-      <h2>Technical approach</h2>
-      <p class="lead-xl">The same program drives the MuJoCo twin and the real UR7e. Each piece below opens its detailed page with real outputs and the math behind it.</p>
+      <h2>Highlights</h2>
+      <p class="lead-xl">The three goals we set out with, and what the system does to meet each one.</p>
     </div>
     <div class="wb-list">
       <a class="wb reveal" href="how.html#stage-design" data-fallback="card-buildable">
         <span class="wb-n">1</span>
-        <div><span class="wb-tag">Design check</span><h3>Design validation</h3><p>Design rules, a build order the gripper can actually execute, and a physics test with every block misplaced by 2.5 mm. A design that fails is rejected with a plain-English reason.</p><i class="wb-go">How it works →</i></div>
-      </a>
-      <a class="wb reveal" href="how.html#stage-see" data-fallback="card-perception">
-        <span class="wb-n">2</span>
-        <div><span class="wb-tag">Calibration & perception</span><h3>Calibration and perception</h3><p>One ArUco tag calibrates the wrist camera to the robot; a 1 mm height map then finds thin and thick blocks anywhere in the supply area.</p><i class="wb-go">How it works →</i></div>
+        <div><span class="wb-tag">Customizable</span><h3>Design any structure in the browser</h3><p>Lay out thin and thick blocks, stacked on several levels, in a 3D editor. Before anything moves, the system checks that the design can stand and that the gripper can actually build it, and explains why if not.</p><i class="wb-go">How it works →</i></div>
       </a>
       <a class="wb reveal" href="how.html#stage-plan" data-fallback="card-ik">
-        <span class="wb-n">3</span>
-        <div><span class="wb-tag">Motion planning</span><h3>Motion planning</h3><p>Closed-form IK, a collision world built from the scan, RRT-Connect and our own time scaling. Each pick-and-place is planned in full before the arm moves.</p><i class="wb-go">How it works →</i></div>
+        <span class="wb-n">2</span>
+        <div><span class="wb-tag">Safe</span><h3>Rehearsed in simulation before the robot moves</h3><p>The build runs first in a MuJoCo twin of the scanned table. Every motion is planned and collision-checked in advance, so unsafe joint poses are ruled out before the real arm moves.</p><i class="wb-go">How it works →</i></div>
       </a>
       <a class="wb reveal" href="how.html#stage-check" data-fallback="card-verify">
-        <span class="wb-n">4</span>
-        <div><span class="wb-tag">Pick routes & verification</span><h3>Verification and recovery</h3><p>Five pick routes bring a block into the pose the design needs; after each release the wrist camera checks it and repairs it when two views agree it is off.</p><i class="wb-go">How it works →</i></div>
+        <span class="wb-n">3</span>
+        <div><span class="wb-tag">Resilient</span><h3>Finds and fixes its own mistakes</h3><p>After every release the wrist camera checks the block. Tilted, shifted or knocked-over blocks are corrected, including ones disturbed by hand during the build.</p><i class="wb-go">How it works →</i></div>
       </a>
     </div>
   </div>
@@ -177,8 +173,8 @@
 
 <div class="lightbox" id="lightbox"><img alt=""><button aria-label="Close">×</button></div>
 
-<script src="js/main.js?v=202612190514"></script>
-<script type="module" src="js/theme.js?v=202612190514"></script>
-<script type="module" src="js/hero.js?v=202612190514"></script>
+<script src="js/main.js?v=202612190522"></script>
+<script type="module" src="js/theme.js?v=202612190522"></script>
+<script type="module" src="js/hero.js?v=202612190522"></script>
 </body>
 </html>
