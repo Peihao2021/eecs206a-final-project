@@ -1,0 +1,165 @@
+{
+ "tol_mm": 5.0,
+ "tol_deg": 7.0,
+ "window_mm": [
+  120,
+  90
+ ],
+ "block_mm": [
+  50,
+  25,
+  10
+ ],
+ "shifted": {
+  "views": [
+   {
+    "state": "shifted",
+    "measured": {
+     "x": 6.08,
+     "y": 4.82,
+     "yaw": 6.43
+    },
+    "truth": {
+     "x": 6.16,
+     "y": 4.81,
+     "yaw": 6.35
+    },
+    "camera": {
+     "x": 0.0,
+     "y": -0.0,
+     "z": 290.0
+    },
+    "surface": {
+     "status": "shifted",
+     "offset_mm": [
+      6.0794379811286445,
+      4.822458084877984
+     ],
+     "yaw_error_deg": 6.685892381568735,
+     "top_dz_mm": -0.6090851260137589
+    },
+    "height": "assets/views/s0_height.png",
+    "rgb": "assets/views/s0_rgb.jpg",
+    "target_yaw": 0.0
+   },
+   {
+    "state": "shifted",
+    "measured": {
+     "x": 6.08,
+     "y": 4.93,
+     "yaw": 6.37
+    },
+    "truth": {
+     "x": 6.16,
+     "y": 4.81,
+     "yaw": 6.35
+    },
+    "camera": {
+     "x": -55.0,
+     "y": 0.0,
+     "z": 420.0
+    },
+    "surface": {
+     "status": "shifted",
+     "offset_mm": [
+      6.081905326623607,
+      4.930307876054446
+     ],
+     "yaw_error_deg": 6.073324767872403,
+     "top_dz_mm": -0.5301741541532625
+    },
+    "height": "assets/views/s1_height.png",
+    "rgb": "assets/views/s1_rgb.jpg",
+    "target_yaw": 0.0
+   }
+  ],
+  "agree": {
+   "a": "shifted",
+   "b": "shifted",
+   "cam_dist_mm": 54.99790039121488,
+   "dpos_mm": 0.10787801073337855,
+   "dyaw_deg": 0.05608355900510947,
+   "result": true,
+   "check_no": 0
+  },
+  "decision": "ended up 7.8 mm / 6 deg from its target in two views",
+  "retries": [
+   "ended up 5.9 mm / 0 deg from its target in two views",
+   "ok"
+  ],
+  "final": {
+   "state": "ok",
+   "measured": {
+    "x": 0.01,
+    "y": 0.09,
+    "yaw": 0.38
+   },
+   "truth": {
+    "x": 0.2,
+    "y": -0.01,
+    "yaw": -0.09
+   },
+   "camera": {
+    "x": 0.0,
+    "y": -0.0,
+    "z": 290.0
+   },
+   "surface": {
+    "status": "ok",
+    "offset_mm": [
+     0.0065109741779636665,
+     0.09297943382374307
+    ],
+    "yaw_error_deg": 0.037198913927158336,
+    "top_dz_mm": -0.5746822218257546
+   },
+   "height": "assets/views/f0_height.png",
+   "rgb": "assets/views/f0_rgb.jpg",
+   "target_yaw": 0.0
+  },
+  "log": [
+   "block #0 wrist depth: shifted / shifted -> shifted",
+   "block #0 ended up 7.8 mm / 6 deg from its target in two views - doing this step again",
+   "retry block #0: command XY correction [3.7, -4.6] mm in base coordinates",
+   "block #0 wrist depth: shifted / shifted -> shifted",
+   "block #0 ended up 5.9 mm / 0 deg from its target in two views - doing this step again",
+   "check: block #0 matches its target, top -0.6 mm from design height",
+   "Verifying the structure - wrist depth vs. expected height map"
+  ]
+ },
+ "ok": {
+  "views": [
+   {
+    "state": "ok",
+    "measured": {
+     "x": -0.0,
+     "y": 0.01,
+     "yaw": 0.67
+    },
+    "truth": {
+     "x": -0.24,
+     "y": 0.01,
+     "yaw": 0.35
+    },
+    "camera": {
+     "x": 0.0,
+     "y": -0.0,
+     "z": 290.0
+    },
+    "surface": {
+     "status": "ok",
+     "offset_mm": [
+      -0.0012277707525512307,
+      0.008821049729491591
+     ],
+     "yaw_error_deg": 0.11094741685054192,
+     "top_dz_mm": -0.605865872783436
+    },
+    "height": "assets/views/o0_height.png",
+    "rgb": "assets/views/o0_rgb.jpg",
+    "target_yaw": 0.0
+   }
+  ],
+  "decision": "ok"
+ }
+}
