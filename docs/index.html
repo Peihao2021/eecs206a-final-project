@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Domino Builder · Autonomous Construction of User-Designed 3D Block Structures</title>
+<meta name="description" content="EECS 206A Team 24: design a 3D block structure in the browser, verify it in a MuJoCo twin, and watch a UR7e build it with a motion, perception and calibration stack written from scratch (no MoveIt).">
+<meta property="og:title" content="Domino Builder · EECS 206A Team 24">
+<meta property="og:description" content="Design it in the browser. Verify it in a MuJoCo twin. A UR7e builds it with our own planning, perception and calibration stack.">
+<meta property="og:image" content="assets/img/pipeline.jpg">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='4' y='10' width='7' height='18' rx='1' fill='%23565c66'/%3E%3Crect x='21' y='10' width='7' height='18' rx='1' fill='%23565c66'/%3E%3Crect x='2' y='5' width='28' height='5' rx='1' fill='%23b0703f'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="nav" id="nav">
+  <a class="brand" href="#top"><span class="brand-mark"><i></i><i></i><i></i></span>Domino Builder</a>
+  <nav class="nav-links" id="navLinks">
+    <a href="#demo">Demo</a>
+    <a href="#stack">Our Stack</a>
+    <a href="#intro">Introduction</a>
+    <a href="#pipeline">Pipeline</a>
+    <a href="#design">Design</a>
+    <a href="#implementation">Implementation</a>
+    <a href="#results">Results</a>
+    <a href="#conclusion">Conclusion</a>
+    <a href="#faq">Q&amp;A</a>
+    <a href="#team">Team</a>
+  </nav>
+  <a class="nav-cta" href="https://github.com/Peihao2021/eecs206a-final-project" target="_blank" rel="noopener">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+    Code
+  </a>
+  <button class="nav-toggle" id="navToggle" aria-label="Menu"><span></span><span></span></button>
+</header>
+
+<!-- ============================== HERO ============================== -->
+<section class="hero" id="top">
+  <canvas id="heroCanvas" aria-hidden="true"></canvas>
+  <div class="hero-glow"></div>
+  <div class="hero-inner">
+    <div class="eyebrow reveal">EECS 206A · Team 24 · Fall 2026</div>
+    <h1 class="reveal">Autonomous Construction of<br><span class="grad">User-Designed 3D Block Structures</span></h1>
+    <p class="lede reveal">Design a structure in the browser. Prove it is buildable and stable. Rehearse it in a MuJoCo twin. Then a UR7e with a wrist RGB-D camera finds the blocks on the table and builds it, checking every placement and repairing its own mistakes.</p>
+    <p class="lede-strong reveal">The robot never calls MoveIt. Inverse kinematics, collision checking, RRT-Connect, time scaling, perception and calibration are all our own code.</p>
+    <div class="hero-actions reveal">
+      <a class="btn primary" href="#demo">Watch it build <span class="arrow">→</span></a>
+      <a class="btn ghost" href="#stack">What is under the hood</a>
+    </div>
+    <div class="hero-meta reveal">Peihao Li · Xin Wen · Shane Guo · Zichao Liang · Hao Jiang</div>
+  </div>
+  <div class="hero-caption">Live WebGL replay of our 6-block <em>Capped double bridge</em> preset: three thick posts, two thin beams, one thin cap.</div>
+  <a class="scroll-cue" href="#demo" aria-label="Scroll down"><span></span></a>
+</section>
+
+<!-- ============================== STATS ============================== -->
+<section class="stats">
+  <div class="stat reveal"><b data-count="0">0</b><span>MoveIt calls. Planning is ours end to end</span></div>
+  <div class="stat reveal"><b data-count="16000" data-suffix="+">0</b><span>lines of our own Python &amp; JS</span></div>
+  <div class="stat reveal"><b data-count="1">0</b><span>codebase shared by the MuJoCo twin and the real robot</span></div>
+  <div class="stat reveal"><b data-count="5">0</b><span>pick routes, including flipping a block in hand</span></div>
+  <div class="stat reveal"><b data-count="2">0</b><span>agreeing camera views required before any repair</span></div>
+</section>
+
+<!-- ============================== DEMO ============================== -->
+<section class="section" id="demo">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">01 · Demo</span>
+      <h2>From a click in the browser to blocks on the table</h2>
+      <p>The full real-robot run first, then sped-up clips of each capability recorded in the lab. Every clip runs the same program: the web UI, the MuJoCo twin and the real robot share one executor.</p>
+    </div>
+
+    <div class="feature-video reveal">
+      <div class="fv-frame">
+        <iframe src="https://drive.google.com/file/d/12NB5J4uUrlxr_2vhk_Hmli5OaUqmkqz2/preview" allow="autoplay; fullscreen" allowfullscreen loading="lazy" title="Real robot execution video"></iframe>
+      </div>
+      <div class="fv-label"><span class="dot live"></span>Real robot execution: full run on the UR7e + Hand-E <a href="https://drive.google.com/file/d/12NB5J4uUrlxr_2vhk_Hmli5OaUqmkqz2/view" target="_blank" rel="noopener">open video ↗</a></div>
+    </div>
+
+    <div class="demo-groups">
+      <div class="dgroup reveal">
+        <div class="dg-head"><span class="dg-n">A</span><h3>User-friendly UI</h3><p>Design a structure in the editor, calibrate in one click.</p></div>
+        <div class="dg-media">
+          <figure class="vcard"><video data-src="assets/video/design.mp4" poster="assets/video/design.jpg" muted loop playsinline preload="none"></video>
+            <figcaption><b>Customizable structure design</b> Click blocks onto the plate (upright, on edge or flat). The panel checks buildability and stability live, here for a 10-block, 155 mm tall design.</figcaption></figure>
+          <figure class="vcard"><video data-src="assets/video/calibration.mp4" poster="assets/video/calibration.jpg" muted loop playsinline preload="none"></video>
+            <figcaption><b>Calibration in one click</b> About 16 wrist views of one ArUco tag give the hand-eye transform, depth scale and table plane.</figcaption></figure>
+        </div>
+      </div>
+      <div class="dgroup reveal">
+        <div class="dg-head"><span class="dg-n">B</span><h3>Perception &amp; planning</h3><p>Find randomly placed blocks, then plan every pick and place.</p></div>
+        <div class="dg-media">
+          <figure class="vcard"><video data-src="assets/video/scan.mp4" poster="assets/video/scan.jpg" muted loop playsinline preload="none"></video>
+            <figcaption><b>Layout scan</b> The wrist RGB-D camera sweeps the supply area and identifies thin and thick blocks and their poses.</figcaption></figure>
+          <figure class="vcard"><video data-src="assets/video/scan-plan.mp4" poster="assets/video/scan-plan.jpg" muted loop playsinline preload="none"></video>
+            <figcaption><b>Path planning</b> From the scanned stock, each pick-and-place cycle is planned and collision-checked before the arm moves.</figcaption></figure>
+        </div>
+      </div>
+      <div class="dgroup reveal">
+        <div class="dg-head"><span class="dg-n">C</span><h3>Simulation verification</h3><p>Test the layout in simulation and rule out unsafe robot poses.</p></div>
+        <div class="dg-media">
+          <figure class="vcard"><video data-src="assets/video/simulation.mp4" poster="assets/video/simulation.jpg" muted loop playsinline preload="none"></video>
+            <figcaption><b>Twin rollout</b> The scanned table is rebuilt in MuJoCo and the whole build is rehearsed with physics, using the same executor as the real robot.</figcaption></figure>
+          <figure class="vcard img-card"><div class="danger"><img src="assets/img/wrist-camera.jpg" alt="Wrist camera close to the table in a dangerous joint pose"><span class="xmark">✕</span></div>
+            <figcaption><b>Dangerous joint pose</b> Poses like this one, with the camera mount brushing the table, are rejected by the planning world before they ever reach the robot.</figcaption></figure>
+        </div>
+      </div>
+      <div class="dgroup reveal">
+        <div class="dg-head"><span class="dg-n">D</span><h3>Failure recovery</h3><p>Detect and correct tilted blocks; restore blocks disturbed by hand.</p></div>
+        <div class="dg-media">
+          <figure class="vcard"><video data-src="assets/video/tilted.mp4" poster="assets/video/tilted.jpg" muted loop playsinline preload="none"></video>
+            <figcaption><b>Correct a tilted block</b> After each release the wrist camera checks the block and re-grasps it in place when two views agree it is off.</figcaption></figure>
+          <figure class="vcard"><video data-src="assets/video/restore.mp4" poster="assets/video/restore.jpg" muted loop playsinline preload="none"></video>
+            <figcaption><b>Restore a knocked-over block</b> A post is knocked over by hand; the robot sees it lying down and stands it back up.</figcaption></figure>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== STACK ============================== -->
+<section class="section stack-section" id="stack">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">02 · Under the hood</span>
+      <h2>We did not use MoveIt.<br><span class="grad">Every layer between your design and the joint trajectory is ours.</span></h2>
+      <p>Building a structure is easy to describe and hard to do reliably: blocks are 10 mm thick, the gripper only toggles open or closed, the supply is scattered at random, and one bad release topples everything above it. Off-the-shelf defaults could not give us the guarantees we needed, so we wrote the stack ourselves. ROS 2 is used only as a thin I/O bridge.</p>
+    </div>
+
+    <div class="compare reveal">
+      <div class="compare-col them">
+        <h4>What a default MoveIt setup gives you</h4>
+        <ul>
+          <li>MoveIt <code>plan()</code> with the default OMPL planner and a numerical (KDL) IK plugin</li>
+          <li>Default time parameterization of the planned path</li>
+          <li>A planning scene you fill in by hand</li>
+          <li>Execution is open-loop unless you add your own checks</li>
+          <li>Simulation and hardware configured separately</li>
+        </ul>
+      </div>
+      <div class="compare-vs">vs</div>
+      <div class="compare-col us">
+        <h4>Domino Builder</h4>
+        <ul>
+          <li>Closed-form UR IK: up to 8 branches, FK-verified, ranked and collision-filtered</li>
+          <li>Curvature- and acceleration-bounded time scaling with forward/backward passes</li>
+          <li>Blocks found anywhere in the supply area from a wrist depth height map</li>
+          <li>Closed loop: every release is checked from two views and repaired</li>
+          <li>One executor and one <code>RobotBackend</code> interface for MuJoCo and the real UR7e</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- layered stack -->
+    <div class="layers reveal" id="layers">
+      <div class="layer" data-k="ui"><span class="ln">L7</span><div><b>Web UI</b><em>FastAPI + three.js · design, simulate, real-robot console</em></div><span class="file">server.py · web/</span></div>
+      <div class="layer" data-k="asm"><span class="ln">L6</span><div><b>Structure planning</b><em>design rules · DFS assembly order · staged physics with ±2.5 mm misplacement</em></div><span class="file">structure.py · assembly.py</span></div>
+      <div class="layer" data-k="task"><span class="ln">L5</span><div><b>Task planning</b><em>stock choice · 5 pick routes · rescans · partial builds</em></div><span class="file">executor.py</span></div>
+      <div class="layer" data-k="motion"><span class="ln">L4</span><div><b>Motion planning</b><em>grasp families · analytic IK · MuJoCo collision world · RRT-Connect · Cartesian lines · time scaling</em></div><span class="file">grasps · kinematics · world · planner</span></div>
+      <div class="layer" data-k="percep"><span class="ln">L3</span><div><b>Perception &amp; verification</b><em>height-map block detector · multi-view placement check · render-and-compare</em></div><span class="file">perception.py · placement_model.py</span></div>
+      <div class="layer" data-k="calib"><span class="ln">L2</span><div><b>Calibration</b><em>hand-eye AX = XB + LM refinement · depth scale · force touch-off</em></div><span class="file">calibration.py</span></div>
+      <div class="layer" data-k="backend"><span class="ln">L1</span><div><b>Backends</b><em>MuJoCo twin ⇄ real UR7e through one interface</em></div><span class="file">backends/sim.py · backends/ros.py</span></div>
+      <div class="layer ros" data-k="ros"><span class="ln">ROS 2</span><div><b>Thin bridge only</b><em>joint states · RealSense RGB-D · wrist wrench · one <code>FollowJointTrajectory</code> action</em></div><span class="file">bridge/ros2_bridge.py</span></div>
+      <div class="layers-note">Everything above the dashed line is our code. The main program does not import ROS at all.</div>
+    </div>
+
+    <h3 class="sub reveal">Eight things we built that a robot arm does not do by default</h3>
+
+    <div class="cards">
+
+      <!-- 1 IK -->
+      <article class="card reveal">
+        <div class="viz"><canvas id="vizIK" width="560" height="300"></canvas></div>
+        <div class="card-body">
+          <span class="tag">Motion · kinematics.py</span>
+          <h4>Closed-form IK, not a numerical solver</h4>
+          <p>We solve the UR7e's DH chain analytically: shoulder × elbow × wrist gives up to <b>8 exact solutions</b>, each checked by forward kinematics to 10<sup>-6</sup>. Every joint is unwrapped to the 2π-equivalent nearest the previous pose, solutions past limits (or an elbow beyond 155°) are dropped, and the rest are ranked by <code>max|q−seed| + 0.2·Σ|q−seed|</code>. The first <b>collision-free</b> one wins, so the arm never flips branches mid-task.</p>
+          <p class="viz-cap">Illustration: two arm branches reach the same fingertip pose; the one closest to the current configuration is chosen.</p>
+        </div>
+      </article>
+
+      <!-- 2 collision -->
+      <article class="card reveal">
+        <div class="viz viz-margins">
+          <div class="margin-row"><span>Free motion</span><i style="--w:40%"></i><b>10 mm</b></div>
+          <div class="margin-row"><span>Carrying a block</span><i style="--w:60%"></i><b>15 mm</b></div>
+          <div class="margin-row"><span>Camera bracket ↔ robot</span><i style="--w:100%"></i><b>25 mm</b></div>
+          <div class="margin-row"><span>Camera ↔ table / blocks</span><i style="--w:60%"></i><b>15 mm</b></div>
+          <div class="margin-row"><span>Self-collision</span><i style="--w:60%"></i><b>15 mm</b></div>
+          <div class="margin-row hot"><span>Fingers during contact</span><i style="--w:3%"></i><b>0.5–0.8 mm</b></div>
+        </div>
+        <div class="card-body">
+          <span class="tag">Motion · world.py</span>
+          <h4>A planning world that knows what the camera saw</h4>
+          <p><code>PlanningWorld</code> is a kinematics-only MuJoCo model of the arm, Hand-E, our measured camera bracket, the fitted (possibly tilted) table plane and every scanned block. A bounding-sphere broad phase feeds exact convex distances from <code>mj_geomDistance</code>. The held block rides on the TCP and is checked against the table, other blocks and the robot itself, with per-situation safety margins.</p>
+        </div>
+      </article>
+
+      <!-- 3 RRT -->
+      <article class="card reveal wide">
+        <div class="viz"><canvas id="vizRRT" width="900" height="380"></canvas><button class="replay" data-replay="rrt">↻ replay</button></div>
+        <div class="card-body">
+          <span class="tag">Motion · planner.py</span>
+          <h4>RRT-Connect + shortcutting + Cartesian straight lines</h4>
+          <p>If the straight joint-space line is collision-free (checked every 0.01 rad) we take it. Otherwise two trees grow from start and goal and swap every round (step 0.25 rad, 70 % of samples in the start-goal box ±0.8 rad, 2 mm extra margin), then <b>150 shortcut passes</b> smooth the path. Approach, lift and set-down are <b>Cartesian straight lines</b> in 4 mm steps seeded by the previous IK. A whole pick-and-place cycle (9 segments) is planned <b>before the arm moves</b>; any failure rolls back to the next candidate block.</p>
+          <p class="viz-cap">Live: the same RRT-Connect algorithm running in your browser on a 2-D toy world.</p>
+        </div>
+      </article>
+
+      <!-- 4 time scaling -->
+      <article class="card reveal">
+        <div class="viz"><canvas id="vizTS" width="560" height="300"></canvas><button class="replay" data-replay="ts">↻ replay</button></div>
+        <div class="card-body">
+          <span class="tag">Motion · planner.retime</span>
+          <h4>Our own time scaling</h4>
+          <p>The path is densified to ≤ 0.02 rad and corner-smoothed. Each point gets a speed cap: the minimum of joint speed <code>v<sub>max</sub>/|q′|</code>, curvature <code>√(0.5·a<sub>max</sub>/|κ|)</code> and an optional TCP speed. A forward and a backward pass enforce acceleration limits with zero speed at both ends. Contact moves are capped at 0.06 m/s, so the speed slider only makes the free-space transfers faster.</p>
+          <p class="viz-cap">Illustration: speed cap (dashed), forward pass, backward pass, final profile.</p>
+        </div>
+      </article>
+
+      <!-- 5 perception -->
+      <article class="card reveal">
+        <div class="viz compare-slider" id="cmpPercep">
+          <img src="assets/img/supply-rgb.jpg" alt="Wrist RGB image of the supply area">
+          <div class="cmp-top"><img src="assets/img/detections-dbg.jpg" alt="Detected blocks with labels"></div>
+          <div class="cmp-handle"><span>⇆</span></div>
+          <span class="cmp-l">RGB</span><span class="cmp-r">detections</span>
+        </div>
+        <div class="card-body">
+          <span class="tag">Perception · perception.py</span>
+          <h4>Geometry first, colour second</h4>
+          <p>Five depth frames are median-fused and moved into the robot base frame through the hand-eye transform. A trimmed least-squares <b>table fit</b> sets the reference; points become a 1 mm <b>height map</b>, sliced into layers by the theoretical block heights (50 / 20–25 / 10 mm). Connected regions get a PCA box and a <b>Gauss-Newton fit of a known-size rectangle</b> with Huber weights. Thin vs thick is decided by size and height; colour only breaks near-ties, relative to other blocks in the same image.</p>
+          <p class="viz-cap">Drag the handle: real wrist frame from our lab session.</p>
+        </div>
+      </article>
+
+      <!-- 6 verification -->
+      <article class="card reveal">
+        <div class="viz"><canvas id="vizViews" width="560" height="300"></canvas></div>
+        <div class="card-body">
+          <span class="tag">Verification · executor.py</span>
+          <h4>Two views must agree before the robot touches a placed block</h4>
+          <p>After every release the wrist camera compares a 1 mm height map of the build area to where the block should be (5 mm / 7° tolerance) and labels it <em>placed</em>, <em>shifted</em>, <em>fallen</em> or <em>missing</em>. Any repair needs a second view taken <b>≥ 3 cm away</b> (we slide ±55 mm sideways, since only changing height barely changes the depth edges) and both poses must agree within 3.5 mm / 4°. A render-and-compare model can only <em>confirm</em> a block, never order a repair.</p>
+        </div>
+      </article>
+
+      <!-- 7 routes -->
+      <article class="card reveal">
+        <div class="viz routes">
+          <div class="route"><div class="r-ico r-same"><i></i></div><b>same</b><span>top pick, top place</span></div>
+          <div class="route"><div class="r-ico r-turn"><i></i></div><b>turn</b><span>tilt wrist, flip 90° in hand</span></div>
+          <div class="route"><div class="r-ico r-knock"><i></i></div><b>knock</b><span>push an upright over, then grip flat</span></div>
+          <div class="route"><div class="r-ico r-regrasp"><i></i></div><b>regrasp</b><span>set down, change grasp</span></div>
+          <div class="route"><div class="r-ico r-angled"><i></i></div><b>angled</b><span>tilted grasp on a crowded upright</span></div>
+        </div>
+        <div class="card-body">
+          <span class="tag">Task · executor.py · grasps.py</span>
+          <h4>Five pick routes and a stock-choice policy</h4>
+          <p>Grasps live in the block's own frame (<code>top_W</code>, <code>top_T</code>, <code>flat</code>, <code>edge</code>, <code>side</code>, <code>turn</code>), so a place pose is just <code>T<sub>target</sub>·S·T<sub>block→tcp</sub></code> over the box's symmetries. For each step the executor ranks sources (blocks already in the build area, fewer failures, not reserved for later steps, direct before staged) and picks the most crowded candidate first to keep finger corridors open, relaxing finger clearance 6 → 3 → 1.5 mm only if needed.</p>
+        </div>
+      </article>
+
+      <!-- 8 calibration -->
+      <article class="card reveal">
+        <div class="viz calib">
+          <img src="assets/img/calib-tag.jpg" alt="ArUco tag seen by the wrist camera during calibration">
+          <div class="calib-methods"><span>PARK</span><span>TSAI</span><span>HORAUD</span><span>DANIILIDIS</span><span class="win">→ most stable tag in base frame wins → LM + Huber</span></div>
+        </div>
+        <div class="card-body">
+          <span class="tag">Calibration · calibration.py</span>
+          <h4>One-click hand-eye, depth and fingertip calibration</h4>
+          <p>About 16 wrist views of one ArUco tag (8 wrist twists, 6 views around the tag, back to start). OpenCV's four closed-form <b>AX = XB</b> solvers run side by side; the one whose tag stays most still in the base frame seeds a <b>Levenberg-Marquardt</b> refinement of corner reprojection with Huber weights, which can also measure the tag's edge length from the robot's own motion. Depth is corrected with <code>k<sub>1</sub>z + k<sub>2</sub>z²</code>. A <b>force touch-off</b> (8 N step at 5 mm/s, confirmed at 1 mm/s) trims the fingertip height, because a thin flat grasp only works in a 0–4 mm window.</p>
+        </div>
+      </article>
+
+      <!-- 9 assembly -->
+      <article class="card reveal wide">
+        <div class="viz asm">
+          <div class="asm-steps" id="asmSteps">
+            <div class="asm-col"><div class="asm-scene s1"></div><span>posts</span></div>
+            <div class="asm-col"><div class="asm-scene s2"></div><span>beams</span></div>
+            <div class="asm-col"><div class="asm-scene s3"></div><span>cap</span></div>
+            <div class="asm-check">✓ buildable · stable at every stage · gripper fits</div>
+          </div>
+        </div>
+        <div class="card-body">
+          <span class="tag">Structure planning · assembly.py</span>
+          <h4>Is this design buildable? Answered before the robot moves</h4>
+          <p>A depth-first search with memoisation over the set of already-placed blocks finds an order where every block comes after its supports, nothing above blocks its slot, and some grasp exists whose closed fingers, <b>fully opened</b> fingers (the lab Hand-E only toggles) and retreat clear everything placed so far. This runs on a free-floating gripper in the same MuJoCo collision model, so it needs no IK and takes milliseconds. Every intermediate stage is then simulated with physics, including a <b>±2.5 mm release error</b>. Designs can be drawn by hand, generated at random, or described in one sentence to an LLM agent; all go through the same checks.</p>
+        </div>
+      </article>
+
+    </div>
+  </div>
+</section>
+
+<!-- ============================== INTRO ============================== -->
+<section class="section" id="intro">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">03 · Introduction</span>
+      <h2>Goal, challenge, and why it matters</h2>
+    </div>
+    <div class="intro-grid">
+      <div class="intro-text reveal">
+        <h3>End goal</h3>
+        <p>A user designs a 3D structure out of rectangular blocks in a web page (posts, beams, caps, towers, bridges), and a UR7e with a Robotiq Hand-E gripper builds it on a real table from blocks scattered in a supply area, with no hand-coded poses. Our original proposal aimed at 10–12 blocks on two levels; the system builds mixed thin/thick designs and every placement must leave the structure standing and leave room for the gripper to withdraw.</p>
+        <h3>Why this is interesting</h3>
+        <ul class="ticks">
+          <li><b>Order matters.</b> Not every order works: supports first, nothing in the way from above, and the open fingers must fit between neighbours.</li>
+          <li><b>Millimetres matter.</b> A thin block is 10 mm thick. Lying flat, the fingertips must land 0–4 mm above the table.</li>
+          <li><b>Physics matters.</b> A 10 mm upright post tips over easily; a beam slightly off its posts falls later.</li>
+          <li><b>The world is uncertain.</b> Supply blocks are placed at random and must be found, sized and localised from a wrist camera.</li>
+          <li><b>Mistakes happen.</b> The system has to see a bad placement and fix it, without "fixing" a good block because of one noisy image.</li>
+        </ul>
+        <h3>Real-world applications</h3>
+        <p>The same loop (specify a goal structure, check feasibility, plan in a digital twin, perceive real parts, execute, verify, repair) is what construction robotics, warehouse palletising and depalletising, kitting and part assembly need. Our closed-loop placement check and digital twin rehearsal transfer directly to any pick-and-place cell where parts are not fixtured.</p>
+      </div>
+      <div class="intro-figs">
+        <figure class="intro-fig reveal">
+          <img src="assets/img/fabrica.jpg" alt="Fabrica dual-arm assembly results">
+          <figcaption><b>Inspiration.</b> Fabrica: Dual-Arm Assembly of General Multi-Part Objects via Integrated Planning and Learning (Tian et al., CoRL 2025). We asked what a single arm, classical planning and a wrist camera can do for user-designed structures.</figcaption>
+        </figure>
+        <figure class="intro-fig reveal">
+          <img src="assets/img/ambition.jpg" alt="Concept illustrations from the project proposal: user-defined layout, robot placement, freestanding structure">
+          <figcaption>From our proposal: user-defined layout → robot placement → freestanding structure (AI-generated concept illustrations).</figcaption>
+        </figure>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== PIPELINE ============================== -->
+<section class="section pipeline-section" id="pipeline">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">04 · System pipeline</span>
+      <h2>One loop, from design to verified structure</h2>
+      <p>Click the figure to zoom. Below it, scroll through each stage with real images from our lab sessions.</p>
+    </div>
+    <figure class="pipeline-fig reveal" id="pipelineFig">
+      <img src="assets/img/pipeline.jpg" alt="Full system pipeline: input, structure planning, calibration, per-block build loop of task & motion planning, execution and perception">
+      <span class="zoom-hint">⤢ click to enlarge</span>
+    </figure>
+  </div>
+
+  <div class="scrolly wrap" id="scrolly">
+    <div class="scrolly-media">
+      <div class="sm-frame">
+        <video class="sm-img active" data-step="0" src="assets/video/design.mp4" poster="assets/video/design.jpg" muted loop playsinline preload="none"></video>
+        <img class="sm-img" data-step="1" src="assets/img/sim-twin.jpg" alt="MuJoCo twin">
+        <img class="sm-img" data-step="2" src="assets/img/calib-tag.jpg" alt="Calibration tag">
+        <img class="sm-img" data-step="3" src="assets/img/supply-depth-color.jpg" alt="Depth height map of the supply">
+        <img class="sm-img" data-step="4" src="assets/img/detections-dbg.jpg" alt="Detected blocks">
+        <video class="sm-img" data-step="5" src="assets/video/scan-plan.mp4" poster="assets/video/scan-plan.jpg" muted loop playsinline preload="none"></video>
+        <img class="sm-img" data-step="6" src="assets/img/build-check.jpg" alt="Placement check flags a missing block">
+        <img class="sm-img" data-step="7" src="assets/img/build-result.jpg" alt="Repaired placement">
+        <div class="sm-badge" id="smBadge">01</div>
+      </div>
+    </div>
+    <ol class="scrolly-steps">
+      <li class="step active" data-step="0"><span class="sn">01</span><h4>Design</h4><p>Drag-and-drop on a three.js plate (<kbd>U</kbd>/<kbd>S</kbd>/<kbd>F</kbd> for upright, on edge, flat), pick a preset, press 🎲 for a random design, or type a sentence for the LLM agent. Each block carries its material: <b>thin</b> 50×25×10 mm or <b>thick</b> 50×25×20 mm.</p></li>
+      <li class="step" data-step="1"><span class="sn">02</span><h4>Structure planning &amp; twin</h4><p>Design rules → DFS assembly order with gripper clearance → staged physics check. The design can then be rolled out in the MuJoCo twin, with the supply laid out as the design needs or rebuilt from a real scan.</p></li>
+      <li class="step" data-step="2"><span class="sn">03</span><h4>Calibration (once per robot)</h4><p>Hand-eye from ~16 tag views, depth scale, table plane, fingertip touch-off, and the supply and build areas drawn on the camera image. Saved per robot name and carried over when nothing changed.</p></li>
+      <li class="step" data-step="3"><span class="sn">04</span><h4>Scan: depth → height map</h4><p>Four wrist views (an overview at ~49 cm, two closer supply views to tell thin from thick, and the build plate). Depth is median-fused, the table plane is fitted, and every point is flattened into a 1 mm height map.</p></li>
+      <li class="step" data-step="4"><span class="sn">05</span><h4>Detect &amp; choose stock</h4><p>Layers by height, PCA boxes, known-size rectangle fits. Each detection gets a material and pose. The executor then checks the stock can supply the design with the allowed routes, and says exactly what is missing before the first grasp.</p></li>
+      <li class="step" data-step="5"><span class="sn">06</span><h4>Plan the full cycle, then execute</h4><p>Close-up at 33 cm to refine the chosen block → grasp → analytic IK → collision checks → RRT-Connect / Cartesian lines → time scaling. The entire pick-and-place is planned first, then streamed to the UR7e's trajectory controller.</p></li>
+      <li class="step" data-step="6"><span class="sn">07</span><h4>Check every placement</h4><p>The wrist camera compares the build area's height map to the expected top surface. Here the check flags a target as <em>missing</em> because the block landed beside it.</p></li>
+      <li class="step" data-step="7"><span class="sn">08</span><h4>Repair and continue</h4><p>Shifted blocks are re-grasped in place; fallen posts are stood back up with an in-hand turn or replaced from spares; missing blocks are searched for. Then the loop moves to the next block until the structure is done.</p></li>
+    </ol>
+  </div>
+</section>
+
+<!-- ============================== DESIGN ============================== -->
+<section class="section" id="design">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">05 · Design</span>
+      <h2>Criteria, choices and trade-offs</h2>
+    </div>
+
+    <div class="criteria reveal">
+      <div class="crit"><span class="ci">◎</span><h4>Customizable</h4><p>Any axis-aligned design of thin and thick blocks that passes the rules, drawn by hand, generated at random or described to an LLM agent. Supply blocks can sit anywhere in the supply area.</p></div>
+      <div class="crit"><span class="ci">⛨</span><h4>Safe</h4><p>Every design is checked for stability at every stage, every pick-and-place is planned and collision-checked before moving, and the whole run can be rehearsed in the twin. STOP is always on screen.</p></div>
+      <div class="crit"><span class="ci">⟳</span><h4>Resilient</h4><p>Every placement is verified from the wrist camera. Shifted, tilted, fallen or missing blocks are repaired, including blocks disturbed by hand.</p></div>
+    </div>
+
+    <div class="tradeoffs reveal">
+      <div class="tr head"><span>Design choice</span><span>Why</span><span>Trade-off</span></div>
+      <div class="tr"><span><b>Own planning stack</b> instead of MoveIt</span><span>Full control over grasp-aware IK selection, held-block collisions, camera-bracket margins and contact speeds; identical behaviour in the twin and on hardware.</span><span>More code to write and test (31 test scripts); no ready-made planners beyond the ones we implemented.</span></div>
+      <div class="tr"><span><b>Classical perception</b> (depth height map + known-size fit)</span><span>No training data needed; works for any block colour; errors are interpretable in millimetres.</span><span>Needs a clean matte mat and ≥ 2 cm gaps between supply blocks; touching blocks are rejected as one blob.</span></div>
+      <div class="tr"><span><b>Plan the whole pick-place before moving</b></span><span>No half-executed motion that strands a block in the gripper.</span><span>Planning time per step (budget 60 s) instead of reacting on the fly.</span></div>
+      <div class="tr"><span><b>Two-view agreement for repairs</b></span><span>One noisy depth frame cannot trigger a re-grasp that knocks over a good structure.</span><span>Extra camera moves when the first view is uncertain.</span></div>
+      <div class="tr"><span><b>Lenient checks by default</b> (<code>strict_checks: false</code>)</span><span>Unclear views do not stop a demo; clear evidence still triggers repair or a safe stop.</span><span>A truly bad but ambiguous placement can go unnoticed until a later check.</span></div>
+      <div class="tr"><span><b>Direct-only routes on the real robot</b> by default</span><span>Shortest, most predictable motions; blocks laid out in the pose they are needed.</span><span><code>regrasp</code> and <code>angled</code> are offered only in simulation; the user must lay stock in matching poses.</span></div>
+      <div class="tr"><span><b>Thick blocks as posts, thin blocks as beams</b></span><span>A 10 mm thin upright fell after release in one of two real attempts; 20 mm posts are far more stable.</span><span>Fewer design combinations recommended for live demos.</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== IMPLEMENTATION ============================== -->
+<section class="section" id="implementation">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">06 · Implementation</span>
+      <h2>Hardware and software</h2>
+    </div>
+
+    <div class="hw-grid">
+      <figure class="hw-photo reveal"><img src="assets/img/wrist-camera.jpg" alt="UR7e wrist with Hand-E gripper and RealSense on a bracket"><figcaption>Wrist: Hand-E gripper and RealSense RGB-D camera on a bracket that we model as measured in the collision world.</figcaption></figure>
+      <div class="hw-list reveal">
+        <div class="hw"><b>UR7e arm</b><span>6-DoF, driven through <code>scaled_joint_trajectory_controller</code></span></div>
+        <div class="hw"><b>Robotiq Hand-E</b><span>50 mm stroke, open/close only; TCP = flange + 146 mm, trimmed by touch-off</span></div>
+        <div class="hw"><b>Intel RealSense (wrist)</b><span>aligned RGB-D; depth corrected with a calibrated quadratic</span></div>
+        <div class="hw"><b>Wrist force/torque</b><span>touch-off and optional "set down by feel"</span></div>
+        <div class="hw"><b>Thin blocks</b><span>50 × 25 × 10 mm, 3D-printed (Anycubic Bronze), 15.47 g each</span></div>
+        <div class="hw"><b>Thick blocks</b><span>50 × 25 × 20 mm, dark grey</span></div>
+        <div class="hw"><b>Blue mat + ArUco tags</b><span>contrast for perception; one tag for calibration, optional ID 23 corner marker for the build plate</span></div>
+      </div>
+    </div>
+
+    <h3 class="sub reveal">Software map</h3>
+    <div class="code-map reveal">
+      <div class="cm"><code>structure.py</code><span>structure representation and design rules</span></div>
+      <div class="cm"><code>assembly.py</code><span>DFS assembly order, gripper clearance, staged physics stability</span></div>
+      <div class="cm"><code>grasps.py</code><span>grasp families in the block frame</span></div>
+      <div class="cm"><code>kinematics.py</code><span>UR7e analytic forward / inverse kinematics</span></div>
+      <div class="cm"><code>world.py</code><span>planning world and collision checking (MuJoCo)</span></div>
+      <div class="cm"><code>planner.py</code><span>straight line → RRT-Connect, Cartesian lines, time scaling</span></div>
+      <div class="cm"><code>perception.py</code><span>depth → table plane → height map → layers → rectangle fit → poses</span></div>
+      <div class="cm"><code>placement_model.py</code><span>render-and-compare placement hypotheses</span></div>
+      <div class="cm"><code>executor.py</code><span>task executor shared by sim and real (≈4.2k lines)</span></div>
+      <div class="cm"><code>calibration.py</code><span>hand-eye, tag-size self-check, depth scale, touch-off</span></div>
+      <div class="cm"><code>backends/</code><span><code>sim.py</code> MuJoCo twin · <code>ros.py</code> + <code>bridge/ros2_bridge.py</code> real robot</span></div>
+      <div class="cm"><code>generator.py</code><span>presets, random designs, LLM agent</span></div>
+      <div class="cm"><code>server.py</code> + <code>web/</code><span>FastAPI server and three.js interface</span></div>
+    </div>
+
+    <div class="howto reveal">
+      <div class="howto-text">
+        <h3>Running it</h3>
+        <p>The whole system starts with one script; only Python 3.10+ is required. On the lab machine, three terminals bring up the robot driver, the RealSense node and our server. Calibration is stored per robot, so a demo only needs a scan and an execute.</p>
+      </div>
+<pre class="term"><span class="c"># A: robot</span>
+ros2 run ur7e_utils enable_comms
+<span class="c"># B: wrist camera</span>
+ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true
+<span class="c"># C: Domino Builder (web UI on :8000)</span>
+./run.sh</pre>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== RESULTS ============================== -->
+<section class="section" id="results">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">07 · Results</span>
+      <h2>What it does today</h2>
+    </div>
+    <div class="results-grid">
+      <div class="res reveal"><b class="big" data-count="8" data-suffix="/8">0</b><h4>perturbed simulation scenes built</h4><p>The 6-block <em>Capped double bridge</em> in the twin, with stock laid out in rows or standing up and knocked down. About 76 s of motion with stock in matching poses, about 101 s when three flat blocks must first be knocked over.</p></div>
+      <div class="res reveal"><b class="big">Real</b><h4>bridge built on the UR7e</h4><p>A 3-block bridge (two thick posts, one thin beam) built end to end on the real robot from a scanned supply, plus the full scan → plan → execute → check loop shown in the demo clips.</p></div>
+      <div class="res reveal"><b class="big" data-count="12">0</b><h4>blocks recognised in one overview</h4><p>On recorded lab frames the supply overview finds essentially all 12 thin and thick blocks on the blue mat, with thin/thick decided by measured size.</p></div>
+      <div class="res reveal"><b class="big">✓</b><h4>closed-loop correction</h4><p>Tilted, shifted, fallen and missing blocks are detected after release and repaired, including a post knocked over by hand, as in the failure-recovery clips.</p></div>
+    </div>
+    <div class="gallery reveal">
+      <figure><img src="assets/img/supply-rgb.jpg" alt=""><figcaption>Supply, wrist RGB</figcaption></figure>
+      <figure><img src="assets/img/supply-depth-color.jpg" alt=""><figcaption>Height map, blocks highlighted</figcaption></figure>
+      <figure><img src="assets/img/detections-dbg.jpg" alt=""><figcaption>Detections with material labels</figcaption></figure>
+      <figure><img src="assets/img/sim-twin.jpg" alt=""><figcaption>MuJoCo twin rollout</figcaption></figure>
+      <figure><img src="assets/img/build-check.jpg" alt=""><figcaption>Check: target flagged missing</figcaption></figure>
+      <figure><img src="assets/img/build-result.jpg" alt=""><figcaption>Result after repair</figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== CONCLUSION ============================== -->
+<section class="section" id="conclusion">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">08 · Conclusion</span>
+      <h2>What was hard, what is still rough, what comes next</h2>
+    </div>
+    <div class="concl-grid">
+      <div class="concl reveal">
+        <h3>Difficulties</h3>
+        <ul>
+          <li><b>Limited wrist clearance.</b> When the gripper turns a flat block upright, the wrist camera mount comes close to the table. We modelled the bracket as measured, gave it its own 15–25 mm margins and limited the elbow to 155°, so such poses are rejected in planning.</li>
+          <li><b>Placement shifts after release.</b> A block can move as the fingers open, and once a beam covers a support the wrist camera can lose sight of the support's top face. We added release-height tuning, a per-retry release offset, an optional force-guided set-down, and measure supports before the beam goes on.</li>
+          <li><b>The 0–4 mm window for thin flat grasps.</b> A few millimetres of TCP error means hitting the table or grasping air, which is why the force touch-off exists.</li>
+          <li><b>Telling thin from thick from above.</b> Both are 50 mm tall when upright, so the top width has to be measured; colour is only a relative tie-breaker.</li>
+        </ul>
+      </div>
+      <div class="concl reveal">
+        <h3>Known limitations</h3>
+        <ul>
+          <li>Thin blocks as upright posts are unreliable; we recommend thick posts.</li>
+          <li>The reachable supply area ends about 0.9 m from the base.</li>
+          <li><code>regrasp</code> and <code>angled</code> routes are simulation-only for now.</li>
+          <li>A block dropped between the supply and build areas is not picked back up; a spare is used instead.</li>
+          <li>Default lenient checks keep building when a view is ambiguous.</li>
+        </ul>
+      </div>
+      <div class="concl reveal">
+        <h3>Future work</h3>
+        <div class="future">
+          <figure><video data-src="assets/video/obstacle.mp4" poster="assets/video/obstacle.jpg" muted loop playsinline preload="none"></video><figcaption><b>Real-time obstacle avoidance.</b> React to unexpected obstacles, such as a power bar dropped on the table, while moving.</figcaption></figure>
+          <figure><video data-src="assets/video/scaffolding.mp4" poster="assets/video/scaffolding.jpg" muted loop playsinline preload="none"></video><figcaption><b>Scaffolding.</b> Place blocks as temporary supports to build overhangs and more complex structures, then remove them.</figcaption></figure>
+        </div>
+        <ul>
+          <li>Bring all five pick routes to the real robot.</li>
+          <li>Overlap planning of the next block with execution of the current one.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== FAQ ============================== -->
+<section class="section" id="faq">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">Appendix · Q&amp;A</span>
+      <h2>Questions we were asked</h2>
+    </div>
+    <div class="faq">
+      <details class="reveal"><summary>Did you use MoveIt?</summary><p>No. IK is solved in closed form (<code>kinematics.py</code>), collisions are checked in our own MuJoCo planning world (<code>world.py</code>), paths come from our RRT-Connect and Cartesian line planners, and timing from our own time scaling (<code>planner.py</code>). ROS 2 only carries joint states, camera images, the wrist wrench, and the final trajectory to the UR's <code>FollowJointTrajectory</code> controller.</p></details>
+      <details class="reveal"><summary>How do you choose which block to use?</summary><p>Among unused blocks of the right material and pose, prefer ones already in the build area, with fewer failures, and in crowded spots; take the first one with a collision-free pick-and-place plan.</p></details>
+      <details class="reveal"><summary>How do you detect a wrong placement?</summary><p>After release, the wrist camera compares the depth height map with the expected footprint. More than 5 mm or 7° off → re-place; fallen or missing → stand it up or use a spare. Two views must agree before any repair.</p></details>
+      <details class="reveal"><summary>How do you tell thin from thick blocks?</summary><p>Thin is 10 mm high and thick is 20 mm, so we classify by measured top height and edge lengths. Colour only helps with near-ties, compared to other blocks in the same image.</p></details>
+      <details class="reveal"><summary>How do you get from the start pose to the goal pose?</summary><p>Same pose → direct pick. Different pose → turn it in hand or knock it over. Motion is IK → collision check → straight line or RRT-Connect → time scaling, with the whole cycle planned before moving.</p></details>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== TEAM ============================== -->
+<section class="section" id="team">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">09 · Team</span>
+      <h2>Team 24</h2>
+    </div>
+    <div class="team-grid">
+      <div class="member reveal"><div class="avatar">PL</div><h4>Peihao Li</h4><p class="role">EECS 206A</p></div>
+      <div class="member reveal"><div class="avatar">XW</div><h4>Xin Wen</h4><p class="role">EECS 206A</p></div>
+      <div class="member reveal"><div class="avatar">SG</div><h4>Shane Guo</h4><p class="role">EECS 206A</p></div>
+      <div class="member reveal"><div class="avatar">ZL</div><h4>Zichao Liang</h4><p class="role">EECS 206A</p></div>
+      <div class="member reveal"><div class="avatar">HJ</div><h4>Hao Jiang</h4><p class="role">EECS 206A</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== RESOURCES ============================== -->
+<section class="section resources" id="resources">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">10 · Additional materials</span>
+      <h2>Code, figures and data</h2>
+    </div>
+    <div class="res-links reveal">
+      <a href="https://github.com/Peihao2021/eecs206a-final-project" target="_blank" rel="noopener"><b>GitHub repository</b><span>all source, config, launch commands and tests</span></a>
+      <a href="assets/img/pipeline.jpg" target="_blank"><b>Pipeline figure</b><span>full-resolution system diagram</span></a>
+      <a href="assets/img/pipeline-slide.jpg" target="_blank"><b>Pipeline overview</b><span>slide-level summary figure</span></a>
+      <a href="https://drive.google.com/file/d/12NB5J4uUrlxr_2vhk_Hmli5OaUqmkqz2/view" target="_blank" rel="noopener"><b>Real robot video</b><span>full execution run</span></a>
+      <a href="https://github.com/Peihao2021/eecs206a-final-project/blob/main/config/default.yaml" target="_blank" rel="noopener"><b>Configuration</b><span>robot, gripper, camera, block sets and motion parameters</span></a>
+    </div>
+  </div>
+</section>
+
+<footer class="footer">
+  <div>Domino Builder · EECS 206A Team 24 · UC Berkeley</div>
+  <div class="muted">Built with our own robot stack, MuJoCo, OpenCV, FastAPI and three.js.</div>
+</footer>
+
+<div class="lightbox" id="lightbox"><img alt=""><button aria-label="Close">×</button></div>
+
+<script src="js/main.js"></script>
+<script type="module" src="js/hero.js"></script>
+</body>
+</html>
