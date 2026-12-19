@@ -642,7 +642,7 @@ html[data-theme="light"] .xmark{text-shadow:0 3px 12px rgba(255,255,255,.8)}
 .steps3 figure,.before-after figure,.gr-fig{position:relative;margin:0;border-radius:14px;overflow:hidden;border:1px solid var(--line);background:var(--bg2)}
 .steps3 img,.before-after img,.gr-fig img{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;cursor:zoom-in}
 .steps3 figcaption,.before-after figcaption,.gr-fig figcaption{padding:10px 14px 12px;font-size:.95rem;line-height:1.45;color:var(--text);opacity:.88}
-.st-n{position:absolute;left:10px;top:10px;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-weight:800;font-size:.9rem;color:#14100a;background:var(--gold);z-index:1}
+.steps3 .st-n{position:absolute;left:10px;top:10px;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-weight:800;font-size:.9rem;color:#14100a;background:var(--gold);z-index:1}
 .st-arrow{font-size:1.6rem;color:var(--gold-t);font-weight:700}
 .gr-cols{display:grid;grid-template-columns:1.1fr 1fr;gap:28px;align-items:start}
 .gr-list{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:16px}
