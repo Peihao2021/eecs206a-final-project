@@ -114,21 +114,9 @@
     <div class="cx reveal">
       <h3>Challenges</h3>
       <div class="cx-items">
-        <div class="cx-item"><b>Limited wrist clearance</b><p>When the gripper turns a flat block upright, the camera mount comes close to the table. We modelled the bracket as measured, gave it its own 15–25 mm margins and limited the elbow to 155°, so such poses are rejected in planning.</p></div>
-        <div class="cx-item"><b>Blocks shift as the fingers open</b><p>Release-height tuning, a per-retry release offset, an optional force-guided set-down, and measuring supports before a beam covers them.</p></div>
-        <div class="cx-item"><b>A 0–4 mm window for thin flat grasps</b><p>A few millimetres of fingertip error means hitting the table or grasping air, so a force touch-off measures the fingertip height.</p></div>
-        <div class="cx-item"><b>Thin vs thick from above</b><p>Both are 50 mm tall when upright, so the top width is measured; colour is only a tie-breaker.</p></div>
+        <div class="cx-item"><b>Limited wrist clearance</b><p>The wrist camera mount can get close to the table as the gripper turns a flat block upright.</p></div>
+        <div class="cx-item"><b>Placement shifts after release</b><p>A block can shift as the gripper opens. Once a beam covers a support, the wrist camera can lose sight of its top face.</p></div>
       </div>
-    </div>
-
-    <div class="cx reveal">
-      <h3>Limitations</h3>
-      <ul class="cx-list">
-        <li>Thin blocks are unreliable as upright posts; thick posts work better.</li>
-        <li>The reachable supply area ends about 0.9 m from the base.</li>
-        <li>The <code>regrasp</code> and <code>angled</code> routes have only run in simulation so far.</li>
-        <li>A block dropped on the way is not picked back up; a spare is used instead.</li>
-      </ul>
     </div>
 
     <div class="cx reveal">
@@ -137,10 +125,6 @@
         <figure><video data-src="assets/video/obstacle.mp4" poster="assets/video/obstacle.jpg" muted loop playsinline preload="none"></video><figcaption><b>Real-time obstacle avoidance</b>React to unexpected obstacles, such as a power bar dropped on the table, while moving.</figcaption></figure>
         <figure><video data-src="assets/video/scaffolding.mp4" poster="assets/video/scaffolding.jpg" muted loop playsinline preload="none"></video><figcaption><b>Scaffolding</b>Place temporary supports to build overhangs, then remove them.</figcaption></figure>
       </div>
-      <ul class="cx-list">
-        <li>Bring all five pick routes to the real robot.</li>
-        <li>Plan the next block while the current one is being placed.</li>
-      </ul>
     </div>
   </div>
 </section>
