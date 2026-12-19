@@ -13,8 +13,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/style.css?v=202612190550">
-<link rel="stylesheet" href="css/team.css?v=202612190550">
+<link rel="stylesheet" href="css/style.css?v=202612190610">
 </head>
 <body data-page="team">
 <div class="progress" id="progress"></div>
@@ -39,87 +38,37 @@
 </header>
 
 <!-- ============================== TEAM ============================== -->
-<section class="tm-hero page-first" id="team">
-  <div class="wrap">
-    <span class="kicker reveal">Team 24 · UC Berkeley</span>
-    <h1 class="reveal">The people behind <span class="grad">Domino Builder</span></h1>
-    <p class="tm-lead reveal">Autonomous Construction of User-Designed 3D Block Structures. A final project for EECS C106A / 206A, Fall 2026, by five students from EECS and Mechanical Engineering.</p>
-  </div>
-</section>
-
-<section class="section tm-section" id="members">
+<section class="section page-first" id="team">
   <div class="wrap">
     <div class="section-head reveal">
-      <h2>Members</h2>
-      <p>Each tag links to the part of the system it belongs to.</p>
+      <span class="kicker">Team</span>
+      <h2>Team 24</h2>
+      <p>UC Berkeley · EECS C106A / 206A · Fall 2026</p>
     </div>
-    <div class="tm-grid">
-      <article class="tm-card reveal">
-        <div class="tm-top"><div class="tm-avatar g1 has-img"><img src="assets/img/team/shane.jpg" alt="Shane (Shuyin) Guo" width="64" height="64" loading="lazy"></div><div><h3>Shane (Shuyin) Guo</h3><p class="tm-role">EECS</p></div></div>
-        <p class="tm-bio">Block layouts, gripper measurements, color-assisted detection and recovery after a placement error.</p>
-        <div class="tm-chips"><a class="tm-chip" href="how.html#stage-design">Block layouts<span>Design & check</span></a><a class="tm-chip" href="how.html#stage-pick">Gripper measurements<span>Pick & place</span></a><a class="tm-chip" href="how.html#stage-see">Color-assisted detection<span>Perceive</span></a><a class="tm-chip" href="how.html#stage-check">Recovery after a placement error<span>Verify & repair</span></a></div>
-      </article>
-      <article class="tm-card reveal">
-        <div class="tm-top"><div class="tm-avatar g2 has-img"><img src="assets/img/team/hao.jpg" alt="Hao Jiang" width="64" height="64" loading="lazy"></div><div><h3>Hao Jiang</h3><p class="tm-role">Mechanical Engineering · M.Eng.</p></div></div>
-        <p class="tm-bio">Grasp selection, reachability and collision checks during pickup and placement.</p>
-        <div class="tm-chips"><a class="tm-chip" href="how.html#stage-pick">Grasp selection<span>Pick & place</span></a><a class="tm-chip" href="how.html#stage-plan">Reachability & collision checks<span>Plan motion</span></a></div>
-      </article>
-      <article class="tm-card reveal">
-        <div class="tm-top"><div class="tm-avatar g3 has-img"><img src="assets/img/team/zichao.jpg" alt="Zichao Liang" width="64" height="64" loading="lazy"></div><div><h3>Zichao Liang</h3><p class="tm-role">Mechanical Engineering · M.Eng.</p></div></div>
-        <p class="tm-bio">Assembly order and stability, marker calibration, hardware testing and troubleshooting.</p>
-        <div class="tm-chips"><a class="tm-chip" href="how.html#stage-design">Assembly order & stability<span>Design & check</span></a><a class="tm-chip" href="how.html#stage-calibrate">Marker calibration<span>Calibrate</span></a><span class="tm-chip plain">Hardware testing & troubleshooting</span></div>
-      </article>
-      <article class="tm-card reveal">
-        <div class="tm-top"><div class="tm-avatar g4 has-img"><img src="assets/img/team/peihao.jpg" alt="Peihao Li" width="64" height="64" loading="lazy"></div><div><h3>Peihao Li</h3><p class="tm-role">EECS · M.Eng.</p></div></div>
-        <p class="tm-bio">3D design interface, motion planning, MuJoCo simulation, robot execution and system integration.</p>
-        <div class="tm-chips"><a class="tm-chip" href="how.html#stage-design">3D design interface<span>Design & check</span></a><a class="tm-chip" href="how.html#stage-plan">Motion planning<span>Plan motion</span></a><span class="tm-chip plain">MuJoCo simulation</span><a class="tm-chip" href="how.html#stage-pick">Robot execution<span>Pick & place</span></a><span class="tm-chip plain">System integration</span></div>
-      </article>
-      <article class="tm-card reveal">
-        <div class="tm-top"><div class="tm-avatar g5 has-img"><img src="assets/img/team/xin.jpg" alt="Xin Wen" width="64" height="64" loading="lazy"></div><div><h3>Xin Wen</h3><p class="tm-role">EECS · M.Eng.</p></div></div>
-        <p class="tm-bio">Wrist-camera perception, workspace calibration and block localization.</p>
-        <div class="tm-chips"><a class="tm-chip" href="how.html#stage-see">Wrist-camera perception<span>Perceive</span></a><a class="tm-chip" href="how.html#stage-calibrate">Workspace calibration<span>Calibrate</span></a><a class="tm-chip" href="how.html#stage-see">Block localization<span>Perceive</span></a></div>
-      </article>
+    <div class="team-grid">
+      <div class="member reveal"><div class="avatar has-img"><img src="assets/img/team/shane.jpg" alt="Shane (Shuyin) Guo"></div><h4>Shane (Shuyin) Guo</h4><p class="role">EECS</p><p class="bio">Block layouts, gripper measurements, color-assisted detection and recovery after a placement error.</p></div>
+      <div class="member reveal"><div class="avatar has-img"><img src="assets/img/team/hao.jpg" alt="Hao Jiang"></div><h4>Hao Jiang</h4><p class="role">Mechanical Engineering · M.Eng.</p><p class="bio">Grasp selection, reachability and collision checks during pickup and placement.</p></div>
+      <div class="member reveal"><div class="avatar has-img"><img src="assets/img/team/zichao.jpg" alt="Zichao Liang"></div><h4>Zichao Liang</h4><p class="role">Mechanical Engineering · M.Eng.</p><p class="bio">Assembly order and stability, marker calibration, hardware testing and troubleshooting.</p></div>
+      <div class="member reveal"><div class="avatar has-img"><img src="assets/img/team/peihao.jpg" alt="Peihao Li"></div><h4>Peihao Li</h4><p class="role">EECS · M.Eng.</p><p class="bio">3D design interface, motion planning, MuJoCo simulation, robot execution and system integration.</p></div>
+      <div class="member reveal"><div class="avatar has-img"><img src="assets/img/team/xin.jpg" alt="Xin Wen"></div><h4>Xin Wen</h4><p class="role">EECS · M.Eng.</p><p class="bio">Wrist-camera perception, workspace calibration and block localization.</p></div>
     </div>
   </div>
 </section>
 
-<section class="section tm-section" id="matrix">
+<!-- ============================== RESOURCES ============================== -->
+<section class="section resources" id="resources">
   <div class="wrap">
     <div class="section-head reveal">
-      <h2>Contributions</h2>
-      <p>Derived from the contributions above. Simulation, system integration and hardware testing are not shown as columns because they span every stage.</p>
+      <span class="kicker">Additional materials</span>
+      <h2>Code, figures and data</h2>
+      <p>Source code, figures, the demo video and the configuration we ran.</p>
     </div>
-    <div class="tm-matrix reveal"><table>
-      <thead><tr><th></th><th scope="col"><a href="how.html#stage-design">Design & check</a></th><th scope="col"><a href="how.html#stage-calibrate">Calibrate</a></th><th scope="col"><a href="how.html#stage-see">Perceive</a></th><th scope="col"><a href="how.html#stage-plan">Plan motion</a></th><th scope="col"><a href="how.html#stage-pick">Pick & place</a></th><th scope="col"><a href="how.html#stage-check">Verify & repair</a></th></tr></thead>
-      <tbody><tr><th scope="row"><span class="tm-mini g1">SG</span>Shane</th><td><span class=dot></span></td><td></td><td><span class=dot></span></td><td></td><td><span class=dot></span></td><td><span class=dot></span></td></tr><tr><th scope="row"><span class="tm-mini g2">HJ</span>Hao Jiang</th><td></td><td></td><td></td><td><span class=dot></span></td><td><span class=dot></span></td><td></td></tr><tr><th scope="row"><span class="tm-mini g3">ZL</span>Zichao Liang</th><td><span class=dot></span></td><td><span class=dot></span></td><td></td><td></td><td></td><td></td></tr><tr><th scope="row"><span class="tm-mini g4">PL</span>Peihao Li</th><td><span class=dot></span></td><td></td><td></td><td><span class=dot></span></td><td><span class=dot></span></td><td></td></tr><tr><th scope="row"><span class="tm-mini g5">XW</span>Xin Wen</th><td></td><td><span class=dot></span></td><td><span class=dot></span></td><td></td><td></td><td></td></tr></tbody>
-    </table></div>
-  </div>
-</section>
-
-<section class="section tm-section" id="resources">
-  <div class="wrap">
-    <div class="section-head reveal">
-      <h2>Additional materials</h2>
-      <p>Everything needed to read, run or reproduce the project.</p>
-    </div>
-    <div class="tm-res-grid">
-      <a class="tm-res reveal" href="https://github.com/Peihao2021/eecs206a-final-project" target="_blank" rel="noopener">
-        <span class="tm-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6l-6 6 6 6M16 6l6 6-6 6"/></g></svg></span>
-        <b>Source code</b><span class="tm-desc">GitHub repository: planner, perception, calibration, executor, web UI and tests.</span><span class="tm-go">Open ↗</span></a>
-      <a class="tm-res reveal" href="https://drive.google.com/file/d/12NB5J4uUrlxr_2vhk_Hmli5OaUqmkqz2/view" target="_blank" rel="noopener">
-        <span class="tm-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="14" height="14" rx="2"/><path d="M16.5 10l5-3v10l-5-3z"/></g></svg></span>
-        <b>Real-robot video</b><span class="tm-desc">The full demo run on the UR7e in the lab.</span><span class="tm-go">Open ↗</span></a>
-      <a class="tm-res reveal" href="assets/img/pipeline.jpg" target="_blank">
-        <span class="tm-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 15l3-4 3 3 2-2 3 3"/></g></svg></span>
-        <b>System pipeline figure</b><span class="tm-desc">Full-resolution diagram of the design → sim → robot pipeline.</span><span class="tm-go">View</span></a>
-      <a class="tm-res reveal" href="https://github.com/Peihao2021/eecs206a-final-project/blob/main/config/default.yaml" target="_blank" rel="noopener">
-        <span class="tm-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></g></svg></span>
-        <b>Configuration</b><span class="tm-desc">Robot, gripper, camera, block sets and motion parameters we ran with.</span><span class="tm-go">Open ↗</span></a>
-      
-    </div>
-    <div class="tm-thanks reveal">
-      <h3>Acknowledgments</h3>
-      <p>We thank the EECS C106A / 206A course staff for their guidance and feedback throughout the semester, and the lab for robot time, hardware and support.</p>
+    <div class="res-links reveal">
+      <a href="https://github.com/Peihao2021/eecs206a-final-project" target="_blank" rel="noopener"><b>GitHub repository</b><span>all source, config, launch commands and tests</span></a>
+      <a href="assets/img/pipeline.jpg" target="_blank"><b>Pipeline figure</b><span>full-resolution system diagram</span></a>
+      <a href="assets/img/pipeline-slide.jpg" target="_blank"><b>Pipeline overview</b><span>slide-level summary figure</span></a>
+      <a href="https://drive.google.com/file/d/12NB5J4uUrlxr_2vhk_Hmli5OaUqmkqz2/view" target="_blank" rel="noopener"><b>Real robot video</b><span>full execution run</span></a>
+      <a href="https://github.com/Peihao2021/eecs206a-final-project/blob/main/config/default.yaml" target="_blank" rel="noopener"><b>Configuration</b><span>robot, gripper, camera, block sets and motion parameters</span></a>
     </div>
   </div>
 </section>
@@ -131,7 +80,7 @@
 
 <div class="lightbox" id="lightbox"><img alt=""><button aria-label="Close">×</button></div>
 
-<script src="js/main.js?v=202612190550"></script>
-<script type="module" src="js/theme.js?v=202612190550"></script>
+<script src="js/main.js?v=202612190610"></script>
+<script type="module" src="js/theme.js?v=202612190610"></script>
 </body>
 </html>
