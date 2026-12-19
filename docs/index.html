@@ -60,13 +60,22 @@
   <a class="scroll-cue" href="#demo" aria-label="Scroll down"><span></span></a>
 </section>
 
-<!-- ============================== GOAL ============================== -->
+<!-- ============================== MOTIVATION ============================== -->
 <section class="section" id="goal">
   <div class="wrap">
     <div class="section-head reveal">
-      <span class="kicker">The project</span>
+      <span class="kicker">01 · Project motivation</span>
       <h2>Build any structure a person draws</h2>
-      <p>A user designs a 3D structure of thin and thick rectangular blocks in a web page. A UR7e with a Hand-E gripper and a wrist RGB-D camera finds the blocks scattered on the table and builds it, checking every placement and repairing mistakes. The hard parts are the order (supports first, room for the open fingers), millimetre precision (a thin block is 10 mm thick), physics (posts tip, beams slide) and an uncertain supply that has to be found by the camera.</p>
+      <p class="lead-xl">Anyone should be able to design a 3D structure of thin and thick blocks in a web page and have a robot build it, without writing code or placing blocks for it. A UR7e with a Hand-E gripper and a wrist RGB-D camera finds the blocks scattered on the table, builds the design, and checks and repairs every placement.</p>
+    </div>
+    <div class="why-hard reveal">
+      <h3>Why it is hard</h3>
+      <div class="wh-grid">
+        <div class="wh"><b>Order</b><p>Supports must go first, and the open fingers need room next to blocks already placed.</p></div>
+        <div class="wh"><b>Precision</b><p>A thin block is 10 mm thick; a few millimetres of error tips a post or misses a grasp.</p></div>
+        <div class="wh"><b>Physics</b><p>Posts tip and beams slide, so every intermediate stage has to stand on its own.</p></div>
+        <div class="wh"><b>Uncertain supply</b><p>Blocks lie anywhere, in any pose, and have to be found by the camera.</p></div>
+      </div>
     </div>
     <div class="goal-figs reveal">
       <figure class="intro-fig"><img src="assets/img/ambition.jpg" alt="Concept illustrations from the project proposal"><figcaption>From our proposal: user-defined layout → robot placement → freestanding structure (AI-generated concept illustrations).</figcaption></figure>
@@ -79,7 +88,7 @@
 <section class="section" id="demo">
   <div class="wrap">
     <div class="section-head reveal">
-      <span class="kicker">Demo</span>
+      <span class="kicker">02 · Demo</span>
       <h2>From a click in the browser to blocks on the table</h2>
       <p>The full real-robot run first, then sped-up clips of each capability recorded in the lab. Every clip runs the same program: the web UI, the MuJoCo twin and the real robot share one executor.</p>
     </div>
@@ -132,23 +141,31 @@
   </div>
 </section>
 
-<!-- ============================== HIGHLIGHTS ============================== -->
-<section class="section highlights" id="highlights">
+<!-- ============================== WHAT WE BUILT ============================== -->
+<section class="section" id="highlights">
   <div class="wrap">
     <div class="section-head reveal">
-      <span class="kicker">Highlights</span>
-      <h2>What makes it work</h2>
-      <p>Planning, perception and calibration are our own code, shared by the MuJoCo twin and the real UR7e. Each tile opens the detailed write-up on the How it works page.</p>
+      <span class="kicker">03 · What we built</span>
+      <h2>Four pieces, all our own code</h2>
+      <p class="lead-xl">The same program drives the MuJoCo twin and the real UR7e. Each piece below opens its detailed page with real outputs and the math behind it.</p>
     </div>
-    <div class="hl-grid">
-      <a class="hl-tile reveal" href="how.html#card-ik"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19l5-7 4 3 5-9"/><circle cx="5" cy="19" r="1.6"/><circle cx="10" cy="12" r="1.6"/><circle cx="14" cy="15" r="1.6"/><circle cx="19" cy="6" r="1.6"/></svg><b>Closed-form IK</b><span>Every analytic UR7e solution for a grasp, filtered and ranked by distance to the current pose.</span><i class="hl-go">Details →</i></a>
-      <a class="hl-tile reveal" href="how.html#card-rrt"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18c3-1 4-5 7-6s5 2 9-6"/><path d="M11 12l-3-5M11 12l1 6M7 16l-3 2"/></svg><b>Collision-aware RRT-Connect</b><span>Planned in a MuJoCo world built from the scan, then shortcut and joined with Cartesian lines.</span><i class="hl-go">Details →</i></a>
-      <a class="hl-tile reveal" href="how.html#card-ts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19h18"/><path d="M4 18c3 0 3-10 8-10s5 10 8 10"/></svg><b>Our own time scaling</b><span>Joint-speed and curvature caps with forward and backward acceleration passes.</span><i class="hl-go">Details →</i></a>
-      <a class="hl-tile reveal" href="how.html#card-perception"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 14l3-3 3 2 4-4"/></svg><b>Height-map perception</b><span>Depth to a 1 mm height map, then a known-size rectangle fit per block.</span><i class="hl-go">Details →</i></a>
-      <a class="hl-tile reveal" href="how.html#card-verify"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="8" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 10.5L12 18l6-7.5"/></svg><b>Two-view verification</b><span>Each release is checked from the wrist camera; a repair needs two views that agree.</span><i class="hl-go">Details →</i></a>
-      <a class="hl-tile reveal" href="how.html#card-buildable"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="13" width="6" height="7"/><rect x="14" y="13" width="6" height="7"/><rect x="4" y="8" width="16" height="4"/><rect x="9" y="3" width="6" height="4"/></svg><b>Buildability check</b><span>Design rules, an assembly order the gripper can execute, and physics with ±2.5 mm misplacement.</span><i class="hl-go">Details →</i></a>
-      <a class="hl-tile reveal" href="how.html#card-routes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V9l4-4"/><path d="M12 20v-6l7-7"/><rect x="15" y="3" width="6" height="4" transform="rotate(45 18 5)"/></svg><b>Five pick routes</b><span>Same, turn, knock, regrasp and angled: how a supply block reaches its final pose.</span><i class="hl-go">Details →</i></a>
-      <a class="hl-tile reveal" href="how.html#card-calibration"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="1"/><rect x="8" y="8" width="3" height="3"/><rect x="13" y="13" width="3" height="3"/><path d="M13 8h3M8 16h3"/></svg><b>One-click calibration</b><span>Hand-eye, depth scale and a force touch-off for the fingertip height.</span><i class="hl-go">Details →</i></a>
+    <div class="wb-list">
+      <a class="wb reveal" href="how.html#stage-design" data-fallback="card-buildable">
+        <span class="wb-n">1</span>
+        <div><span class="wb-tag">Design check</span><h3>Check the design before anything moves</h3><p>Design rules, a build order the gripper can actually execute, and a physics test with every block misplaced by 2.5 mm. A design that fails is rejected with a plain-English reason.</p><i class="wb-go">How it works →</i></div>
+      </a>
+      <a class="wb reveal" href="how.html#stage-see" data-fallback="card-perception">
+        <span class="wb-n">2</span>
+        <div><span class="wb-tag">Calibration & perception</span><h3>Calibrate once, then find every block on the table</h3><p>One ArUco tag calibrates the wrist camera to the robot; a 1 mm height map then finds thin and thick blocks anywhere in the supply area.</p><i class="wb-go">How it works →</i></div>
+      </a>
+      <a class="wb reveal" href="how.html#stage-plan" data-fallback="card-ik">
+        <span class="wb-n">3</span>
+        <div><span class="wb-tag">Motion planning</span><h3>Plan every motion ourselves</h3><p>Closed-form IK, a collision world built from the scan, RRT-Connect and our own time scaling. Each pick-and-place is planned in full before the arm moves.</p><i class="wb-go">How it works →</i></div>
+      </a>
+      <a class="wb reveal" href="how.html#stage-check" data-fallback="card-verify">
+        <span class="wb-n">4</span>
+        <div><span class="wb-tag">Pick routes & verification</span><h3>Close the loop after every release</h3><p>Five pick routes bring a block into the pose the design needs; after each release the wrist camera checks it and repairs it when two views agree it is off.</p><i class="wb-go">How it works →</i></div>
+      </a>
     </div>
   </div>
 </section>

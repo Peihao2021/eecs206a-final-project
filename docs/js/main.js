@@ -68,7 +68,18 @@
   const lb = $('#lightbox') || document.body.appendChild(Object.assign(document.createElement('div'), { className: 'lightbox', id: 'lightbox', innerHTML: '<img alt=""><button aria-label="Close">×</button>' })), lbImg = $('img', lb);
   const open = src => { lbImg.src = src; lb.classList.add('open'); };
   const pf = $('#pipelineFig'); if (pf) pf.addEventListener('click', () => open('assets/img/pipeline.jpg'));
-  $$('.gallery figure').forEach(f => f.addEventListener('click', () => open($('img', f).src)));
+  $$('.gallery figure, .steps3 figure, .before-after figure, .gr-fig').forEach(f => f.addEventListener('click', () => open($('img', f).src)));
+
+  /* ---------- deep links into how.html: #stage-* falls back to the matching card ---------- */
+  const STAGE_FALLBACK = { 'stage-design': 'card-buildable', 'stage-calibrate': 'card-calibration', 'stage-perceive': 'card-perception',
+    'stage-plan': 'card-ik', 'stage-routes': 'card-routes', 'stage-verify': 'card-verify' };
+  function followHash() {
+    const id = decodeURIComponent(location.hash.slice(1));
+    if (!id || document.getElementById(id)) return;
+    const fb = document.getElementById(STAGE_FALLBACK[id] || '');
+    if (fb) setTimeout(() => fb.scrollIntoView({ block: 'start' }), 60);
+  }
+  followHash(); addEventListener('hashchange', followHash);
   lb.addEventListener('click', () => lb.classList.remove('open'));
   addEventListener('keydown', e => { if (e.key === 'Escape') lb.classList.remove('open'); });
 

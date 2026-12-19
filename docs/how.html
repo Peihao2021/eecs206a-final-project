@@ -15,6 +15,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="css/style.css">
 <link rel="stylesheet" href="vendor/katex/katex.min.css">
+<link rel="stylesheet" href="css/how.css">
 </head>
 <body data-page="how">
 <div class="progress" id="progress"></div>
@@ -43,84 +44,116 @@
   <div class="wrap">
     <span class="kicker">How it works</span>
     <h1>From a drawing to a verified structure</h1>
-    <p>The system pipeline, the software stack, and the nine pieces we built, each shown with output from our own code.</p>
+    <p>Six stages, in the order the robot runs them. Each one shows output from our own code: recorded runs on the MuJoCo twin, real planner output and real check verdicts.</p>
   </div>
 </section>
 
-<!-- ============================== PIPELINE ============================== -->
-<section class="section pipeline-section" id="pipeline">
+<section class="section how-map" id="pipeline">
   <div class="wrap">
-    <div class="section-head reveal">
-      <span class="kicker">01 · System pipeline</span>
-      <h2>One loop, from design to verified structure</h2>
-      <p>Click the figure to zoom. The same loop runs in the MuJoCo twin and on the real UR7e.</p>
-    </div>
     <figure class="pipeline-fig reveal" id="pipelineFig">
       <img src="assets/img/pipeline.jpg" alt="Full system pipeline: input, structure planning, calibration, per-block build loop of task & motion planning, execution and perception">
       <span class="zoom-hint">⤢ click to enlarge</span>
     </figure>
-  </div>
-
-    <div class="wrap">
-    <ol class="pipe-steps reveal">
-      <li><img src="assets/video/design.jpg" alt="" loading="lazy"><span class="ps-n">01</span><b>Design</b><p>Draw it on a 3D plate, pick a preset, roll a random design, or describe it to the LLM agent.</p></li>
-      <li><img src="assets/img/sim-twin.jpg" alt="" loading="lazy"><span class="ps-n">02</span><b>Check &amp; rehearse</b><p>Design rules, an assembly order and a physics check; then an optional run in the MuJoCo twin.</p></li>
-      <li><img src="assets/img/calib-tag.jpg" alt="" loading="lazy"><span class="ps-n">03</span><b>Calibrate</b><p>Hand-eye, depth scale, table plane and fingertip touch-off, once per robot.</p></li>
-      <li><img src="assets/img/supply-depth-color.jpg" alt="" loading="lazy"><span class="ps-n">04</span><b>Scan</b><p>Wrist depth views become a 1 mm height map of the table.</p></li>
-      <li><img src="assets/img/detections-dbg.jpg" alt="" loading="lazy"><span class="ps-n">05</span><b>Detect</b><p>Known-size rectangle fits give each block its material and pose.</p></li>
-      <li><img src="assets/video/scan-plan.jpg" alt="" loading="lazy"><span class="ps-n">06</span><b>Plan &amp; execute</b><p>IK, collision checks, RRT-Connect and time scaling plan the whole pick-and-place before the arm moves.</p></li>
-      <li><img src="assets/img/build-check.jpg" alt="" loading="lazy"><span class="ps-n">07</span><b>Verify</b><p>After each release the wrist camera compares the build area with the design.</p></li>
-      <li><img src="assets/img/build-result.jpg" alt="" loading="lazy"><span class="ps-n">08</span><b>Repair</b><p>Shifted, fallen or missing blocks are fixed, then the loop moves to the next block.</p></li>
-    </ol>
+    <p class="map-note">The full system at a glance. Click to enlarge. The same loop runs in the MuJoCo twin and on the real UR7e; below, each stage in turn.</p>
   </div>
 </section>
 
-<!-- ============================== IMPLEMENTATION ============================== -->
-<section class="section" id="implementation">
-  <div class="wrap">
-    <div class="section-head reveal">
-      <span class="kicker">02 · Implementation</span>
-      <h2>The stack, layer by layer</h2>
-      <p>A UR7e, a Hand-E gripper and a wrist RGB-D camera, driven by planning, perception and calibration code we wrote for blocks this small.</p>
-    </div>
-
-    <p class="hw-line reveal"><b>Hardware:</b> UR7e arm · Robotiq Hand-E (50 mm stroke, open/close only) · wrist Intel RealSense RGB-D on a bracket we model as measured · 3D-printed thin (50×25×10 mm) and thick (50×25×20 mm) blocks on a blue mat.</p>
-
-    <h3 class="sub reveal">Software stack</h3>
-    <p class="sub-lead reveal">Seven layers of our own code on top of a thin ROS 2 bridge to the UR driver and the camera.</p>
-    <!-- layered stack -->
-    <div class="layers reveal" id="layers">
-      <div class="layer" data-k="ui"><span class="ln">L7</span><div><b>Web UI</b><em>FastAPI + three.js · design, simulate, real-robot console</em></div><span class="file">server.py · web/</span></div>
-      <div class="layer" data-k="asm"><span class="ln">L6</span><div><b>Structure planning</b><em>design rules · DFS assembly order · staged physics with ±2.5 mm misplacement</em></div><span class="file">structure.py · assembly.py</span></div>
-      <div class="layer" data-k="task"><span class="ln">L5</span><div><b>Task planning</b><em>stock choice · 5 pick routes · rescans · partial builds</em></div><span class="file">executor.py</span></div>
-      <div class="layer" data-k="motion"><span class="ln">L4</span><div><b>Motion planning</b><em>grasp families · analytic IK · MuJoCo collision world · RRT-Connect · Cartesian lines · time scaling</em></div><span class="file">grasps · kinematics · world · planner</span></div>
-      <div class="layer" data-k="percep"><span class="ln">L3</span><div><b>Perception &amp; verification</b><em>height-map block detector · multi-view placement check · render-and-compare</em></div><span class="file">perception.py · placement_model.py</span></div>
-      <div class="layer" data-k="calib"><span class="ln">L2</span><div><b>Calibration</b><em>hand-eye AX = XB + LM refinement · depth scale · force touch-off</em></div><span class="file">calibration.py</span></div>
-      <div class="layer" data-k="backend"><span class="ln">L1</span><div><b>Backends</b><em>MuJoCo twin ⇄ real UR7e through one interface</em></div><span class="file">backends/sim.py · backends/ros.py</span></div>
-      <div class="layer ros" data-k="ros"><span class="ln">ROS 2</span><div><b>Thin bridge only</b><em>joint states · RealSense RGB-D · wrist wrench · one <code>FollowJointTrajectory</code> action</em></div><span class="file">bridge/ros2_bridge.py</span></div>
-      <div class="layers-note">Everything above the dashed line is our code. The main program does not import ROS at all.</div>
-    </div>
-
-    <h3 class="sub reveal">The pieces in detail</h3>
-    <p class="sub-lead reveal">Every figure below is produced by the repository's own code: recorded runs on the MuJoCo twin, real planner output, real check verdicts.</p>
-    <div class="cards">
-
-      <!-- 1 IK -->
-      <article id="card-ik" class="card reveal wide col">
-        <div class="viz ik-grid" id="ikGrid"></div>
-        <div class="card-body">
-          <span class="tag">Motion · kinematics.py · world.py</span>
-          <h4>Closed-form IK: every branch, then the one closest to where the arm already is</h4>
-          <p>We solve the UR7e's kinematics in closed form: up to <b>8 exact solutions</b> per pose, each verified by forward kinematics. Branches outside the joint window or with the elbow folded past <b>155°</b> are dropped, the rest are ranked by <code>max|q−seed| + 0.2·Σ|q−seed|</code> and collision-checked, so the arm keeps its branch from one motion to the next.</p>
-          <p class="viz-cap">All 8 solutions for one real target: a top-down <code>top_W</code> pick of a standing thin block at the centre of the build plate (gold dot = TCP), seeded from the nominal posture <code>seed_q = [0, −90, 90, −90, −90, 0]°</code>. Arms are posed in the MuJoCo twin; the reject reasons name the limit each branch breaks.</p>
+<div class="wrap how-layout">
+  <nav class="stage-nav" id="stageNav" aria-label="Stages">
+      <a href="#stage-design" data-stage="stage-design"><b>1</b><span>Design & check</span></a>
+      <a href="#stage-calibrate" data-stage="stage-calibrate"><b>2</b><span>Calibrate</span></a>
+      <a href="#stage-see" data-stage="stage-see"><b>3</b><span>See the blocks</span></a>
+      <a href="#stage-plan" data-stage="stage-plan"><b>4</b><span>Plan the motion</span></a>
+      <a href="#stage-pick" data-stage="stage-pick"><b>5</b><span>Get it into pose</span></a>
+      <a href="#stage-check" data-stage="stage-check"><b>6</b><span>Check & repair</span></a>
+  </nav>
+  <div class="stages">
+    <section class="stage" id="stage-design">
+      <header class="st-head"><span class="st-n">1</span><div><span class="st-kicker">Stage 1 of 6</span><h2>Design it, then prove it can be built</h2></div></header>
+      
+      <div class="st-card" id="card-buildable">
         
-          <details class="math" open><summary>The math <span class="m-src">kinematics.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\mathbf p_{05} = T_{06}\,[0,\,0,\,-d_6,\,1]^\top,\quad r = \|\mathbf p_{05,xy}\|, \\[2pt] \theta_1 = \operatorname{atan2}(p_{05,y},\,p_{05,x}) \pm \arccos\frac{d_4}{r} + \frac{\pi}{2}\end{gathered}\]</div><p class="m-gloss">The wrist centre fixes the base joint: two branches.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\theta_5 = \pm\arccos\frac{x_{06}\sin\theta_1 - y_{06}\cos\theta_1 - d_4}{d_6}, \\[2pt] \theta_3 = \pm\arccos\frac{\|\mathbf p_{13}\|^2 - a_2^2 - a_3^2}{2\,a_2a_3}\end{gathered}\]</div><p class="m-gloss">Wrist and elbow each add a ± choice, so 2 × 2 × 2 = up to 8 exact solutions; each must satisfy FK(q) = T to 10⁻⁶.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}c(\mathbf q) = \max_j\,|\Delta q_j| + 0.2\sum_j |\Delta q_j|, \\[2pt] \Delta\mathbf q = \mathbf q - \mathbf q_{\text{seed}}\end{gathered}\]</div><p class="m-gloss">Solutions inside the joint window (elbow ≤ 155°) are ranked by this cost; the first collision-free one is used.</p></div></details>
+        <div class="st-text">
+          <p class="st-problem"><span>The problem</span>A structure can look fine on screen and still be impossible for a two-finger gripper to build, or collapse the moment one block lands 2 mm off.</p>
+          <p class="st-do"><span>What we do</span>Every design goes through three checks before the robot moves: <b>design rules</b> (support and static stability, including the load each block carries), an <b>assembly search</b> for an order in which the fully opened 50 mm fingers always fit, and a <b>physics check</b> with every block misplaced by <b>2.5 mm</b>. The first check that fails says why, in words.</p>
         </div>
-      </article>
-
-      <!-- 2 collision -->
-      <article id="card-collision" class="card reveal">
-        <div class="viz viz-margins">
+        <figure class="st-viz">
+          <div class="viz build-cases" id="buildCases"></div>
+          
+          <figcaption>Four real verdicts of our checker, drawn to the same scale. Messages are quoted verbatim from the code. Grey boxes are the Hand-E collision boxes at the grasp the planner chose; block motion after each release is the recorded MuJoCo physics.</figcaption>
+        </figure>
+        <details class="math" open><summary>The math <span class="m-src">structure.py · assembly.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\min\!\big(\operatorname{dist}(\mathbf p_i,\partial\mathcal H_i),\ \operatorname{dist}(\mathbf x_i,\partial\mathcal H_i)\big) \ge 1\ \text{mm}\end{gathered}\]</div><p class="m-gloss">Rule R5: block i’s own centre x and the centre of mass p of it plus the load it carries must lie inside the hull H of its support contacts.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}C(S) = \{\,i\notin S : \operatorname{supp}(i)\subseteq S, \\ \operatorname{above}(i)\cap S = \varnothing,\ \ \mathcal G(i,S) \ne \varnothing\,\}\end{gathered}\]</div><p class="m-gloss">Depth-first search: the next block must have its supports placed, a free slot from above, and some feasible grasp G.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\boldsymbol\delta_i = (-1)^{\ell(i)}\,\tau\,\mathbf u, \\[2pt] \tau = 2.5\ \text{mm},\ \ \mathbf u \in \{\hat{\mathbf x},\ \hat{\mathbf y},\ \tfrac{1}{\sqrt2}(\hat{\mathbf x}\pm\hat{\mathbf y})\}\end{gathered}\]</div><p class="m-gloss">Physics stress test: every block misplaced, alternating by support level ℓ; fail if any block drifts > 3 mm or tilts > 4°.</p></div></details>
+      </div>
+      <p class="st-next"><span>↓</span>An accepted design comes with a build order and a grasp for every block. Before the robot can follow it, it has to know exactly where its camera and fingertips are.</p>
+    </section>
+    <section class="stage" id="stage-calibrate">
+      <header class="st-head"><span class="st-n">2</span><div><span class="st-kicker">Stage 2 of 6</span><h2>Calibrate the camera and the fingertips</h2></div></header>
+      
+      <div class="st-card" id="card-calibration">
+        
+        <div class="st-text">
+          <p class="st-problem"><span>The problem</span>Every millimetre the robot believes about the table comes through the wrist camera, and a thin flat block can only be pinched in a 0–4 mm height window.</p>
+          <p class="st-do"><span>What we do</span>About 16 wrist views of one ArUco tag feed four closed-form <b>AX = XB</b> solvers; the most consistent one seeds a <b>Levenberg–Marquardt</b> refinement. A depth correction and a <b>force touch-off</b> on the table finish the job, once per robot.</p>
+        </div>
+        <figure class="st-viz">
+          <div class="viz calib">
+          <img src="assets/img/calib-tag.jpg" alt="ArUco tag seen by the wrist camera during calibration">
+          <div class="calib-methods"><span>PARK</span><span>TSAI</span><span>HORAUD</span><span>DANIILIDIS</span><span class="win">→ most stable tag in base frame wins → LM + Huber</span></div>
+        </div>
+          
+          <figcaption></figcaption>
+        </figure>
+        <details class="math" open><summary>The math <span class="m-src">calibration.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}B = T_{bf,i}\,X\,T_{ct,i}\ \ \forall i, \\[2pt] \sigma_B = \sqrt{\tfrac1N\textstyle\sum_i \big\|\mathbf t(T_{bf,i}XT_{ct,i}) - \mathbf t(B)\big\|^2}\end{gathered}\]</div><p class="m-gloss">Hand-eye X: the tag pose B in the base frame must be the same in every view; of the four AX = XB solvers, the smallest spread σ wins.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\min_{X,B,s}\sum_i\sum_{k=1}^{4} w_{ik}\,\big\|\pi\big(K,\,(T_{bf,i}X)^{-1}B\,s\,\mathbf o_k\big) - \mathbf u_{ik}\big\|^2, \\[2pt] w_{ik} = \min\!\Big(1,\ \frac{2\ \text{px}}{e_{ik}}\Big)\end{gathered}\]</div><p class="m-gloss">Levenberg–Marquardt on the tag corner reprojection, Huber-weighted; s also measures the tag size.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\hat z = k_1 z + k_2 z^2, \\[2pt] \min_{k_1,k_2}\sum_j (k_1z_j + k_2z_j^2 - z_j^\ast)^2 + \lambda k_2^2\end{gathered}\]</div><p class="m-gloss">Depth correction; the z² term is kept only with ≥ 10 cm of depth range and a clearly better fit.</p></div></details>
+      </div>
+      <p class="st-next"><span>↓</span>With the camera in the robot's frame, a depth image becomes measurements in millimetres.</p>
+    </section>
+    <section class="stage" id="stage-see">
+      <header class="st-head"><span class="st-n">3</span><div><span class="st-kicker">Stage 3 of 6</span><h2>Find every block on the table</h2></div></header>
+      
+      <div class="st-card" id="card-perception">
+        
+        <div class="st-text">
+          <p class="st-problem"><span>The problem</span>The supply is scattered at random, thin and thick blocks look alike from above, and colour changes with the lighting.</p>
+          <p class="st-do"><span>What we do</span>Depth frames become a <b>1 mm height map</b> over a fitted table plane, sliced into layers by block height; each region gets a <b>known-size rectangle fit</b>. Thin vs thick comes from measured size and height; colour only breaks near-ties.</p>
+        </div>
+        <figure class="st-viz">
+          <div class="viz compare-slider" id="cmpPercep">
+          <img src="assets/img/supply-rgb.jpg" alt="Wrist RGB image of the supply area">
+          <div class="cmp-top"><img src="assets/img/detections-dbg.jpg" alt="Detected blocks with labels"></div>
+          <div class="cmp-handle"><span>⇆</span></div>
+          <span class="cmp-l">RGB</span><span class="cmp-r">detections</span>
+        </div>
+          
+          <figcaption>Drag the handle: real wrist frame from our lab session.</figcaption>
+        </figure>
+        <details class="math" open><summary>The math <span class="m-src">perception.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\min_{a,b,c}\sum_{i\in S_k}(a x_i + b y_i + c - z_i)^2, \\[2pt] S_{k+1} = \{\,i : |\mathbf n^\top\mathbf p_i + d| < 6\ \text{mm}\,\}\end{gathered}\]</div><p class="m-gloss">Table plane: least squares, re-fitted 4 times on the points within 6 mm of it.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}r_i = \max\!\Big(|x^{\prime}_i| - \tfrac{L}{2} - f,\ \ |y^{\prime}_i| - \tfrac{S}{2} - f\Big), \\[2pt] w_i = \min\!\Big(1,\ \frac{1.5\ \text{mm}}{|r_i|}\Big)\end{gathered}\]</div><p class="m-gloss">Boundary points (x′, y′ in the block frame) against a rectangle of known size L × S grown by a rim f; Huber weights.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\Delta(\mathbf c,\psi,f) = -\big(J^\top W J\big)^{-1} J^\top W\,\mathbf r\end{gathered}\]</div><p class="m-gloss">Gauss–Newton steps for centre, yaw and rim, up to 12 iterations.</p></div></details>
+      </div>
+      <p class="st-next"><span>↓</span>Now the robot knows where each block is and which block the next step needs. Next it has to plan how to move.</p>
+    </section>
+    <section class="stage" id="stage-plan">
+      <header class="st-head"><span class="st-n">4</span><div><span class="st-kicker">Stage 4 of 6</span><h2>Plan the whole motion before moving</h2></div></header>
+      <p class="st-intro">Each pick-and-place is planned end to end before the arm moves, in four steps: where the joints must be (4a), what the arm must not touch (4b), a path between poses (4c), and how fast to follow it (4d). ROS 2 only carries the finished trajectory to the UR controller.</p>
+      <div class="st-card" id="card-ik">
+        <h3 class="st-sub">4a · Joint angles for a gripper pose</h3>
+        <div class="st-text">
+          <p class="st-problem"><span>The problem</span>A gripper pose has up to eight joint solutions, and picking the wrong one makes the arm swing through the workspace.</p>
+          <p class="st-do"><span>What we do</span>We solve the UR7e's kinematics in <b>closed form</b>, check every solution with forward kinematics, drop branches outside the joint window or with the elbow folded past <b>155°</b>, and keep the one closest to where the arm already is.</p>
+        </div>
+        <figure class="st-viz">
+          <div class="viz ik-grid" id="ikGrid"></div>
+          
+          <figcaption>All 8 solutions for one real target: a top-down <code>top_W</code> pick of a standing thin block at the centre of the build plate (gold dot = TCP), seeded from the nominal posture <code>seed_q = [0, −90, 90, −90, −90, 0]°</code>. Arms are posed in the MuJoCo twin; the reject reasons name the limit each branch breaks.</figcaption>
+        </figure>
+        <details class="math" open><summary>The math <span class="m-src">kinematics.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\mathbf p_{05} = T_{06}\,[0,\,0,\,-d_6,\,1]^\top,\quad r = \|\mathbf p_{05,xy}\|, \\[2pt] \theta_1 = \operatorname{atan2}(p_{05,y},\,p_{05,x}) \pm \arccos\frac{d_4}{r} + \frac{\pi}{2}\end{gathered}\]</div><p class="m-gloss">The wrist centre fixes the base joint: two branches.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\theta_5 = \pm\arccos\frac{x_{06}\sin\theta_1 - y_{06}\cos\theta_1 - d_4}{d_6}, \\[2pt] \theta_3 = \pm\arccos\frac{\|\mathbf p_{13}\|^2 - a_2^2 - a_3^2}{2\,a_2a_3}\end{gathered}\]</div><p class="m-gloss">Wrist and elbow each add a ± choice, so 2 × 2 × 2 = up to 8 exact solutions; each must satisfy FK(q) = T to 10⁻⁶.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}c(\mathbf q) = \max_j\,|\Delta q_j| + 0.2\sum_j |\Delta q_j|, \\[2pt] \Delta\mathbf q = \mathbf q - \mathbf q_{\text{seed}}\end{gathered}\]</div><p class="m-gloss">Solutions inside the joint window (elbow ≤ 155°) are ranked by this cost; the first collision-free one is used.</p></div></details>
+      </div>
+      <div class="st-card" id="card-collision">
+        <h3 class="st-sub">4b · A world model to check against</h3>
+        <div class="st-text">
+          <p class="st-problem"><span>The problem</span>The arm, the camera bracket and the block in the hand all have to stay clear of the table and of what is already built.</p>
+          <p class="st-do"><span>What we do</span>A MuJoCo model of the arm, gripper, measured camera bracket, fitted table plane and every scanned block, with exact convex distances and a margin for each situation.</p>
+        </div>
+        <figure class="st-viz">
+          <div class="viz viz-margins">
           <div class="margin-row"><span>Free motion</span><i style="--w:40%"></i><b>10 mm</b></div>
           <div class="margin-row"><span>Carrying a block</span><i style="--w:60%"></i><b>15 mm</b></div>
           <div class="margin-row"><span>Camera bracket ↔ robot</span><i style="--w:100%"></i><b>25 mm</b></div>
@@ -128,143 +161,81 @@
           <div class="margin-row"><span>Self-collision</span><i style="--w:60%"></i><b>15 mm</b></div>
           <div class="margin-row hot"><span>Fingers during contact</span><i style="--w:3%"></i><b>0.5–0.8 mm</b></div>
         </div>
-        <div class="card-body">
-          <span class="tag">Motion · world.py</span>
-          <h4>A planning world that knows what the camera saw</h4>
-          <p>A MuJoCo model of the arm, gripper, measured camera bracket, fitted table plane and every scanned block. Exact convex distances (<code>mj_geomDistance</code>) with per-situation margins, including the block in the hand.</p>
+          
+          <figcaption></figcaption>
+        </figure>
+        <details class="math" open><summary>The math <span class="m-src">world.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\text{skip pair }(a,b)\ \text{ if }\ \|\mathbf o_a - \mathbf o_b\| - \rho_a - \rho_b > d_{\max}\end{gathered}\]</div><p class="m-gloss">Broad phase: bounding spheres (centre o, radius ρ) rule out far-apart geometry pairs.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\operatorname{free}(\mathbf q) \iff \min_{(a,b)}\ d_{ab}(\mathbf q) \ge c_{ab}\end{gathered}\]</div><p class="m-gloss">Narrow phase: exact convex distance d from mj_geomDistance, against the margin c of that pair (table above).</p></div></details>
+      </div>
+      <div class="st-card" id="card-rrt">
+        <h3 class="st-sub">4c · A collision-free path</h3>
+        <div class="st-text">
+          <p class="st-problem"><span>The problem</span>A straight move in joint space often cuts through the structure being built.</p>
+          <p class="st-do"><span>What we do</span>If the straight line is free we take it; otherwise <b>RRT-Connect</b> grows two trees until they meet and <b>150 shortcut passes</b> smooth the result. Approach, lift and set-down are Cartesian straight lines in 4 mm steps.</p>
+        </div>
+        <figure class="st-viz">
+          <div class="viz viz-rrt2"><canvas id="vizRRT2" width="900" height="400"></canvas><button class="replay" data-replay="rrt2">↻ replay</button></div>
+          
+          <figcaption>Recorded run of our planner code in the planning world holding the finished 10-block Temple: the fingertips have to cross from one side of it to the other. Trees live in joint space; each node is drawn where forward kinematics puts the fingertips. Path lengths are weighted joint-space lengths.</figcaption>
+        </figure>
+        <details class="math" open><summary>The math <span class="m-src">planner.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\|\Delta\mathbf q\|_W = \|W\Delta\mathbf q\|, \\[2pt] W = \operatorname{diag}(1,\,1,\,1,\,0.6,\,0.6,\,0.35)\end{gathered}\]</div><p class="m-gloss">Joint-space distance: the wrist joints move less of the arm, so they count less.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\mathbf q_{\text{new}} = \mathbf q_{\text{near}} + \Delta\mathbf q\cdot\min\!\Big(1,\ \frac{0.25}{\|\Delta\mathbf q\|_W}\Big), \\[2pt] \mathbf q_{\text{rand}} \sim \begin{cases}\mathcal U\big[\mathbf q_{\text{lo}}-0.8,\ \mathbf q_{\text{hi}}+0.8\big] & 70\%\\ \mathcal U[\text{joint limits}] & 30\%\end{cases}\end{gathered}\]</div><p class="m-gloss">Each tree extends 0.25 rad towards a sample, mostly drawn from the box spanned by start and goal (q_lo, q_hi) widened by 0.8 rad.</p></div></details>
+      </div>
+      <div class="st-card" id="card-ts">
+        <h3 class="st-sub">4d · Timing along the path</h3>
+        <div class="st-text">
+          <p class="st-problem"><span>The problem</span>A path is only geometry; the robot needs speeds that respect joint limits and stay gentle near contact.</p>
+          <p class="st-do"><span>What we do</span>Every point gets a speed cap from joint speed and curvature; a forward and a backward pass enforce acceleration limits with zero speed at both ends. Contact moves are capped at 0.06 m/s.</p>
+        </div>
+        <figure class="st-viz">
+          <div class="viz viz-ts2"><canvas id="vizTS2" width="560" height="320"></canvas><button class="replay" data-replay="ts2">↻ replay</button></div>
+          
+          <figcaption>Real output of <code>retime()</code>: an RRT-Connect path that takes the fingertips around the finished Temple, 4 cm above the table, at the default speed 0.5. Red dots mark nodes where curvature sets the cap. Here the rounded corners would have cut into the clearance, so the polyline was kept. The result is 2.04 s long.</figcaption>
+        </figure>
+        <details class="math" open><summary>The math <span class="m-src">planner.retime</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\bar v_i = \min\!\Big(\min_j \frac{v_{\max,j}}{|q^{\prime}_{ij}|},\ \ \min_j \sqrt{\frac{0.5\,a_{\max,j}}{|\kappa_{ij}|}}\Big), \\[2pt] a_i = \min_j \frac{0.5\,a_{\max,j}}{|q^{\prime}_{ij}|}\end{gathered}\]</div><p class="m-gloss">Speed cap along the arc length s from joint speed and curvature κ = dq′/ds (plus an optional TCP cap).</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}v_{i+1} \leftarrow \min\!\Big(v_{i+1},\ \sqrt{v_i^2 + 2\min(a_i,a_{i+1})\,\Delta s_i}\Big), \\[2pt] v_i \leftarrow \min\!\Big(v_i,\ \sqrt{v_{i+1}^2 + 2\min(a_i,a_{i+1})\,\Delta s_i}\Big)\end{gathered}\]</div><p class="m-gloss">Forward pass (acceleration), then backward pass (braking), starting and ending at rest.</p></div></details>
+      </div>
+      <p class="st-next"><span>↓</span>The plan assumes the block can be held the way it must end up. Often it cannot, straight from the supply.</p>
+    </section>
+    <section class="stage" id="stage-pick">
+      <header class="st-head"><span class="st-n">5</span><div><span class="st-kicker">Stage 5 of 6</span><h2>Get the block into the pose the design needs</h2></div></header>
+      
+      <div class="st-card" id="card-routes">
         
-          <details class="math" open><summary>The math <span class="m-src">world.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\text{skip pair }(a,b)\ \text{ if }\ \|\mathbf o_a - \mathbf o_b\| - \rho_a - \rho_b > d_{\max}\end{gathered}\]</div><p class="m-gloss">Broad phase: bounding spheres (centre o, radius ρ) rule out far-apart geometry pairs.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\operatorname{free}(\mathbf q) \iff \min_{(a,b)}\ d_{ab}(\mathbf q) \ge c_{ab}\end{gathered}\]</div><p class="m-gloss">Narrow phase: exact convex distance d from mj_geomDistance, against the margin c of that pair (table above).</p></div></details>
+        <div class="st-text">
+          <p class="st-problem"><span>The problem</span>A supply block rarely rests the way the design needs it: lying when it should stand, or standing when it should lie.</p>
+          <p class="st-do"><span>What we do</span>The executor picks it as it lies (<b>same</b>), rotates it in the hand (<b>turn</b>), pushes it over first (<b>knock</b>), sets it down and grasps it again (<b>regrasp</b>), or carries it with a pitched wrist when neighbours block a top-down pinch (<b>angled</b>).</p>
         </div>
-      </article>
-
-      <!-- 4 time scaling -->
-      <article id="card-ts" class="card reveal">
-        <div class="viz viz-ts2"><canvas id="vizTS2" width="560" height="320"></canvas><button class="replay" data-replay="ts2">↻ replay</button></div>
-        <div class="card-body">
-          <span class="tag">Motion · planner.retime</span>
-          <h4>Our own time scaling</h4>
-          <p>The path gets a speed cap at every point from joint-speed and curvature limits (and a TCP limit near contact), then forward and backward passes enforce acceleration with zero speed at both ends. Contact moves are capped at 0.06 m/s, so faster settings only speed up free-space transfers.</p>
-          <p class="viz-cap">Real output of <code>retime()</code>: an RRT-Connect path that takes the fingertips around the finished Temple, 4 cm above the table, at the default speed 0.5. Red dots mark nodes where curvature sets the cap. Here the rounded corners would have cut into the clearance, so the polyline was kept. The result is 2.04 s long.</p>
-        
-          <details class="math" open><summary>The math <span class="m-src">planner.retime</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\bar v_i = \min\!\Big(\min_j \frac{v_{\max,j}}{|q^{\prime}_{ij}|},\ \ \min_j \sqrt{\frac{0.5\,a_{\max,j}}{|\kappa_{ij}|}}\Big), \\[2pt] a_i = \min_j \frac{0.5\,a_{\max,j}}{|q^{\prime}_{ij}|}\end{gathered}\]</div><p class="m-gloss">Speed cap along the arc length s from joint speed and curvature κ = dq′/ds (plus an optional TCP cap).</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}v_{i+1} \leftarrow \min\!\Big(v_{i+1},\ \sqrt{v_i^2 + 2\min(a_i,a_{i+1})\,\Delta s_i}\Big), \\[2pt] v_i \leftarrow \min\!\Big(v_i,\ \sqrt{v_{i+1}^2 + 2\min(a_i,a_{i+1})\,\Delta s_i}\Big)\end{gathered}\]</div><p class="m-gloss">Forward pass (acceleration), then backward pass (braking), starting and ending at rest.</p></div></details>
-        </div>
-      </article>
-
-      <!-- 3 RRT -->
-      <article id="card-rrt" class="card reveal wide">
-        <div class="viz viz-rrt2"><canvas id="vizRRT2" width="900" height="400"></canvas><button class="replay" data-replay="rrt2">↻ replay</button></div>
-        <div class="card-body">
-          <span class="tag">Motion · planner.py</span>
-          <h4>RRT-Connect + shortcutting + Cartesian straight lines</h4>
-          <p>A straight joint-space line when it is free; otherwise two trees grow from start and goal until they connect, and <b>150 shortcut passes</b> smooth the result. Approach, lift and set-down are <b>Cartesian straight lines</b> in 4 mm steps, and the whole pick-and-place is planned before the arm moves.</p>
-          <p class="viz-cap">Recorded run of our planner code in the planning world holding the finished 10-block Temple: the fingertips have to cross from one side of it to the other. Trees live in joint space; each node is drawn where forward kinematics puts the fingertips. Path lengths are weighted joint-space lengths.</p>
-        
-          <details class="math" open><summary>The math <span class="m-src">planner.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\|\Delta\mathbf q\|_W = \|W\Delta\mathbf q\|, \\[2pt] W = \operatorname{diag}(1,\,1,\,1,\,0.6,\,0.6,\,0.35)\end{gathered}\]</div><p class="m-gloss">Joint-space distance: the wrist joints move less of the arm, so they count less.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\mathbf q_{\text{new}} = \mathbf q_{\text{near}} + \Delta\mathbf q\cdot\min\!\Big(1,\ \frac{0.25}{\|\Delta\mathbf q\|_W}\Big), \\[2pt] \mathbf q_{\text{rand}} \sim \begin{cases}\mathcal U\big[\mathbf q_{\text{lo}}-0.8,\ \mathbf q_{\text{hi}}+0.8\big] & 70\%\\ \mathcal U[\text{joint limits}] & 30\%\end{cases}\end{gathered}\]</div><p class="m-gloss">Each tree extends 0.25 rad towards a sample, mostly drawn from the box spanned by start and goal (q_lo, q_hi) widened by 0.8 rad.</p></div></details>
-        </div>
-      </article>
-
-      <!-- 5 perception -->
-      <article id="card-perception" class="card reveal">
-        <div class="viz compare-slider" id="cmpPercep">
-          <img src="assets/img/supply-rgb.jpg" alt="Wrist RGB image of the supply area">
-          <div class="cmp-top"><img src="assets/img/detections-dbg.jpg" alt="Detected blocks with labels"></div>
-          <div class="cmp-handle"><span>⇆</span></div>
-          <span class="cmp-l">RGB</span><span class="cmp-r">detections</span>
-        </div>
-        <div class="card-body">
-          <span class="tag">Perception · perception.py</span>
-          <h4>Geometry first, colour second</h4>
-          <p>Depth frames become a <b>1 mm height map</b> over a fitted table plane, sliced into layers by block height; each region gets a <b>known-size rectangle fit</b>. Thin vs thick comes from measured size and height; colour only breaks near-ties.</p>
-          <p class="viz-cap">Drag the handle: real wrist frame from our lab session.</p>
-        
-          <details class="math" open><summary>The math <span class="m-src">perception.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\min_{a,b,c}\sum_{i\in S_k}(a x_i + b y_i + c - z_i)^2, \\[2pt] S_{k+1} = \{\,i : |\mathbf n^\top\mathbf p_i + d| < 6\ \text{mm}\,\}\end{gathered}\]</div><p class="m-gloss">Table plane: least squares, re-fitted 4 times on the points within 6 mm of it.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}r_i = \max\!\Big(|x^{\prime}_i| - \tfrac{L}{2} - f,\ \ |y^{\prime}_i| - \tfrac{S}{2} - f\Big), \\[2pt] w_i = \min\!\Big(1,\ \frac{1.5\ \text{mm}}{|r_i|}\Big)\end{gathered}\]</div><p class="m-gloss">Boundary points (x′, y′ in the block frame) against a rectangle of known size L × S grown by a rim f; Huber weights.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\Delta(\mathbf c,\psi,f) = -\big(J^\top W J\big)^{-1} J^\top W\,\mathbf r\end{gathered}\]</div><p class="m-gloss">Gauss–Newton steps for centre, yaw and rim, up to 12 iterations.</p></div></details>
-        </div>
-      </article>
-
-      <!-- 6 verification -->
-      <article id="card-verify" class="card reveal">
-        <div class="viz views-viz" id="viewsViz"></div>
-        <div class="card-body">
-          <span class="tag">Verification · executor.py · perception.py</span>
-          <h4>Every release is checked, and a repair needs two agreeing views</h4>
-          <p>After every release the wrist camera compares a 1 mm height map of the build plate with the design: within <b>5 mm and 7°</b> the block is accepted. Before touching a placed block again, a second view from at least <b>30 mm</b> away must agree within <b>3.5 mm and 4°</b>, so one noisy frame never triggers a repair.</p>
-          <p class="viz-cap">Recorded on the MuJoCo twin: right after release we nudged the block 7.8 mm / 6° off, and the executor's own check measured it from two views. Height maps are its depth frames, 1 mm per pixel; dashed = target, solid = measured. Retry lines are quoted from the executor log.</p>
-        
-          <details class="math" open><summary>The math <span class="m-src">executor.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\text{placed} \iff \|\Delta\mathbf p_{xy}\| \le 5\ \text{mm}\ \ \wedge\ \ |\Delta\psi| \le 7^\circ\end{gathered}\]</div><p class="m-gloss">One view classifies the release (placed / shifted / fallen / missing).</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\text{agree} \iff \|\mathbf c_a - \mathbf c_b\| \ge 30\ \text{mm}, \\ \|\mathbf p_a - \mathbf p_b\| \le 3.5\ \text{mm},\ \ |\psi_a - \psi_b| \le 4^\circ\end{gathered}\]</div><p class="m-gloss">A repair needs two camera positions c at least 3 cm apart that see the same state and pose.</p></div></details>
-        </div>
-      </article>
-
-      <!-- 8 routes -->
-      <article id="card-routes" class="card reveal wide">
-        <div class="viz route-view" id="routeView">
+        <figure class="st-viz">
+          <div class="viz route-view" id="routeView">
           <canvas></canvas>
           <div class="rv-tabs"></div>
           <div class="rv-hud"><span class="rv-dot"></span><span class="rv-l"></span><span class="rv-bar"><i></i></span></div>
         </div>
-        <div class="card-body">
-          <span class="tag">Task · executor.py · grasps.py</span>
-          <h4>Pick routes: how a supply block gets into its final pose</h4>
-          <p class="rv-info"></p><p>A supply block rarely rests the way the design needs it. The executor can pick it as it lies (<b>same</b>), rotate it in the hand (<b>turn</b>), push it over first (<b>knock</b>), set it down and grasp it again (<b>regrasp</b>), or carry it with a pitched wrist when its neighbours block a top-down pinch (<b>angled</b>).</p>
-          <p class="viz-cap">Recorded runs of our executor on the MuJoCo twin, each with only that route permitted (2.2× speed). The label is the executor's own step text; the camera follows the fingertips.</p>
-        </div>
-      </article>
-
-      <!-- 7 calibration -->
-      <article id="card-calibration" class="card reveal wide">
-        <div class="viz calib">
-          <img src="assets/img/calib-tag.jpg" alt="ArUco tag seen by the wrist camera during calibration">
-          <div class="calib-methods"><span>PARK</span><span>TSAI</span><span>HORAUD</span><span>DANIILIDIS</span><span class="win">→ most stable tag in base frame wins → LM + Huber</span></div>
-        </div>
-        <div class="card-body">
-          <span class="tag">Calibration · calibration.py</span>
-          <h4>One-click hand-eye, depth and fingertip calibration</h4>
-          <p>About 16 wrist views of one ArUco tag. Four closed-form <b>AX = XB</b> solvers run side by side, the most consistent one seeds a <b>Levenberg-Marquardt</b> refinement, and a <b>force touch-off</b> trims the fingertip height, because a thin flat grasp only works in a 0–4 mm window.</p>
+          <p class="rv-info st-note"></p>
+          <figcaption>Recorded runs of our executor on the MuJoCo twin, each with only that route permitted (2.2× speed). The label is the executor's own step text; the camera follows the fingertips.</figcaption>
+        </figure>
         
-          <details class="math" open><summary>The math <span class="m-src">calibration.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}B = T_{bf,i}\,X\,T_{ct,i}\ \ \forall i, \\[2pt] \sigma_B = \sqrt{\tfrac1N\textstyle\sum_i \big\|\mathbf t(T_{bf,i}XT_{ct,i}) - \mathbf t(B)\big\|^2}\end{gathered}\]</div><p class="m-gloss">Hand-eye X: the tag pose B in the base frame must be the same in every view; of the four AX = XB solvers, the smallest spread σ wins.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\min_{X,B,s}\sum_i\sum_{k=1}^{4} w_{ik}\,\big\|\pi\big(K,\,(T_{bf,i}X)^{-1}B\,s\,\mathbf o_k\big) - \mathbf u_{ik}\big\|^2, \\[2pt] w_{ik} = \min\!\Big(1,\ \frac{2\ \text{px}}{e_{ik}}\Big)\end{gathered}\]</div><p class="m-gloss">Levenberg–Marquardt on the tag corner reprojection, Huber-weighted; s also measures the tag size.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\hat z = k_1 z + k_2 z^2, \\[2pt] \min_{k_1,k_2}\sum_j (k_1z_j + k_2z_j^2 - z_j^\ast)^2 + \lambda k_2^2\end{gathered}\]</div><p class="m-gloss">Depth correction; the z² term is kept only with ≥ 10 cm of depth range and a clearly better fit.</p></div></details>
-        </div>
-      </article>
-
-      <!-- 9 assembly -->
-      <article id="card-buildable" class="card reveal wide col">
-        <div class="viz build-cases" id="buildCases"></div>
-        <div class="card-body">
-          <span class="tag">Structure planning · structure.py · assembly.py · generator.check</span>
-          <h4>Is this design buildable? Answered before the robot moves</h4>
-          <p>Every design goes through three checks, and the first one that fails explains why: <b>design rules</b> (support and static stability, including the load each block carries), an <b>assembly search</b> for an order in which the fully opened fingers always fit, and a <b>physics check</b> with every block misplaced by <b>2.5 mm</b>, because the real robot never releases more precisely than that.</p>
-          <p class="viz-cap">Four real verdicts of our checker, drawn to the same scale. Messages are quoted verbatim from the code. Grey boxes are the Hand-E collision boxes at the grasp the planner chose; block motion after each release is the recorded MuJoCo physics.</p>
-        
-          <details class="math" open><summary>The math <span class="m-src">structure.py · assembly.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\min\!\big(\operatorname{dist}(\mathbf p_i,\partial\mathcal H_i),\ \operatorname{dist}(\mathbf x_i,\partial\mathcal H_i)\big) \ge 1\ \text{mm}\end{gathered}\]</div><p class="m-gloss">Rule R5: block i’s own centre x and the centre of mass p of it plus the load it carries must lie inside the hull H of its support contacts.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}C(S) = \{\,i\notin S : \operatorname{supp}(i)\subseteq S, \\ \operatorname{above}(i)\cap S = \varnothing,\ \ \mathcal G(i,S) \ne \varnothing\,\}\end{gathered}\]</div><p class="m-gloss">Depth-first search: the next block must have its supports placed, a free slot from above, and some feasible grasp G.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\boldsymbol\delta_i = (-1)^{\ell(i)}\,\tau\,\mathbf u, \\[2pt] \tau = 2.5\ \text{mm},\ \ \mathbf u \in \{\hat{\mathbf x},\ \hat{\mathbf y},\ \tfrac{1}{\sqrt2}(\hat{\mathbf x}\pm\hat{\mathbf y})\}\end{gathered}\]</div><p class="m-gloss">Physics stress test: every block misplaced, alternating by support level ℓ; fail if any block drifts > 3 mm or tilts > 4°.</p></div></details>
-        </div>
-      </article>
-
-    </div>
-
       </div>
-</section>
-
-<!-- ============================== DESIGN ============================== -->
-<section class="section" id="design">
-  <div class="wrap">
-    <div class="section-head reveal">
-      <span class="kicker">03 · Design choices</span>
-      <h2>Criteria, choices and trade-offs</h2>
-      <p>What the system had to achieve, and the choices we made to get there.</p>
-    </div>
-
-    <div class="criteria reveal">
-      <div class="crit"><span class="ci">◎</span><h4>Customizable</h4><p>Any axis-aligned design of thin and thick blocks that passes the rules, drawn by hand, generated at random or described to an LLM agent. Supply blocks can sit anywhere in the supply area.</p></div>
-      <div class="crit"><span class="ci">⛨</span><h4>Safe</h4><p>Every design is checked for stability at every stage, every pick-and-place is planned and collision-checked before moving, and the whole run can be rehearsed in the twin. STOP is always on screen.</p></div>
-      <div class="crit"><span class="ci">⟳</span><h4>Resilient</h4><p>Every placement is verified from the wrist camera. Shifted, tilted, fallen or missing blocks are repaired, including blocks disturbed by hand.</p></div>
-    </div>
-
-    <div class="tradeoffs reveal">
-      <div class="tr head"><span>Design choice</span><span>Why</span><span>Trade-off</span></div>
-      <div class="tr"><span><b>Our own motion planning</b> (IK, collision world, RRT-Connect, time scaling)</span><span>Full control over grasp-aware IK selection, held-block collisions, camera-bracket margins and contact speeds; identical behaviour in the twin and on hardware.</span><span>More code to write and test (31 test scripts in scripts/).</span></div>
-      <div class="tr"><span><b>Classical perception</b> (depth height map + known-size fit)</span><span>No training data needed; works for any block colour; errors are interpretable in millimetres.</span><span>Needs a clean matte mat and ≥ 2 cm gaps between supply blocks; touching blocks are rejected as one blob.</span></div>
-      <div class="tr"><span><b>Two-view agreement for repairs</b></span><span>One noisy depth frame cannot trigger a re-grasp that knocks over a good structure.</span><span>Extra camera moves when the first view is uncertain.</span></div>
-    </div>
+      <p class="st-next"><span>↓</span>Once the block is released, the robot does not assume it landed where planned.</p>
+    </section>
+    <section class="stage" id="stage-check">
+      <header class="st-head"><span class="st-n">6</span><div><span class="st-kicker">Stage 6 of 6</span><h2>Check every placement, repair what moved</h2></div></header>
+      
+      <div class="st-card" id="card-verify">
+        
+        <div class="st-text">
+          <p class="st-problem"><span>The problem</span>Blocks shift as the fingers open, and one bad block topples everything placed on it later.</p>
+          <p class="st-do"><span>What we do</span>After every release the wrist camera compares a 1 mm height map with the design: within <b>5 mm and 7°</b> the block is accepted. A repair needs a second view from at least <b>30 mm</b> away that agrees within <b>3.5 mm and 4°</b>, so one noisy frame never triggers it.</p>
+        </div>
+        <figure class="st-viz">
+          <div class="viz views-viz" id="viewsViz"></div>
+          
+          <figcaption>Recorded on the MuJoCo twin: right after release we nudged the block 7.8 mm / 6° off, and the executor's own check measured it from two views. Height maps are its depth frames, 1 mm per pixel; dashed = target, solid = measured. Retry lines are quoted from the executor log.</figcaption>
+        </figure>
+        <details class="math" open><summary>The math <span class="m-src">executor.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\text{placed} \iff \|\Delta\mathbf p_{xy}\| \le 5\ \text{mm}\ \ \wedge\ \ |\Delta\psi| \le 7^\circ\end{gathered}\]</div><p class="m-gloss">One view classifies the release (placed / shifted / fallen / missing).</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\text{agree} \iff \|\mathbf c_a - \mathbf c_b\| \ge 30\ \text{mm}, \\ \|\mathbf p_a - \mathbf p_b\| \le 3.5\ \text{mm},\ \ |\psi_a - \psi_b| \le 4^\circ\end{gathered}\]</div><p class="m-gloss">A repair needs two camera positions c at least 3 cm apart that see the same state and pose.</p></div></details>
+      </div>
+      <p class="st-next"><span>↓</span>Then the loop moves on to the next block in the build order, back to stage 3.</p>
+    </section>
   </div>
-</section>
+</div>
 
 <footer class="footer">
   <div>Domino Builder · EECS 206A Team 24 · UC Berkeley</div>
@@ -284,5 +255,6 @@
 <script type="module" src="js/ts.js"></script>
 <script type="module" src="js/rrt.js"></script>
 <script type="module" src="js/ik.js"></script>
+<script src="js/how.js"></script>
 </body>
 </html>

@@ -1,0 +1,76 @@
+/* ---------- How it works: one narrative, six stages ---------- */
+.how-map{padding-top:40px!important;padding-bottom:20px!important}
+.how-map .pipeline-fig{margin:0}
+.map-note{color:var(--muted);font-size:1rem;margin:14px 0 0}
+
+.how-layout{display:grid;grid-template-columns:200px minmax(0,1fr);gap:48px;align-items:start;padding-top:24px;padding-bottom:80px}
+.stage-nav{position:sticky;top:96px;display:flex;flex-direction:column;gap:4px;padding:6px 0;border-left:2px solid var(--line)}
+.stage-nav a{display:flex;align-items:center;gap:12px;padding:9px 14px;margin-left:-2px;border-left:2px solid transparent;color:var(--muted);text-decoration:none;font-size:.95rem;line-height:1.25;transition:color .2s,border-color .2s,background .2s}
+.stage-nav a b{flex:none;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font:700 .85rem/1 var(--mono);border:1.5px solid var(--line);color:var(--muted);transition:all .2s}
+.stage-nav a:hover{color:var(--text)}
+.stage-nav a.on{color:var(--strong);border-left-color:var(--gold);background:rgba(var(--fg-rgb),.03)}
+.stage-nav a.on b{background:var(--gold);border-color:var(--gold);color:var(--on-gold)}
+
+.stages{min-width:0}
+.stage{padding:28px 0 8px;scroll-margin-top:90px}
+.stage + .stage{border-top:1px solid var(--line);margin-top:24px;padding-top:56px}
+.st-head{display:flex;align-items:center;gap:20px;margin-bottom:22px}
+.st-n{flex:none;width:64px;height:64px;border-radius:18px;display:grid;place-items:center;font:800 2rem/1 var(--sans);color:var(--on-gold);background:var(--gold);box-shadow:0 10px 30px rgba(253,181,21,.22)}
+.st-kicker{display:block;font:600 .8rem/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--gold-t);margin-bottom:8px}
+.st-head h2{margin:0;font-size:clamp(1.6rem,3vw,2.3rem);line-height:1.12;letter-spacing:-.025em;font-weight:800;color:var(--strong)}
+.st-intro{font-size:1.12rem;line-height:1.65;color:var(--text);max-width:820px;margin:0 0 26px}
+
+.st-card{scroll-margin-top:90px;margin:0 0 40px}
+.st-card + .st-card{padding-top:34px;border-top:1px dashed var(--line)}
+.st-sub{font-size:1.3rem;font-weight:700;letter-spacing:-.01em;margin:0 0 14px;color:var(--strong)}
+.st-text{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:22px}
+.st-text p{margin:0;font-size:1.08rem;line-height:1.65;color:var(--text);padding:18px 20px;border-radius:14px;background:var(--panel);border:1px solid var(--line)}
+.st-text p span{display:block;font:700 .74rem/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;margin-bottom:10px}
+.st-problem span{color:var(--red-t)}
+.st-do span{color:var(--green-t)}
+.st-text b{color:var(--strong)}
+
+.st-viz{margin:0}
+.st-viz > .viz{border:1px solid var(--line);border-radius:18px;overflow:hidden;border-bottom:1px solid var(--line)!important;border-right:1px solid var(--line)!important}
+.st-viz figcaption{font-size:.95rem;line-height:1.55;color:var(--muted);margin:12px 2px 0}
+.st-viz figcaption code{font-size:.85em}
+.st-note{margin:12px 2px 0;font-size:1rem;line-height:1.55;color:var(--text);font-weight:500}
+
+/* visual sizes outside the old card layout */
+.st-viz .route-view{min-height:460px}
+.st-viz .viz-rrt2{min-height:380px}
+.st-viz .viz-ts2{min-height:340px}
+.st-viz .viz-margins{min-height:0;padding:26px 30px}
+.st-viz .calib{min-height:320px}
+.st-viz .compare-slider{min-height:0;aspect-ratio:16/9}
+.st-viz .views-viz,.st-viz .ik-grid,.st-viz .build-cases{min-height:0}
+#card-collision .st-viz,#card-ts .st-viz{max-width:860px}
+
+/* math: visible, compact */
+.st-card .math{margin-top:20px}
+.st-card .math .m-row{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:18px;align-items:center;padding:6px 18px 10px}
+.st-card .m-gloss{font-size:.95rem!important}
+
+.st-next{display:flex;gap:12px;align-items:flex-start;margin:6px 0 0;padding:16px 20px;border-radius:14px;background:linear-gradient(90deg,rgba(253,181,21,.10),transparent);font-size:1.05rem;line-height:1.55;color:var(--text)}
+.st-next span{color:var(--gold-t);font-weight:800}
+
+@media (max-width:1000px){
+  .how-layout{grid-template-columns:minmax(0,1fr);gap:0}
+  .stage-nav{position:sticky;top:60px;z-index:20;flex-direction:row;overflow-x:auto;gap:6px;padding:10px 0;margin:0 -24px;padding-left:24px;padding-right:24px;border-left:0;border-bottom:1px solid var(--line);background:rgba(var(--bg-rgb),.92);backdrop-filter:blur(10px);scrollbar-width:none}
+  .stage-nav::-webkit-scrollbar{display:none}
+  .stage-nav a{flex:none;margin:0;border:1px solid var(--line);border-radius:999px;padding:6px 12px 6px 6px;font-size:.85rem;white-space:nowrap}
+  .stage-nav a b{width:24px;height:24px;font-size:.78rem}
+  .stage-nav a.on{border-color:var(--gold);background:rgba(253,181,21,.12)}
+  .stage{scroll-margin-top:130px}.st-card{scroll-margin-top:130px}
+  .st-card .math .m-row{grid-template-columns:minmax(0,1fr);gap:0}
+}
+@media (max-width:640px){
+  .st-text{grid-template-columns:1fr}
+  .st-n{width:48px;height:48px;font-size:1.5rem;border-radius:14px}
+  .st-head{gap:14px}
+  .st-text p{font-size:1rem;padding:14px 16px}
+  .st-intro{font-size:1.02rem}
+  .st-viz .route-view{min-height:360px}
+  .st-viz .viz-rrt2{min-height:0}
+  .st-viz .calib{min-height:0}
+}

@@ -50,67 +50,97 @@
   <div class="wrap">
     <div class="section-head reveal">
       <span class="kicker">01 · Results</span>
-      <h2>What it does today</h2>
-      <p>Measured in the MuJoCo twin and on the real robot in the lab.</p>
+      <h2>Did we meet our design goals?</h2>
+      <p class="lead-xl">We set three goals: the system should be customizable, safe and resilient. Here is the evidence for each, from the MuJoCo twin and the real UR7e.</p>
     </div>
-    <div class="results-grid">
-      <div class="res reveal"><b class="big" data-count="8" data-suffix="/8">0</b><h4>perturbed simulation scenes built</h4><p>The 6-block <em>Capped double bridge</em> in the twin, with stock laid out in rows or standing up and knocked down. About 76 s of motion with stock in matching poses, about 101 s when three flat blocks must first be knocked over.</p></div>
-      <div class="res reveal"><b class="big">Real</b><h4>bridge built on the UR7e</h4><p>A 3-block bridge (two thick posts, one thin beam) built end to end on the real robot from a scanned supply, plus the full scan → plan → execute → check loop shown in the demo clips.</p></div>
-      <div class="res reveal"><b class="big" data-count="12">0</b><h4>blocks recognised in one overview</h4><p>On recorded lab frames the supply overview finds essentially all 12 thin and thick blocks on the blue mat, with thin/thick decided by measured size. In a regression set of 16 recorded supply layouts (176 blocks: 119 thin, 57 thick) every block's material and pose is identified, with a maximum horizontal error of 1.10 mm.</p></div>
-      <div class="res reveal"><b class="big">✓</b><h4>closed-loop correction</h4><p>Tilted, shifted, fallen and missing blocks are detected after release and repaired, including a post knocked over by hand, as in the failure-recovery clips.</p></div>
-    </div>
-    <h3 class="sub reveal">Where each capability has been shown</h3>
-    <div class="cap reveal"><div class="cap-r cap-h"><span>Capability</span><span>Real UR7e</span><span>Twin</span></div><div class="cap-r"><span>Design check: buildability and stability</span><span class="y">✓</span><span class="y">✓</span></div><div class="cap-r"><span>Hand-eye, depth and table calibration from one marker</span><span class="y">✓</span><span class="y">✓</span></div><div class="cap-r"><span>Fingertip touch-off</span><span class="y">✓</span><span class="y">✓</span></div><div class="cap-r"><span>Scan the table, tell thin from thick</span><span class="y">✓</span><span class="y">✓</span></div><div class="cap-r"><span>Build order and collision-checked paths, planned before moving</span><span class="y">✓</span><span class="y">✓</span></div><div class="cap-r"><span>Rehearse the build on the scanned table</span><span class="n">–</span><span class="y">✓</span></div><div class="cap-r"><span>Pick routes: same, knock, turn</span><span class="y">✓</span><span class="y">✓</span></div><div class="cap-r"><span>Pick routes: regrasp, angled</span><span class="n">–</span><span class="y">✓</span></div><div class="cap-r"><span>Check every release, repair shifted / tilted / fallen blocks</span><span class="y">✓</span><span class="y">✓</span></div></div>
-    <div class="gallery reveal">
-      <figure><img src="assets/img/supply-rgb.jpg" alt=""><figcaption>Supply, wrist RGB</figcaption></figure>
-      <figure><img src="assets/img/supply-depth-color.jpg" alt=""><figcaption>Height map, blocks highlighted</figcaption></figure>
-      <figure><img src="assets/img/detections-dbg.jpg" alt=""><figcaption>Detections with material labels</figcaption></figure>
-      <figure><img src="assets/img/sim-twin.jpg" alt=""><figcaption>MuJoCo twin rollout</figcaption></figure>
-      <figure><img src="assets/img/build-check.jpg" alt=""><figcaption>Check: target flagged missing</figcaption></figure>
-      <figure><img src="assets/img/build-result.jpg" alt=""><figcaption>Result after repair</figcaption></figure>
-    </div>
+
+    <article class="goal-res reveal">
+      <div class="gr-head"><span class="gr-n">Goal 1</span><h3>Customizable</h3><p>It builds what the user drew, from blocks scattered anywhere in the supply area.</p></div>
+      <div class="gr-stats">
+        <div class="grs"><b>10/10</b><span>blocks placed and verified for the 3-level, thin-and-thick <em>Temple</em> in the twin, with three blocks knocked over first (the run on the home page)</span></div>
+        <div class="grs"><b>8/8</b><span>perturbed twin scenes of the 6-block <em>Capped double bridge</em> built: about 76 s of motion with matching stock, about 101 s when three blocks must first be knocked over</span></div>
+        <div class="grs"><b>Real</b><span>3-block bridge (two thick posts, one thin beam) built end to end on the UR7e from a scanned supply</span></div>
+        <div class="grs"><b>176/176</b><span>blocks identified across 16 recorded supply layouts (119 thin, 57 thick), with at most 1.10 mm horizontal error</span></div>
+      </div>
+      <div class="story">
+        <h4>How the camera finds the stock</h4>
+        <div class="steps3">
+          <figure><span class="st-n">1</span><img src="assets/img/supply-rgb.jpg" alt="Wrist RGB image of the supply area"><figcaption>Wrist RGB view of the supply area</figcaption></figure>
+          <span class="st-arrow">→</span>
+          <figure><span class="st-n">2</span><img src="assets/img/supply-depth-color.jpg" alt="Height map of the supply area"><figcaption>Depth becomes a 1 mm height map; block tops stand out</figcaption></figure>
+          <span class="st-arrow">→</span>
+          <figure><span class="st-n">3</span><img src="assets/img/detections-dbg.jpg" alt="Detected blocks with labels"><figcaption>Each block gets a pose and a thin / thick label</figcaption></figure>
+        </div>
+      </div>
+    </article>
+
+    <article class="goal-res reveal">
+      <div class="gr-head"><span class="gr-n">Goal 2</span><h3>Safe</h3><p>Nothing reaches the robot until it has been checked.</p></div>
+      <div class="gr-cols">
+        <ul class="gr-list">
+          <li><b>Designs are checked first.</b> Unstable designs, designs the gripper cannot place and designs that collapse with 2.5 mm of placement error are rejected before planning, each with a reason (see the <a href="how.html#card-buildable">buildability examples</a>).</li>
+          <li><b>Every motion is planned before the arm moves.</b> A full pick-and-place cycle is collision-checked against the scanned table and blocks; if any part fails, nothing is executed.</li>
+          <li><b>Risky poses are ruled out.</b> The measured camera bracket keeps 15–25 mm margins and the elbow never folds past 155°.</li>
+          <li><b>Rehearsal.</b> The whole build can be run in the MuJoCo twin of the scanned table first, with the same executor.</li>
+        </ul>
+        <figure class="gr-fig"><img src="assets/img/sim-twin.jpg" alt="MuJoCo twin rehearsing a build"><figcaption>The twin rehearses the build on the scanned table before the real run.</figcaption></figure>
+      </div>
+    </article>
+
+    <article class="goal-res reveal">
+      <div class="gr-head"><span class="gr-n">Goal 3</span><h3>Resilient</h3><p>Every release is checked, and mistakes are repaired.</p></div>
+      <div class="gr-cols">
+        <div class="before-after">
+          <figure><span class="ba-tag bad">Before</span><img src="assets/img/build-check.jpg" alt="Placement check flags the target as missing"><figcaption>The check after release flags a block as missing from its target.</figcaption></figure>
+          <figure><span class="ba-tag good">After</span><img src="assets/img/build-result.jpg" alt="Structure after the repair"><figcaption>The robot fetches a block and completes the structure.</figcaption></figure>
+        </div>
+        <ul class="gr-list">
+          <li><b>Shifted, tilted, fallen or missing</b> blocks are detected after release and repaired on the real robot, including a post knocked over by hand (demo clips D).</li>
+          <li><b>Two views must agree.</b> In a twin test we nudged a released block 7.8 mm / 6° off; both views measured it within 0.11 mm of each other, and the robot re-placed it (5.9 mm off after the first retry, then placed).</li>
+        </ul>
+      </div>
+    </article>
   </div>
 </section>
 
 <!-- ============================== CONCLUSION ============================== -->
 <section class="section" id="conclusion">
-  <div class="wrap">
+  <div class="wrap narrow">
     <div class="section-head reveal">
       <span class="kicker">02 · Conclusion</span>
-      <h2>What was hard, what is still rough, what comes next</h2>
-      <p>The difficulties we met, the limits that remain, and where we would take it next.</p>
+      <h2>What was hard, and what comes next</h2>
     </div>
-    <div class="concl-grid">
-      <div class="concl reveal">
-        <h3>Difficulties</h3>
-        <ul>
-          <li><b>Limited wrist clearance.</b> When the gripper turns a flat block upright, the wrist camera mount comes close to the table. We modelled the bracket as measured, gave it its own 15–25 mm margins and limited the elbow to 155°, so such poses are rejected in planning.</li>
-          <li><b>Placement shifts after release.</b> A block can move as the fingers open, and once a beam covers a support the wrist camera can lose sight of the support's top face. We added release-height tuning, a per-retry release offset, an optional force-guided set-down, and measure supports before the beam goes on.</li>
-          <li><b>The 0–4 mm window for thin flat grasps.</b> A few millimetres of TCP error means hitting the table or grasping air, which is why the force touch-off exists.</li>
-          <li><b>Telling thin from thick from above.</b> Both are 50 mm tall when upright, so the top width has to be measured; colour is only a relative tie-breaker.</li>
-        </ul>
+
+    <div class="cx reveal">
+      <h3>Difficulties we solved</h3>
+      <div class="cx-items">
+        <div class="cx-item"><b>Limited wrist clearance</b><p>When the gripper turns a flat block upright, the camera mount comes close to the table. We modelled the bracket as measured, gave it its own 15–25 mm margins and limited the elbow to 155°, so such poses are rejected in planning.</p></div>
+        <div class="cx-item"><b>Blocks shift as the fingers open</b><p>Release-height tuning, a per-retry release offset, an optional force-guided set-down, and measuring supports before a beam covers them.</p></div>
+        <div class="cx-item"><b>A 0–4 mm window for thin flat grasps</b><p>A few millimetres of fingertip error means hitting the table or grasping air, so a force touch-off measures the fingertip height.</p></div>
+        <div class="cx-item"><b>Thin vs thick from above</b><p>Both are 50 mm tall when upright, so the top width is measured; colour is only a tie-breaker.</p></div>
       </div>
-      <div class="concl reveal">
-        <h3>Known limitations</h3>
-        <ul>
-          <li>Thin blocks as upright posts are unreliable; we recommend thick posts.</li>
-          <li>The reachable supply area ends about 0.9 m from the base.</li>
-          <li><code>regrasp</code> and <code>angled</code> routes are simulation-only for now.</li>
-          <li>A block dropped between the supply and build areas is not picked back up; a spare is used instead.</li>
-          <li>Default lenient checks keep building when a view is ambiguous.</li>
-        </ul>
+    </div>
+
+    <div class="cx reveal">
+      <h3>Limitations</h3>
+      <ul class="cx-list">
+        <li>Thin blocks are unreliable as upright posts; thick posts work better.</li>
+        <li>The reachable supply area ends about 0.9 m from the base.</li>
+        <li>The <code>regrasp</code> and <code>angled</code> routes have only run in simulation so far.</li>
+        <li>A block dropped on the way is not picked back up; a spare is used instead.</li>
+      </ul>
+    </div>
+
+    <div class="cx reveal">
+      <h3>Future work</h3>
+      <div class="future-big">
+        <figure><video data-src="assets/video/obstacle.mp4" poster="assets/video/obstacle.jpg" muted loop playsinline preload="none"></video><figcaption><b>Real-time obstacle avoidance</b>React to unexpected obstacles, such as a power bar dropped on the table, while moving.</figcaption></figure>
+        <figure><video data-src="assets/video/scaffolding.mp4" poster="assets/video/scaffolding.jpg" muted loop playsinline preload="none"></video><figcaption><b>Scaffolding</b>Place temporary supports to build overhangs, then remove them.</figcaption></figure>
       </div>
-      <div class="concl reveal">
-        <h3>Future work</h3>
-        <div class="future">
-          <figure><video data-src="assets/video/obstacle.mp4" poster="assets/video/obstacle.jpg" muted loop playsinline preload="none"></video><figcaption><b>Real-time obstacle avoidance.</b> React to unexpected obstacles, such as a power bar dropped on the table, while moving.</figcaption></figure>
-          <figure><video data-src="assets/video/scaffolding.mp4" poster="assets/video/scaffolding.jpg" muted loop playsinline preload="none"></video><figcaption><b>Scaffolding.</b> Place blocks as temporary supports to build overhangs and more complex structures, then remove them.</figcaption></figure>
-        </div>
-        <ul>
-          <li>Bring all five pick routes to the real robot.</li>
-          <li>Overlap planning of the next block with execution of the current one.</li>
-        </ul>
-      </div>
+      <ul class="cx-list">
+        <li>Bring all five pick routes to the real robot.</li>
+        <li>Plan the next block while the current one is being placed.</li>
+      </ul>
     </div>
   </div>
 </section>
