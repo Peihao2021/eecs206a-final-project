@@ -6,14 +6,13 @@
   /* ---------- nav, progress, active link ---------- */
   const nav = $('#nav'), bar = $('#progress');
   const links = $$('.nav-links a');
-  const secs = links.map(a => $(a.getAttribute('href'))).filter(Boolean);
+  // multi-page site: the active link is the current page (set by data-page on <body>)
+  const page = document.body.dataset.page;
+  links.forEach(a => a.classList.toggle('active', a.dataset.page === page));
   function onScroll() {
     const y = scrollY, h = document.documentElement.scrollHeight - innerHeight;
-    bar.style.width = (h > 0 ? (y / h) * 100 : 0) + '%';
+    if (bar) bar.style.width = (h > 0 ? (y / h) * 100 : 0) + '%';
     nav.classList.toggle('scrolled', y > 30);
-    let cur = null;
-    for (const s of secs) if (s.getBoundingClientRect().top < innerHeight * 0.35) cur = s;
-    links.forEach(a => a.classList.toggle('active', cur && a.getAttribute('href') === '#' + cur.id));
   }
   addEventListener('scroll', onScroll, { passive: true }); onScroll();
   $('#navToggle').addEventListener('click', () => nav.classList.toggle('open'));
@@ -66,9 +65,9 @@
   });
 
   /* ---------- lightbox ---------- */
-  const lb = $('#lightbox'), lbImg = $('img', lb);
+  const lb = $('#lightbox') || document.body.appendChild(Object.assign(document.createElement('div'), { className: 'lightbox', id: 'lightbox', innerHTML: '<img alt=""><button aria-label="Close">×</button>' })), lbImg = $('img', lb);
   const open = src => { lbImg.src = src; lb.classList.add('open'); };
-  $('#pipelineFig').addEventListener('click', () => open('assets/img/pipeline.jpg'));
+  const pf = $('#pipelineFig'); if (pf) pf.addEventListener('click', () => open('assets/img/pipeline.jpg'));
   $$('.gallery figure').forEach(f => f.addEventListener('click', () => open($('img', f).src)));
   lb.addEventListener('click', () => lb.classList.remove('open'));
   addEventListener('keydown', e => { if (e.key === 'Escape') lb.classList.remove('open'); });
@@ -84,7 +83,7 @@
       m.classList.toggle('active', on);
       if (m.tagName === 'VIDEO') { if (on) { m.preload = 'auto'; m.play().catch(() => {}); } else m.pause(); }
     });
-    badge.textContent = String(+k + 1).padStart(2, '0');
+    if (badge) badge.textContent = String(+k + 1).padStart(2, '0');
   }), { rootMargin: '-45% 0px -45% 0px' });
   steps.forEach(s => stio.observe(s));
 

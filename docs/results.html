@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<script>(function(){var t=null;try{t=localStorage.getItem('theme')}catch(e){}var q=new URLSearchParams(location.search).get('theme');if(q)t=q;if(!t)t=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';document.documentElement.dataset.theme=t})();</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Results · Domino Builder</title>
+<meta name="description" content="Results, conclusions and Q&A for Domino Builder, EECS 206A Team 24.">
+<meta property="og:title" content="Domino Builder · EECS 206A Team 24">
+<meta property="og:description" content="Design it in the browser. Verify it in a MuJoCo twin. A UR7e builds it with our own planning, perception and calibration stack.">
+<meta property="og:image" content="assets/img/pipeline.jpg">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='4' y='10' width='7' height='18' rx='1' fill='%23565c66'/%3E%3Crect x='21' y='10' width='7' height='18' rx='1' fill='%23565c66'/%3E%3Crect x='2' y='5' width='28' height='5' rx='1' fill='%23b0703f'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body data-page="results">
+<div class="progress" id="progress"></div>
+
+<header class="nav" id="nav">
+  <a class="brand" href="index.html"><span class="brand-mark"><i></i><i></i><i></i></span>Domino Builder</a>
+  <nav class="nav-links" id="navLinks">
+    <a href="index.html" data-page="home">Home</a>
+    <a href="how.html" data-page="how">How it works</a>
+    <a href="results.html" data-page="results">Results</a>
+    <a href="team.html" data-page="team">Team</a>
+  </nav>
+  <button class="theme-toggle" id="themeToggle" type="button" aria-label="Switch theme">
+    <svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M21 14.5A8.5 8.5 0 0 1 9.5 3a.6.6 0 0 0-.8-.7A9.5 9.5 0 1 0 21.7 15.3a.6.6 0 0 0-.7-.8z"/></svg>
+    <svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v2.2M12 19.8V22M4.2 4.2l1.6 1.6M18.2 18.2l1.6 1.6M2 12h2.2M19.8 12H22M4.2 19.8l1.6-1.6M18.2 5.8l1.6-1.6"/></g></svg>
+  </button>
+  <a class="nav-cta" href="https://github.com/Peihao2021/eecs206a-final-project" target="_blank" rel="noopener">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+    Code
+  </a>
+  <button class="nav-toggle" id="navToggle" aria-label="Menu"><span></span><span></span></button>
+</header>
+
+<section class="page-head">
+  <div class="wrap">
+    <span class="kicker">Results</span>
+    <h1>What it does, and what comes next</h1>
+    <p>Measured in the MuJoCo twin and on the real UR7e, the difficulties we met, and where we would take it.</p>
+  </div>
+</section>
+
+<!-- ============================== RESULTS ============================== -->
+<section class="section" id="results">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">01 · Results</span>
+      <h2>What it does today</h2>
+      <p>Measured in the MuJoCo twin and on the real robot in the lab.</p>
+    </div>
+    <div class="results-grid">
+      <div class="res reveal"><b class="big" data-count="8" data-suffix="/8">0</b><h4>perturbed simulation scenes built</h4><p>The 6-block <em>Capped double bridge</em> in the twin, with stock laid out in rows or standing up and knocked down. About 76 s of motion with stock in matching poses, about 101 s when three flat blocks must first be knocked over.</p></div>
+      <div class="res reveal"><b class="big">Real</b><h4>bridge built on the UR7e</h4><p>A 3-block bridge (two thick posts, one thin beam) built end to end on the real robot from a scanned supply, plus the full scan → plan → execute → check loop shown in the demo clips.</p></div>
+      <div class="res reveal"><b class="big" data-count="12">0</b><h4>blocks recognised in one overview</h4><p>On recorded lab frames the supply overview finds essentially all 12 thin and thick blocks on the blue mat, with thin/thick decided by measured size. In a regression set of 16 recorded supply layouts (176 blocks: 119 thin, 57 thick) every block's material and pose is identified, with a maximum horizontal error of 1.10 mm.</p></div>
+      <div class="res reveal"><b class="big">✓</b><h4>closed-loop correction</h4><p>Tilted, shifted, fallen and missing blocks are detected after release and repaired, including a post knocked over by hand, as in the failure-recovery clips.</p></div>
+    </div>
+    <h3 class="sub reveal">Where each capability has been shown</h3>
+    <div class="cap reveal"><div class="cap-r cap-h"><span>Capability</span><span>Real UR7e</span><span>Twin</span></div><div class="cap-r"><span>Design check: buildability and stability</span><span class="y">✓</span><span class="y">✓</span></div><div class="cap-r"><span>Hand-eye, depth and table calibration from one marker</span><span class="y">✓</span><span class="y">✓</span></div><div class="cap-r"><span>Fingertip touch-off</span><span class="y">✓</span><span class="y">✓</span></div><div class="cap-r"><span>Scan the table, tell thin from thick</span><span class="y">✓</span><span class="y">✓</span></div><div class="cap-r"><span>Build order and collision-checked paths, planned before moving</span><span class="y">✓</span><span class="y">✓</span></div><div class="cap-r"><span>Rehearse the build on the scanned table</span><span class="n">–</span><span class="y">✓</span></div><div class="cap-r"><span>Pick routes: same, knock, turn</span><span class="y">✓</span><span class="y">✓</span></div><div class="cap-r"><span>Pick routes: regrasp, angled</span><span class="n">–</span><span class="y">✓</span></div><div class="cap-r"><span>Check every release, repair shifted / tilted / fallen blocks</span><span class="y">✓</span><span class="y">✓</span></div></div>
+    <div class="gallery reveal">
+      <figure><img src="assets/img/supply-rgb.jpg" alt=""><figcaption>Supply, wrist RGB</figcaption></figure>
+      <figure><img src="assets/img/supply-depth-color.jpg" alt=""><figcaption>Height map, blocks highlighted</figcaption></figure>
+      <figure><img src="assets/img/detections-dbg.jpg" alt=""><figcaption>Detections with material labels</figcaption></figure>
+      <figure><img src="assets/img/sim-twin.jpg" alt=""><figcaption>MuJoCo twin rollout</figcaption></figure>
+      <figure><img src="assets/img/build-check.jpg" alt=""><figcaption>Check: target flagged missing</figcaption></figure>
+      <figure><img src="assets/img/build-result.jpg" alt=""><figcaption>Result after repair</figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== CONCLUSION ============================== -->
+<section class="section" id="conclusion">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">02 · Conclusion</span>
+      <h2>What was hard, what is still rough, what comes next</h2>
+      <p>The difficulties we met, the limits that remain, and where we would take it next.</p>
+    </div>
+    <div class="concl-grid">
+      <div class="concl reveal">
+        <h3>Difficulties</h3>
+        <ul>
+          <li><b>Limited wrist clearance.</b> When the gripper turns a flat block upright, the wrist camera mount comes close to the table. We modelled the bracket as measured, gave it its own 15–25 mm margins and limited the elbow to 155°, so such poses are rejected in planning.</li>
+          <li><b>Placement shifts after release.</b> A block can move as the fingers open, and once a beam covers a support the wrist camera can lose sight of the support's top face. We added release-height tuning, a per-retry release offset, an optional force-guided set-down, and measure supports before the beam goes on.</li>
+          <li><b>The 0–4 mm window for thin flat grasps.</b> A few millimetres of TCP error means hitting the table or grasping air, which is why the force touch-off exists.</li>
+          <li><b>Telling thin from thick from above.</b> Both are 50 mm tall when upright, so the top width has to be measured; colour is only a relative tie-breaker.</li>
+        </ul>
+      </div>
+      <div class="concl reveal">
+        <h3>Known limitations</h3>
+        <ul>
+          <li>Thin blocks as upright posts are unreliable; we recommend thick posts.</li>
+          <li>The reachable supply area ends about 0.9 m from the base.</li>
+          <li><code>regrasp</code> and <code>angled</code> routes are simulation-only for now.</li>
+          <li>A block dropped between the supply and build areas is not picked back up; a spare is used instead.</li>
+          <li>Default lenient checks keep building when a view is ambiguous.</li>
+        </ul>
+      </div>
+      <div class="concl reveal">
+        <h3>Future work</h3>
+        <div class="future">
+          <figure><video data-src="assets/video/obstacle.mp4" poster="assets/video/obstacle.jpg" muted loop playsinline preload="none"></video><figcaption><b>Real-time obstacle avoidance.</b> React to unexpected obstacles, such as a power bar dropped on the table, while moving.</figcaption></figure>
+          <figure><video data-src="assets/video/scaffolding.mp4" poster="assets/video/scaffolding.jpg" muted loop playsinline preload="none"></video><figcaption><b>Scaffolding.</b> Place blocks as temporary supports to build overhangs and more complex structures, then remove them.</figcaption></figure>
+        </div>
+        <ul>
+          <li>Bring all five pick routes to the real robot.</li>
+          <li>Overlap planning of the next block with execution of the current one.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== FAQ ============================== -->
+<section class="section" id="faq">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">03 · Q&amp;A</span>
+      <h2>Questions &amp; answers</h2>
+      <p>Short answers to the questions people ask most about the system.</p>
+    </div>
+    <div class="faq">
+      <details class="reveal"><summary>What does ROS 2 do in your system?</summary><p>It is the I/O layer. IK is solved in closed form (<code>kinematics.py</code>), collisions are checked in our own MuJoCo planning world (<code>world.py</code>), paths come from our RRT-Connect and Cartesian line planners, and timing from our own time scaling (<code>planner.py</code>). ROS 2 only carries joint states, camera images, the wrist wrench, and the final trajectory to the UR's <code>FollowJointTrajectory</code> controller.</p></details>
+      <details class="reveal"><summary>How do you choose which block to use?</summary><p>Among unused blocks of the right material and pose, prefer ones already in the build area, with fewer failures, and in crowded spots; take the first one with a collision-free pick-and-place plan.</p></details>
+      <details class="reveal"><summary>How do you detect a wrong placement?</summary><p>After release, the wrist camera compares the depth height map with the expected footprint. More than 5 mm or 7° off → re-place; fallen or missing → stand it up or use a spare. Two views must agree before any repair.</p></details>
+      <details class="reveal"><summary>How do you tell thin from thick blocks?</summary><p>Thin is 10 mm high and thick is 20 mm, so we classify by measured top height and edge lengths. Colour only helps with near-ties, compared to other blocks in the same image.</p></details>
+      <details class="reveal"><summary>How do you get from the start pose to the goal pose?</summary><p>Same pose → direct pick. Different pose → turn it in hand or knock it over. Motion is IK → collision check → straight line or RRT-Connect → time scaling, with the whole cycle planned before moving.</p></details>
+    </div>
+  </div>
+</section>
+
+<footer class="footer">
+  <div>Domino Builder · EECS 206A Team 24 · UC Berkeley</div>
+  <div class="muted">Built with our own robot stack, MuJoCo, OpenCV, FastAPI and three.js.</div>
+</footer>
+
+<div class="lightbox" id="lightbox"><img alt=""><button aria-label="Close">×</button></div>
+
+<script src="js/main.js"></script>
+<script type="module" src="js/theme.js"></script>
+</body>
+</html>

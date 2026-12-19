@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<script>(function(){var t=null;try{t=localStorage.getItem('theme')}catch(e){}var q=new URLSearchParams(location.search).get('theme');if(q)t=q;if(!t)t=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';document.documentElement.dataset.theme=t})();</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Team · Domino Builder</title>
+<meta name="description" content="Team 24 of EECS C106A / 206A, Fall 2026, and links to code, figures and video.">
+<meta property="og:title" content="Domino Builder · EECS 206A Team 24">
+<meta property="og:description" content="Design it in the browser. Verify it in a MuJoCo twin. A UR7e builds it with our own planning, perception and calibration stack.">
+<meta property="og:image" content="assets/img/pipeline.jpg">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='4' y='10' width='7' height='18' rx='1' fill='%23565c66'/%3E%3Crect x='21' y='10' width='7' height='18' rx='1' fill='%23565c66'/%3E%3Crect x='2' y='5' width='28' height='5' rx='1' fill='%23b0703f'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body data-page="team">
+<div class="progress" id="progress"></div>
+
+<header class="nav" id="nav">
+  <a class="brand" href="index.html"><span class="brand-mark"><i></i><i></i><i></i></span>Domino Builder</a>
+  <nav class="nav-links" id="navLinks">
+    <a href="index.html" data-page="home">Home</a>
+    <a href="how.html" data-page="how">How it works</a>
+    <a href="results.html" data-page="results">Results</a>
+    <a href="team.html" data-page="team">Team</a>
+  </nav>
+  <button class="theme-toggle" id="themeToggle" type="button" aria-label="Switch theme">
+    <svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M21 14.5A8.5 8.5 0 0 1 9.5 3a.6.6 0 0 0-.8-.7A9.5 9.5 0 1 0 21.7 15.3a.6.6 0 0 0-.7-.8z"/></svg>
+    <svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v2.2M12 19.8V22M4.2 4.2l1.6 1.6M18.2 18.2l1.6 1.6M2 12h2.2M19.8 12H22M4.2 19.8l1.6-1.6M18.2 5.8l1.6-1.6"/></g></svg>
+  </button>
+  <a class="nav-cta" href="https://github.com/Peihao2021/eecs206a-final-project" target="_blank" rel="noopener">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+    Code
+  </a>
+  <button class="nav-toggle" id="navToggle" aria-label="Menu"><span></span><span></span></button>
+</header>
+
+<!-- ============================== TEAM ============================== -->
+<section class="section page-first" id="team">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">Team</span>
+      <h2>Team 24</h2>
+      <p>UC Berkeley · EECS C106A / 206A · Fall 2026</p>
+    </div>
+    <div class="team-grid">
+      <div class="member reveal"><div class="avatar">SG</div><h4>Shane (Shuyin) Guo</h4><p class="role">EECS</p><p class="bio">Block layouts, gripper measurements, color-assisted detection and recovery after a placement error.</p></div>
+      <div class="member reveal"><div class="avatar">HJ</div><h4>Hao Jiang</h4><p class="role">Mechanical Engineering · M.Eng.</p><p class="bio">Grasp selection, reachability and collision checks during pickup and placement.</p></div>
+      <div class="member reveal"><div class="avatar">ZL</div><h4>Zichao Liang</h4><p class="role">Mechanical Engineering · M.Eng.</p><p class="bio">Assembly order and stability, marker calibration, hardware testing and troubleshooting.</p></div>
+      <div class="member reveal"><div class="avatar">PL</div><h4>Peihao Li</h4><p class="role">EECS · M.Eng.</p><p class="bio">3D design interface, motion planning, MuJoCo simulation, robot execution and system integration.</p></div>
+      <div class="member reveal"><div class="avatar">XW</div><h4>Xin Wen</h4><p class="role">EECS · M.Eng.</p><p class="bio">Wrist-camera perception, workspace calibration and block localization.</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== RESOURCES ============================== -->
+<section class="section resources" id="resources">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <span class="kicker">Additional materials</span>
+      <h2>Code, figures and data</h2>
+      <p>Source code, figures, the demo video and the configuration we ran.</p>
+    </div>
+    <div class="res-links reveal">
+      <a href="https://github.com/Peihao2021/eecs206a-final-project" target="_blank" rel="noopener"><b>GitHub repository</b><span>all source, config, launch commands and tests</span></a>
+      <a href="assets/img/pipeline.jpg" target="_blank"><b>Pipeline figure</b><span>full-resolution system diagram</span></a>
+      <a href="assets/img/pipeline-slide.jpg" target="_blank"><b>Pipeline overview</b><span>slide-level summary figure</span></a>
+      <a href="https://drive.google.com/file/d/12NB5J4uUrlxr_2vhk_Hmli5OaUqmkqz2/view" target="_blank" rel="noopener"><b>Real robot video</b><span>full execution run</span></a>
+      <a href="https://github.com/Peihao2021/eecs206a-final-project/blob/main/config/default.yaml" target="_blank" rel="noopener"><b>Configuration</b><span>robot, gripper, camera, block sets and motion parameters</span></a>
+    </div>
+  </div>
+</section>
+
+<footer class="footer">
+  <div>Domino Builder · EECS 206A Team 24 · UC Berkeley</div>
+  <div class="muted">Built with our own robot stack, MuJoCo, OpenCV, FastAPI and three.js.</div>
+</footer>
+
+<div class="lightbox" id="lightbox"><img alt=""><button aria-label="Close">×</button></div>
+
+<script src="js/main.js"></script>
+<script type="module" src="js/theme.js"></script>
+</body>
+</html>
