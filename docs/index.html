@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+<script>(function(){var t=null;try{t=localStorage.getItem('theme')}catch(e){}var q=new URLSearchParams(location.search).get('theme');if(q)t=q;if(!t)t=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';document.documentElement.dataset.theme=t})();</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Domino Builder · Autonomous Construction of User-Designed 3D Block Structures</title>
@@ -21,7 +22,7 @@
   <a class="brand" href="#top"><span class="brand-mark"><i></i><i></i><i></i></span>Domino Builder</a>
   <nav class="nav-links" id="navLinks">
     <a href="#demo">Demo</a>
-    <a href="#stack">Our Stack</a>
+    <a href="#highlights">Highlights</a>
     <a href="#intro">Introduction</a>
     <a href="#pipeline">Pipeline</a>
     <a href="#design">Design</a>
@@ -31,6 +32,10 @@
     <a href="#faq">Q&amp;A</a>
     <a href="#team">Team</a>
   </nav>
+  <button class="theme-toggle" id="themeToggle" type="button" aria-label="Switch theme">
+    <svg class="i-moon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M21 14.5A8.5 8.5 0 0 1 9.5 3a.6.6 0 0 0-.8-.7A9.5 9.5 0 1 0 21.7 15.3a.6.6 0 0 0-.7-.8z"/></svg>
+    <svg class="i-sun" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v2.2M12 19.8V22M4.2 4.2l1.6 1.6M18.2 18.2l1.6 1.6M2 12h2.2M19.8 12H22M4.2 19.8l1.6-1.6M18.2 5.8l1.6-1.6"/></g></svg>
+  </button>
   <a class="nav-cta" href="https://github.com/Peihao2021/eecs206a-final-project" target="_blank" rel="noopener">
     <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
     Code
@@ -49,7 +54,7 @@
     <p class="lede-strong reveal">Motion planning, perception and calibration are written from scratch: closed-form IK, collision checking against the scanned scene, RRT-Connect and our own time scaling.</p>
     <div class="hero-actions reveal">
       <a class="btn primary" href="#demo">Watch it build <span class="arrow">→</span></a>
-      <a class="btn ghost" href="#stack">What is under the hood</a>
+      <a class="btn ghost" href="#highlights">What makes it work</a>
     </div>
     <div class="hero-meta reveal">Peihao Li · Xin Wen · Shane Guo · Zichao Liang · Hao Jiang</div>
   </div>
@@ -61,14 +66,6 @@
   <a class="scroll-cue" href="#demo" aria-label="Scroll down"><span></span></a>
 </section>
 
-<!-- ============================== STATS ============================== -->
-<section class="stats">
-  <div class="stat reveal"><b data-count="8">0</b><span>closed-form IK solutions at most, ranked per grasp pose</span></div>
-  <div class="stat reveal"><b data-count="24000" data-suffix="+">0</b><span>lines of our own Python &amp; JS</span></div>
-  <div class="stat reveal"><b data-count="1">0</b><span>codebase shared by the MuJoCo twin and the real robot</span></div>
-  <div class="stat reveal"><b data-count="5">0</b><span>pick routes, including flipping a block in hand</span></div>
-  <div class="stat reveal"><b data-count="2">0</b><span>agreeing camera views required before any repair</span></div>
-</section>
 
 <!-- ============================== DEMO ============================== -->
 <section class="section" id="demo">
@@ -127,149 +124,23 @@
   </div>
 </section>
 
-<!-- ============================== STACK ============================== -->
-<section class="section stack-section" id="stack">
+<!-- ============================== HIGHLIGHTS ============================== -->
+<section class="section highlights" id="highlights">
   <div class="wrap">
     <div class="section-head reveal">
-      <span class="kicker">02 · Under the hood</span>
-      <h2>A planning stack built from scratch,<br><span class="grad">from your design to the joint trajectory.</span></h2>
-      <p>Building a structure is easy to describe and hard to do reliably: blocks are 10 mm thick, the gripper only toggles open or closed, the supply is scattered at random, and one bad release topples everything above it. So we wrote motion planning, perception and calibration ourselves and tuned every part for blocks this small. ROS 2 is used only as a thin I/O bridge to the UR driver and the camera.</p>
+      <span class="kicker">02 · Highlights</span>
+      <h2>What makes it work</h2>
+      <p>Planning, perception and calibration are our own code, shared by the MuJoCo twin and the real UR7e. Each tile opens the detailed write-up with data from our runs.</p>
     </div>
-
-    <!-- layered stack -->
-    <div class="layers reveal" id="layers">
-      <div class="layer" data-k="ui"><span class="ln">L7</span><div><b>Web UI</b><em>FastAPI + three.js · design, simulate, real-robot console</em></div><span class="file">server.py · web/</span></div>
-      <div class="layer" data-k="asm"><span class="ln">L6</span><div><b>Structure planning</b><em>design rules · DFS assembly order · staged physics with ±2.5 mm misplacement</em></div><span class="file">structure.py · assembly.py</span></div>
-      <div class="layer" data-k="task"><span class="ln">L5</span><div><b>Task planning</b><em>stock choice · 5 pick routes · rescans · partial builds</em></div><span class="file">executor.py</span></div>
-      <div class="layer" data-k="motion"><span class="ln">L4</span><div><b>Motion planning</b><em>grasp families · analytic IK · MuJoCo collision world · RRT-Connect · Cartesian lines · time scaling</em></div><span class="file">grasps · kinematics · world · planner</span></div>
-      <div class="layer" data-k="percep"><span class="ln">L3</span><div><b>Perception &amp; verification</b><em>height-map block detector · multi-view placement check · render-and-compare</em></div><span class="file">perception.py · placement_model.py</span></div>
-      <div class="layer" data-k="calib"><span class="ln">L2</span><div><b>Calibration</b><em>hand-eye AX = XB + LM refinement · depth scale · force touch-off</em></div><span class="file">calibration.py</span></div>
-      <div class="layer" data-k="backend"><span class="ln">L1</span><div><b>Backends</b><em>MuJoCo twin ⇄ real UR7e through one interface</em></div><span class="file">backends/sim.py · backends/ros.py</span></div>
-      <div class="layer ros" data-k="ros"><span class="ln">ROS 2</span><div><b>Thin bridge only</b><em>joint states · RealSense RGB-D · wrist wrench · one <code>FollowJointTrajectory</code> action</em></div><span class="file">bridge/ros2_bridge.py</span></div>
-      <div class="layers-note">Everything above the dashed line is our code. The main program does not import ROS at all.</div>
-    </div>
-
-    <h3 class="sub reveal">Nine pieces of the stack, up close</h3>
-
-    <div class="cards">
-
-      <!-- 1 IK -->
-      <article class="card reveal wide col">
-        <div class="viz ik-grid" id="ikGrid"></div>
-        <div class="card-body">
-          <span class="tag">Motion · kinematics.py · world.py</span>
-          <h4>Closed-form IK: every branch, then the one closest to where the arm already is</h4>
-          <p>We solve the UR7e's DH chain analytically (<code>UR.ik_flange</code>): two shoulder angles × two wrist-2 angles × two elbow angles give up to <b>8 exact solutions</b>, and each is kept only if forward kinematics reproduces the pose to 10<sup>-6</sup>. Every joint is then moved to the 2π-equivalent nearest the seed, and solutions outside the planner's joint window around the nominal posture (<code>robot.joint_window</code>) or with the elbow folded past <b>155°</b> (<code>robot.elbow_max_deg</code>) are dropped. The rest are sorted by <code>max|q−seed| + 0.2·Σ|q−seed|</code> and checked for collisions in the planning world, and the first free one wins, so the arm keeps its branch from one motion to the next.</p>
-          <p class="viz-cap">All 8 solutions for one real target: a top-down <code>top_W</code> pick of a standing thin block at the centre of the build plate (gold dot = TCP), seeded from the nominal posture <code>seed_q = [0, −90, 90, −90, −90, 0]°</code>. Arms are posed in the MuJoCo twin; the reject reasons name the limit each branch breaks.</p>
-        </div>
-      </article>
-
-      <!-- 2 collision -->
-      <article class="card reveal">
-        <div class="viz viz-margins">
-          <div class="margin-row"><span>Free motion</span><i style="--w:40%"></i><b>10 mm</b></div>
-          <div class="margin-row"><span>Carrying a block</span><i style="--w:60%"></i><b>15 mm</b></div>
-          <div class="margin-row"><span>Camera bracket ↔ robot</span><i style="--w:100%"></i><b>25 mm</b></div>
-          <div class="margin-row"><span>Camera ↔ table / blocks</span><i style="--w:60%"></i><b>15 mm</b></div>
-          <div class="margin-row"><span>Self-collision</span><i style="--w:60%"></i><b>15 mm</b></div>
-          <div class="margin-row hot"><span>Fingers during contact</span><i style="--w:3%"></i><b>0.5–0.8 mm</b></div>
-        </div>
-        <div class="card-body">
-          <span class="tag">Motion · world.py</span>
-          <h4>A planning world that knows what the camera saw</h4>
-          <p><code>PlanningWorld</code> is a kinematics-only MuJoCo model of the arm, Hand-E, our measured camera bracket, the fitted (possibly tilted) table plane and every scanned block. A bounding-sphere broad phase feeds exact convex distances from <code>mj_geomDistance</code>. The held block rides on the TCP and is checked against the table, other blocks and the robot itself, with per-situation safety margins.</p>
-        </div>
-      </article>
-
-      <!-- 4 time scaling -->
-      <article class="card reveal">
-        <div class="viz viz-ts2"><canvas id="vizTS2" width="560" height="320"></canvas><button class="replay" data-replay="ts2">↻ replay</button></div>
-        <div class="card-body">
-          <span class="tag">Motion · planner.retime</span>
-          <h4>Our own time scaling</h4>
-          <p>The joint path is densified to steps of at most 0.02 rad and its corners are rounded (a 9-point moving average), but only if the rounded path is still collision-free. Every node gets a speed cap: the lowest of the joint-speed bound <code>v<sub>max</sub>/|q′|</code>, the curvature bound <code>√(0.5·a<sub>max</sub>/|κ|)</code> and, for moves near contact or with a block in hand, a TCP speed limit. A forward pass enforces the acceleration limit, a backward pass the deceleration limit, with zero speed at both ends. Contact moves are capped at 0.06 m/s and carries at 0.25 m/s, so the speed slider (which scales <code>v<sub>max</sub></code> and <code>a<sub>max</sub></code>) mainly speeds up free-space transfers. Finally, the controller's interpolation between the timed waypoints is checked for collisions again.</p>
-          <p class="viz-cap">Real output of <code>retime()</code>: an RRT-Connect path that takes the fingertips around the finished Temple, 4 cm above the table, at the default speed 0.5. Red dots mark nodes where curvature sets the cap. Here the rounded corners would have cut into the clearance, so the polyline was kept. The result is 2.04 s long.</p>
-        </div>
-      </article>
-
-      <!-- 3 RRT -->
-      <article class="card reveal wide">
-        <div class="viz viz-rrt2"><canvas id="vizRRT2" width="900" height="400"></canvas><button class="replay" data-replay="rrt2">↻ replay</button></div>
-        <div class="card-body">
-          <span class="tag">Motion · planner.py</span>
-          <h4>RRT-Connect + shortcutting + Cartesian straight lines</h4>
-          <p>If the straight joint-space line is collision-free (checked every 0.01 rad) we take it. Otherwise two trees grow from start and goal and swap roles every round: step 0.25 rad in a weighted joint metric, 70 % of the samples drawn from the start–goal box ±0.8 rad, and 2 mm of extra clearance while searching. <b>150 shortcut passes</b> then replace stretches of the path with straight joint segments, and every final segment is re-checked at 0.003 rad. Approach, lift and set-down are <b>Cartesian straight lines</b> in 4 mm steps, each step solved by the closed-form IK seeded with the previous one. A complete pick-and-place cycle is planned before the arm moves.</p>
-          <p class="viz-cap">Recorded run of our planner code in the planning world holding the finished 10-block Temple: the fingertips have to cross from one side of it to the other. Trees live in joint space; each node is drawn where forward kinematics puts the fingertips. Path lengths are weighted joint-space lengths.</p>
-        </div>
-      </article>
-
-      <!-- 5 perception -->
-      <article class="card reveal">
-        <div class="viz compare-slider" id="cmpPercep">
-          <img src="assets/img/supply-rgb.jpg" alt="Wrist RGB image of the supply area">
-          <div class="cmp-top"><img src="assets/img/detections-dbg.jpg" alt="Detected blocks with labels"></div>
-          <div class="cmp-handle"><span>⇆</span></div>
-          <span class="cmp-l">RGB</span><span class="cmp-r">detections</span>
-        </div>
-        <div class="card-body">
-          <span class="tag">Perception · perception.py</span>
-          <h4>Geometry first, colour second</h4>
-          <p>Five depth frames are median-fused and moved into the robot base frame through the hand-eye transform. A trimmed least-squares <b>table fit</b> sets the reference; points become a 1 mm <b>height map</b>, sliced into layers by the theoretical block heights (50 / 20–25 / 10 mm). Connected regions get a PCA box and a <b>Gauss-Newton fit of a known-size rectangle</b> with Huber weights. Thin vs thick is decided by size and height; colour only breaks near-ties, relative to other blocks in the same image.</p>
-          <p class="viz-cap">Drag the handle: real wrist frame from our lab session.</p>
-        </div>
-      </article>
-
-      <!-- 6 verification -->
-      <article class="card reveal">
-        <div class="viz views-viz" id="viewsViz"></div>
-        <div class="card-body">
-          <span class="tag">Verification · executor.py · perception.py</span>
-          <h4>Every release is checked, and a repair needs two agreeing views</h4>
-          <p>After every release the wrist camera's depth frame is re-projected into a <b>1 mm height map</b> of the build plate and compared with where the block should be. Within <b>5 mm and 7°</b> it is accepted from that single view; otherwise it is labelled <em>shifted</em>, <em>fallen</em>, <em>absent</em> or at the wrong height. Before the robot touches a placed block again, the wrist slides <b>±55 mm</b> along the plate (changing only the height barely changes the depth edges) and takes another view at least <b>30 mm</b> away; both must give the same verdict and agree within <b>3.5 mm and 4°</b>. A render-and-compare model can only <em>confirm</em> a block, never order a repair.</p>
-          <p class="viz-cap">Recorded on the MuJoCo twin: right after release we nudged the block 7.8 mm / 6° off, and the executor's own check measured it from two views. Height maps are its depth frames, 1 mm per pixel; dashed = target, solid = measured. Retry lines are quoted from the executor log.</p>
-        </div>
-      </article>
-
-      <!-- 8 routes -->
-      <article class="card reveal wide">
-        <div class="viz route-view" id="routeView">
-          <canvas></canvas>
-          <div class="rv-tabs"></div>
-          <div class="rv-hud"><span class="rv-dot"></span><span class="rv-l"></span><span class="rv-bar"><i></i></span></div>
-        </div>
-        <div class="card-body">
-          <span class="tag">Task · executor.py · grasps.py</span>
-          <h4>Pick routes: how a supply block gets into its final pose</h4>
-          <p class="rv-info"></p>
-          <p>A block on the table rarely rests the way the design needs it. The executor knows five routes (<code>motion.routes</code>): <b>same</b>, <b>turn</b>, <b>knock</b>, <b>regrasp</b> and <b>angled</b>, the last one carrying a standing block with a pitched wrist when every top-down pinch is blocked by its neighbours. Grasps live in the block's own frame (<code>top_W</code>, <code>top_T</code>, <code>flat</code>, <code>edge</code>, <code>side</code>, <code>turn</code>), so a place pose is just <code>T<sub>target</sub>·S·T<sub>block→tcp</sub></code> over the box's symmetries. For each step the executor ranks sources (blocks already in the build area, fewer failures, not reserved for later steps, direct before staged) and picks the most crowded candidate first to keep finger corridors open, relaxing finger clearance 6 → 3 → 1.5 mm only if needed.</p>
-          <p class="viz-cap">Recorded runs of our executor on the MuJoCo twin, each with only that route permitted (2.2× speed). The label is the executor's own step text; the camera follows the fingertips.</p>
-        </div>
-      </article>
-
-      <!-- 7 calibration -->
-      <article class="card reveal wide">
-        <div class="viz calib">
-          <img src="assets/img/calib-tag.jpg" alt="ArUco tag seen by the wrist camera during calibration">
-          <div class="calib-methods"><span>PARK</span><span>TSAI</span><span>HORAUD</span><span>DANIILIDIS</span><span class="win">→ most stable tag in base frame wins → LM + Huber</span></div>
-        </div>
-        <div class="card-body">
-          <span class="tag">Calibration · calibration.py</span>
-          <h4>One-click hand-eye, depth and fingertip calibration</h4>
-          <p>About 16 wrist views of one ArUco tag (8 wrist twists, 6 views around the tag, back to start). OpenCV's four closed-form <b>AX = XB</b> solvers run side by side; the one whose tag stays most still in the base frame seeds a <b>Levenberg-Marquardt</b> refinement of corner reprojection with Huber weights, which can also measure the tag's edge length from the robot's own motion. Depth is corrected with <code>k<sub>1</sub>z + k<sub>2</sub>z²</code>. A <b>force touch-off</b> (8 N step at 5 mm/s, confirmed at 1 mm/s) trims the fingertip height, because a thin flat grasp only works in a 0–4 mm window.</p>
-        </div>
-      </article>
-
-      <!-- 9 assembly -->
-      <article class="card reveal wide col">
-        <div class="viz build-cases" id="buildCases"></div>
-        <div class="card-body">
-          <span class="tag">Structure planning · structure.py · assembly.py · generator.check</span>
-          <h4>Is this design buildable? Answered before the robot moves</h4>
-          <p>Every design, whether drawn by hand, generated at random or described to the LLM agent, goes through the same three checks, and the first one that fails explains why in plain words. <b>Design rules</b> (structure.py) check the grid, overlaps, support and static stability: the centre of mass of each block <em>and of everything it carries</em> must lie over its support. The <b>assembly search</b> (assembly.py) is a depth-first search with memoisation over the set of placed blocks: each block must come after its supports, with nothing above its slot, and some grasp must exist whose closed fingers, <b>fully opened</b> fingers (the lab Hand-E only toggles open/closed, 50 mm) and retreat all clear what is already built. It runs on a free-floating gripper in the same MuJoCo collision model, so it needs no IK. Finally the <b>physics check</b> adds the blocks one by one in MuJoCo, first placed perfectly and then with every block misplaced by <b>2.5 mm</b> in four adversarial patterns, because the real robot never releases more precisely than that.</p>
-          <p class="viz-cap">Four real verdicts of our checker, drawn to the same scale. Messages are quoted verbatim from the code. Grey boxes are the Hand-E collision boxes at the grasp the planner chose; block motion after each release is the recorded MuJoCo physics.</p>
-        </div>
-      </article>
-
+    <div class="hl-grid">
+      <a class="hl-tile reveal" href="#card-ik"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19l5-7 4 3 5-9"/><circle cx="5" cy="19" r="1.6"/><circle cx="10" cy="12" r="1.6"/><circle cx="14" cy="15" r="1.6"/><circle cx="19" cy="6" r="1.6"/></svg><b>Closed-form IK</b><span>Every analytic UR7e solution for a grasp, filtered and ranked by distance to the current pose.</span><i class="hl-go">Details →</i></a>
+      <a class="hl-tile reveal" href="#card-rrt"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18c3-1 4-5 7-6s5 2 9-6"/><path d="M11 12l-3-5M11 12l1 6M7 16l-3 2"/></svg><b>Collision-aware RRT-Connect</b><span>Planned in a MuJoCo world built from the scan, then shortcut and joined with Cartesian lines.</span><i class="hl-go">Details →</i></a>
+      <a class="hl-tile reveal" href="#card-ts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19h18"/><path d="M4 18c3 0 3-10 8-10s5 10 8 10"/></svg><b>Our own time scaling</b><span>Joint-speed and curvature caps with forward and backward acceleration passes.</span><i class="hl-go">Details →</i></a>
+      <a class="hl-tile reveal" href="#card-perception"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 14l3-3 3 2 4-4"/></svg><b>Height-map perception</b><span>Depth to a 1 mm height map, then a known-size rectangle fit per block.</span><i class="hl-go">Details →</i></a>
+      <a class="hl-tile reveal" href="#card-verify"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="8" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 10.5L12 18l6-7.5"/></svg><b>Two-view verification</b><span>Each release is checked from the wrist camera; a repair needs two views that agree.</span><i class="hl-go">Details →</i></a>
+      <a class="hl-tile reveal" href="#card-buildable"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="13" width="6" height="7"/><rect x="14" y="13" width="6" height="7"/><rect x="4" y="8" width="16" height="4"/><rect x="9" y="3" width="6" height="4"/></svg><b>Buildability check</b><span>Design rules, an assembly order the gripper can execute, and physics with ±2.5 mm misplacement.</span><i class="hl-go">Details →</i></a>
+      <a class="hl-tile reveal" href="#card-routes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V9l4-4"/><path d="M12 20v-6l7-7"/><rect x="15" y="3" width="6" height="4" transform="rotate(45 18 5)"/></svg><b>Five pick routes</b><span>Same, turn, knock, regrasp and angled: how a supply block reaches its final pose.</span><i class="hl-go">Details →</i></a>
+      <a class="hl-tile reveal" href="#card-calibration"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="1"/><rect x="8" y="8" width="3" height="3"/><rect x="13" y="13" width="3" height="3"/><path d="M13 8h3M8 16h3"/></svg><b>One-click calibration</b><span>Hand-eye, depth scale and a force touch-off for the fingertip height.</span><i class="hl-go">Details →</i></a>
     </div>
   </div>
 </section>
@@ -280,6 +151,7 @@
     <div class="section-head reveal">
       <span class="kicker">03 · Introduction</span>
       <h2>Goal, challenge, and why it matters</h2>
+      <p>Build any structure a person draws, with blocks scattered at random on the table and a gripper that only opens and closes.</p>
     </div>
     <div class="intro-grid">
       <div class="intro-text reveal">
@@ -357,6 +229,7 @@
     <div class="section-head reveal">
       <span class="kicker">05 · Design</span>
       <h2>Criteria, choices and trade-offs</h2>
+      <p>What the system had to achieve, and the choices we made to get there.</p>
     </div>
 
     <div class="criteria reveal">
@@ -384,6 +257,7 @@
     <div class="section-head reveal">
       <span class="kicker">06 · Implementation</span>
       <h2>Hardware and software</h2>
+      <p>A UR7e, a Hand-E gripper and a wrist RGB-D camera, driven by planning, perception and calibration code we wrote for blocks this small.</p>
     </div>
 
     <div class="hw-grid">
@@ -397,6 +271,144 @@
         <div class="hw"><b>Thick blocks</b><span>50 × 25 × 20 mm, dark grey</span></div>
         <div class="hw"><b>Blue mat + ArUco tags</b><span>contrast for perception; one tag for calibration, optional ID 23 corner marker for the build plate</span></div>
       </div>
+    </div>
+
+    <h3 class="sub reveal">Software stack</h3>
+    <p class="sub-lead reveal">Seven layers of our own code on top of a thin ROS 2 bridge to the UR driver and the camera.</p>
+    <!-- layered stack -->
+    <div class="layers reveal" id="layers">
+      <div class="layer" data-k="ui"><span class="ln">L7</span><div><b>Web UI</b><em>FastAPI + three.js · design, simulate, real-robot console</em></div><span class="file">server.py · web/</span></div>
+      <div class="layer" data-k="asm"><span class="ln">L6</span><div><b>Structure planning</b><em>design rules · DFS assembly order · staged physics with ±2.5 mm misplacement</em></div><span class="file">structure.py · assembly.py</span></div>
+      <div class="layer" data-k="task"><span class="ln">L5</span><div><b>Task planning</b><em>stock choice · 5 pick routes · rescans · partial builds</em></div><span class="file">executor.py</span></div>
+      <div class="layer" data-k="motion"><span class="ln">L4</span><div><b>Motion planning</b><em>grasp families · analytic IK · MuJoCo collision world · RRT-Connect · Cartesian lines · time scaling</em></div><span class="file">grasps · kinematics · world · planner</span></div>
+      <div class="layer" data-k="percep"><span class="ln">L3</span><div><b>Perception &amp; verification</b><em>height-map block detector · multi-view placement check · render-and-compare</em></div><span class="file">perception.py · placement_model.py</span></div>
+      <div class="layer" data-k="calib"><span class="ln">L2</span><div><b>Calibration</b><em>hand-eye AX = XB + LM refinement · depth scale · force touch-off</em></div><span class="file">calibration.py</span></div>
+      <div class="layer" data-k="backend"><span class="ln">L1</span><div><b>Backends</b><em>MuJoCo twin ⇄ real UR7e through one interface</em></div><span class="file">backends/sim.py · backends/ros.py</span></div>
+      <div class="layer ros" data-k="ros"><span class="ln">ROS 2</span><div><b>Thin bridge only</b><em>joint states · RealSense RGB-D · wrist wrench · one <code>FollowJointTrajectory</code> action</em></div><span class="file">bridge/ros2_bridge.py</span></div>
+      <div class="layers-note">Everything above the dashed line is our code. The main program does not import ROS at all.</div>
+    </div>
+
+    <h3 class="sub reveal">The pieces in detail</h3>
+    <p class="sub-lead reveal">Every figure below is produced by the repository's own code: recorded runs on the MuJoCo twin, real planner output, real check verdicts.</p>
+    <div class="cards">
+
+      <!-- 1 IK -->
+      <article id="card-ik" class="card reveal wide col">
+        <div class="viz ik-grid" id="ikGrid"></div>
+        <div class="card-body">
+          <span class="tag">Motion · kinematics.py · world.py</span>
+          <h4>Closed-form IK: every branch, then the one closest to where the arm already is</h4>
+          <p>We solve the UR7e's DH chain analytically (<code>UR.ik_flange</code>): two shoulder angles × two wrist-2 angles × two elbow angles give up to <b>8 exact solutions</b>, and each is kept only if forward kinematics reproduces the pose to 10<sup>-6</sup>. Every joint is then moved to the 2π-equivalent nearest the seed, and solutions outside the planner's joint window around the nominal posture (<code>robot.joint_window</code>) or with the elbow folded past <b>155°</b> (<code>robot.elbow_max_deg</code>) are dropped. The rest are sorted by <code>max|q−seed| + 0.2·Σ|q−seed|</code> and checked for collisions in the planning world, and the first free one wins, so the arm keeps its branch from one motion to the next.</p>
+          <p class="viz-cap">All 8 solutions for one real target: a top-down <code>top_W</code> pick of a standing thin block at the centre of the build plate (gold dot = TCP), seeded from the nominal posture <code>seed_q = [0, −90, 90, −90, −90, 0]°</code>. Arms are posed in the MuJoCo twin; the reject reasons name the limit each branch breaks.</p>
+        </div>
+      </article>
+
+      <!-- 2 collision -->
+      <article id="card-collision" class="card reveal">
+        <div class="viz viz-margins">
+          <div class="margin-row"><span>Free motion</span><i style="--w:40%"></i><b>10 mm</b></div>
+          <div class="margin-row"><span>Carrying a block</span><i style="--w:60%"></i><b>15 mm</b></div>
+          <div class="margin-row"><span>Camera bracket ↔ robot</span><i style="--w:100%"></i><b>25 mm</b></div>
+          <div class="margin-row"><span>Camera ↔ table / blocks</span><i style="--w:60%"></i><b>15 mm</b></div>
+          <div class="margin-row"><span>Self-collision</span><i style="--w:60%"></i><b>15 mm</b></div>
+          <div class="margin-row hot"><span>Fingers during contact</span><i style="--w:3%"></i><b>0.5–0.8 mm</b></div>
+        </div>
+        <div class="card-body">
+          <span class="tag">Motion · world.py</span>
+          <h4>A planning world that knows what the camera saw</h4>
+          <p><code>PlanningWorld</code> is a kinematics-only MuJoCo model of the arm, Hand-E, our measured camera bracket, the fitted (possibly tilted) table plane and every scanned block. A bounding-sphere broad phase feeds exact convex distances from <code>mj_geomDistance</code>. The held block rides on the TCP and is checked against the table, other blocks and the robot itself, with per-situation safety margins.</p>
+        </div>
+      </article>
+
+      <!-- 4 time scaling -->
+      <article id="card-ts" class="card reveal">
+        <div class="viz viz-ts2"><canvas id="vizTS2" width="560" height="320"></canvas><button class="replay" data-replay="ts2">↻ replay</button></div>
+        <div class="card-body">
+          <span class="tag">Motion · planner.retime</span>
+          <h4>Our own time scaling</h4>
+          <p>The joint path is densified to steps of at most 0.02 rad and its corners are rounded (a 9-point moving average), but only if the rounded path is still collision-free. Every node gets a speed cap: the lowest of the joint-speed bound <code>v<sub>max</sub>/|q′|</code>, the curvature bound <code>√(0.5·a<sub>max</sub>/|κ|)</code> and, for moves near contact or with a block in hand, a TCP speed limit. A forward pass enforces the acceleration limit, a backward pass the deceleration limit, with zero speed at both ends. Contact moves are capped at 0.06 m/s and carries at 0.25 m/s, so the speed slider (which scales <code>v<sub>max</sub></code> and <code>a<sub>max</sub></code>) mainly speeds up free-space transfers. Finally, the controller's interpolation between the timed waypoints is checked for collisions again.</p>
+          <p class="viz-cap">Real output of <code>retime()</code>: an RRT-Connect path that takes the fingertips around the finished Temple, 4 cm above the table, at the default speed 0.5. Red dots mark nodes where curvature sets the cap. Here the rounded corners would have cut into the clearance, so the polyline was kept. The result is 2.04 s long.</p>
+        </div>
+      </article>
+
+      <!-- 3 RRT -->
+      <article id="card-rrt" class="card reveal wide">
+        <div class="viz viz-rrt2"><canvas id="vizRRT2" width="900" height="400"></canvas><button class="replay" data-replay="rrt2">↻ replay</button></div>
+        <div class="card-body">
+          <span class="tag">Motion · planner.py</span>
+          <h4>RRT-Connect + shortcutting + Cartesian straight lines</h4>
+          <p>If the straight joint-space line is collision-free (checked every 0.01 rad) we take it. Otherwise two trees grow from start and goal and swap roles every round: step 0.25 rad in a weighted joint metric, 70 % of the samples drawn from the start–goal box ±0.8 rad, and 2 mm of extra clearance while searching. <b>150 shortcut passes</b> then replace stretches of the path with straight joint segments, and every final segment is re-checked at 0.003 rad. Approach, lift and set-down are <b>Cartesian straight lines</b> in 4 mm steps, each step solved by the closed-form IK seeded with the previous one. A complete pick-and-place cycle is planned before the arm moves.</p>
+          <p class="viz-cap">Recorded run of our planner code in the planning world holding the finished 10-block Temple: the fingertips have to cross from one side of it to the other. Trees live in joint space; each node is drawn where forward kinematics puts the fingertips. Path lengths are weighted joint-space lengths.</p>
+        </div>
+      </article>
+
+      <!-- 5 perception -->
+      <article id="card-perception" class="card reveal">
+        <div class="viz compare-slider" id="cmpPercep">
+          <img src="assets/img/supply-rgb.jpg" alt="Wrist RGB image of the supply area">
+          <div class="cmp-top"><img src="assets/img/detections-dbg.jpg" alt="Detected blocks with labels"></div>
+          <div class="cmp-handle"><span>⇆</span></div>
+          <span class="cmp-l">RGB</span><span class="cmp-r">detections</span>
+        </div>
+        <div class="card-body">
+          <span class="tag">Perception · perception.py</span>
+          <h4>Geometry first, colour second</h4>
+          <p>Five depth frames are median-fused and moved into the robot base frame through the hand-eye transform. A trimmed least-squares <b>table fit</b> sets the reference; points become a 1 mm <b>height map</b>, sliced into layers by the theoretical block heights (50 / 20–25 / 10 mm). Connected regions get a PCA box and a <b>Gauss-Newton fit of a known-size rectangle</b> with Huber weights. Thin vs thick is decided by size and height; colour only breaks near-ties, relative to other blocks in the same image.</p>
+          <p class="viz-cap">Drag the handle: real wrist frame from our lab session.</p>
+        </div>
+      </article>
+
+      <!-- 6 verification -->
+      <article id="card-verify" class="card reveal">
+        <div class="viz views-viz" id="viewsViz"></div>
+        <div class="card-body">
+          <span class="tag">Verification · executor.py · perception.py</span>
+          <h4>Every release is checked, and a repair needs two agreeing views</h4>
+          <p>After every release the wrist camera's depth frame is re-projected into a <b>1 mm height map</b> of the build plate and compared with where the block should be. Within <b>5 mm and 7°</b> it is accepted from that single view; otherwise it is labelled <em>shifted</em>, <em>fallen</em>, <em>absent</em> or at the wrong height. Before the robot touches a placed block again, the wrist slides <b>±55 mm</b> along the plate (changing only the height barely changes the depth edges) and takes another view at least <b>30 mm</b> away; both must give the same verdict and agree within <b>3.5 mm and 4°</b>. A render-and-compare model can only <em>confirm</em> a block, never order a repair.</p>
+          <p class="viz-cap">Recorded on the MuJoCo twin: right after release we nudged the block 7.8 mm / 6° off, and the executor's own check measured it from two views. Height maps are its depth frames, 1 mm per pixel; dashed = target, solid = measured. Retry lines are quoted from the executor log.</p>
+        </div>
+      </article>
+
+      <!-- 8 routes -->
+      <article id="card-routes" class="card reveal wide">
+        <div class="viz route-view" id="routeView">
+          <canvas></canvas>
+          <div class="rv-tabs"></div>
+          <div class="rv-hud"><span class="rv-dot"></span><span class="rv-l"></span><span class="rv-bar"><i></i></span></div>
+        </div>
+        <div class="card-body">
+          <span class="tag">Task · executor.py · grasps.py</span>
+          <h4>Pick routes: how a supply block gets into its final pose</h4>
+          <p class="rv-info"></p>
+          <p>A block on the table rarely rests the way the design needs it. The executor knows five routes (<code>motion.routes</code>): <b>same</b>, <b>turn</b>, <b>knock</b>, <b>regrasp</b> and <b>angled</b>, the last one carrying a standing block with a pitched wrist when every top-down pinch is blocked by its neighbours. Grasps live in the block's own frame (<code>top_W</code>, <code>top_T</code>, <code>flat</code>, <code>edge</code>, <code>side</code>, <code>turn</code>), so a place pose is just <code>T<sub>target</sub>·S·T<sub>block→tcp</sub></code> over the box's symmetries. For each step the executor ranks sources (blocks already in the build area, fewer failures, not reserved for later steps, direct before staged) and picks the most crowded candidate first to keep finger corridors open, relaxing finger clearance 6 → 3 → 1.5 mm only if needed.</p>
+          <p class="viz-cap">Recorded runs of our executor on the MuJoCo twin, each with only that route permitted (2.2× speed). The label is the executor's own step text; the camera follows the fingertips.</p>
+        </div>
+      </article>
+
+      <!-- 7 calibration -->
+      <article id="card-calibration" class="card reveal wide">
+        <div class="viz calib">
+          <img src="assets/img/calib-tag.jpg" alt="ArUco tag seen by the wrist camera during calibration">
+          <div class="calib-methods"><span>PARK</span><span>TSAI</span><span>HORAUD</span><span>DANIILIDIS</span><span class="win">→ most stable tag in base frame wins → LM + Huber</span></div>
+        </div>
+        <div class="card-body">
+          <span class="tag">Calibration · calibration.py</span>
+          <h4>One-click hand-eye, depth and fingertip calibration</h4>
+          <p>About 16 wrist views of one ArUco tag (8 wrist twists, 6 views around the tag, back to start). OpenCV's four closed-form <b>AX = XB</b> solvers run side by side; the one whose tag stays most still in the base frame seeds a <b>Levenberg-Marquardt</b> refinement of corner reprojection with Huber weights, which can also measure the tag's edge length from the robot's own motion. Depth is corrected with <code>k<sub>1</sub>z + k<sub>2</sub>z²</code>. A <b>force touch-off</b> (8 N step at 5 mm/s, confirmed at 1 mm/s) trims the fingertip height, because a thin flat grasp only works in a 0–4 mm window.</p>
+        </div>
+      </article>
+
+      <!-- 9 assembly -->
+      <article id="card-buildable" class="card reveal wide col">
+        <div class="viz build-cases" id="buildCases"></div>
+        <div class="card-body">
+          <span class="tag">Structure planning · structure.py · assembly.py · generator.check</span>
+          <h4>Is this design buildable? Answered before the robot moves</h4>
+          <p>Every design, whether drawn by hand, generated at random or described to the LLM agent, goes through the same three checks, and the first one that fails explains why in plain words. <b>Design rules</b> (structure.py) check the grid, overlaps, support and static stability: the centre of mass of each block <em>and of everything it carries</em> must lie over its support. The <b>assembly search</b> (assembly.py) is a depth-first search with memoisation over the set of placed blocks: each block must come after its supports, with nothing above its slot, and some grasp must exist whose closed fingers, <b>fully opened</b> fingers (the lab Hand-E only toggles open/closed, 50 mm) and retreat all clear what is already built. It runs on a free-floating gripper in the same MuJoCo collision model, so it needs no IK. Finally the <b>physics check</b> adds the blocks one by one in MuJoCo, first placed perfectly and then with every block misplaced by <b>2.5 mm</b> in four adversarial patterns, because the real robot never releases more precisely than that.</p>
+          <p class="viz-cap">Four real verdicts of our checker, drawn to the same scale. Messages are quoted verbatim from the code. Grey boxes are the Hand-E collision boxes at the grasp the planner chose; block motion after each release is the recorded MuJoCo physics.</p>
+        </div>
+      </article>
+
     </div>
 
     <h3 class="sub reveal">Software map</h3>
@@ -437,6 +449,7 @@ ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true
     <div class="section-head reveal">
       <span class="kicker">07 · Results</span>
       <h2>What it does today</h2>
+      <p>Measured in the MuJoCo twin and on the real robot in the lab.</p>
     </div>
     <div class="results-grid">
       <div class="res reveal"><b class="big" data-count="8" data-suffix="/8">0</b><h4>perturbed simulation scenes built</h4><p>The 6-block <em>Capped double bridge</em> in the twin, with stock laid out in rows or standing up and knocked down. About 76 s of motion with stock in matching poses, about 101 s when three flat blocks must first be knocked over.</p></div>
@@ -461,6 +474,7 @@ ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true
     <div class="section-head reveal">
       <span class="kicker">08 · Conclusion</span>
       <h2>What was hard, what is still rough, what comes next</h2>
+      <p>The difficulties we met, the limits that remain, and where we would take it next.</p>
     </div>
     <div class="concl-grid">
       <div class="concl reveal">
@@ -501,8 +515,9 @@ ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true
 <section class="section" id="faq">
   <div class="wrap">
     <div class="section-head reveal">
-      <span class="kicker">Appendix · Q&amp;A</span>
+      <span class="kicker">09 · Q&amp;A</span>
       <h2>Questions &amp; answers</h2>
+      <p>Short answers to the questions people ask most about the system.</p>
     </div>
     <div class="faq">
       <details class="reveal"><summary>What does ROS 2 do in your system?</summary><p>It is the I/O layer. IK is solved in closed form (<code>kinematics.py</code>), collisions are checked in our own MuJoCo planning world (<code>world.py</code>), paths come from our RRT-Connect and Cartesian line planners, and timing from our own time scaling (<code>planner.py</code>). ROS 2 only carries joint states, camera images, the wrist wrench, and the final trajectory to the UR's <code>FollowJointTrajectory</code> controller.</p></details>
@@ -518,7 +533,7 @@ ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true
 <section class="section" id="team">
   <div class="wrap">
     <div class="section-head reveal">
-      <span class="kicker">09 · Team</span>
+      <span class="kicker">10 · Team</span>
       <h2>Team 24</h2>
       <p>UC Berkeley · EECS C106A / 206A · Fall 2026</p>
     </div>
@@ -536,8 +551,9 @@ ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true
 <section class="section resources" id="resources">
   <div class="wrap">
     <div class="section-head reveal">
-      <span class="kicker">10 · Additional materials</span>
+      <span class="kicker">11 · Additional materials</span>
       <h2>Code, figures and data</h2>
+      <p>Source code, figures, the demo video and the configuration we ran.</p>
     </div>
     <div class="res-links reveal">
       <a href="https://github.com/Peihao2021/eecs206a-final-project" target="_blank" rel="noopener"><b>GitHub repository</b><span>all source, config, launch commands and tests</span></a>
@@ -557,6 +573,7 @@ ros2 launch realsense2_camera rs_launch.py align_depth.enable:=true
 <div class="lightbox" id="lightbox"><img alt=""><button aria-label="Close">×</button></div>
 
 <script src="js/main.js"></script>
+<script type="module" src="js/theme.js"></script>
 <script type="module" src="js/hero.js"></script>
 <script type="module" src="js/build.js"></script>
 <script type="module" src="js/routes.js"></script>

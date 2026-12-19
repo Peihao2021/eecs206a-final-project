@@ -1,4 +1,5 @@
 import * as THREE from './vendor/three.module.min.js';
+import { isLight } from './theme.js';
 
 /*
  * "Is this design buildable?" card.
@@ -18,6 +19,8 @@ const VIEW_H = 200;                      // mm visible vertically in every panel
 const DESC = 0.8, OPEN = 0.22, RET = 0.55, HOLD = 3.2, PHYS_HZ = 50, LIFT = 70;
 const COLORS = { thin: [0.525, 0.353, 0.227], thick: [0.40, 0.41, 0.44] };
 const RED = new THREE.Color(0xff4d4d);
+let gripEdge = null;   // shared edge material of the translucent Hand-E body
+addEventListener('themechange', () => { if (gripEdge) gripEdge.color.set(isLight() ? 0x56627a : 0xaab6d0); });
 
 function srgb(rgb) { return new THREE.Color().setRGB(rgb[0], rgb[1], rgb[2], THREE.SRGBColorSpace); }
 function setPose(o, p) { o.position.set(p[0], p[1], p[2]); o.quaternion.set(p[4], p[5], p[6], p[3]); }
@@ -134,7 +137,7 @@ function makePanel(c, D) {
   const gboxes = c.grip[0].closed.map(b => {
     const m = new THREE.Mesh(new THREE.BoxGeometry(...b.size), b.finger ? gripMats.finger.clone() : gripMats.body);
     m.castShadow = !!b.finger; gripper.add(m);
-    if (!b.finger) m.add(new THREE.LineSegments(new THREE.EdgesGeometry(m.geometry), new THREE.LineBasicMaterial({ color: 0xaab6d0, transparent: true, opacity: 0.35 })));
+    if (!b.finger) m.add(new THREE.LineSegments(new THREE.EdgesGeometry(m.geometry), gripEdge = gripEdge || new THREE.LineBasicMaterial({ color: isLight() ? 0x56627a : 0xaab6d0, transparent: true, opacity: 0.35 })));
     return m;
   });
 

@@ -8,8 +8,16 @@
 const cv = document.getElementById('vizTS2');
 if (cv) fetch('assets/timescale.json').then(r => r.json()).then(init).catch(() => {});
 
-const GOLD = '#fdb515', BLUE = '#4c8dff', CYAN = '#3ad1d8', RED = '#ff6b6b', MUTED = '#6b7895';
-const JC = ['#fdb515', '#4c8dff', '#3ad1d8', '#ff6b6b', '#3ddc84', '#9b7bff'];
+import { palette, onTheme } from './theme.js';
+let GOLD, BLUE, CYAN, RED, MUTED, JC, GRID, CAP, CURSOR, FILL;
+function colours(P = palette()) {
+  ({ gold: GOLD, blue: BLUE, cyan: CYAN, red: RED, muted: MUTED, grid: GRID } = P);
+  JC = [P.gold, P.blue, P.cyan, P.red, P.green, P.purple];
+  CAP = P.light ? 'rgba(30,40,70,.55)' : 'rgba(200,210,235,.55)';
+  CURSOR = P.light ? 'rgba(30,40,70,.5)' : 'rgba(255,255,255,.5)';
+  FILL = P.light ? 'rgba(242,169,0,.16)' : 'rgba(253,181,21,.13)';
+}
+colours();
 const YMAX = 1.0;
 
 function init(D) {
@@ -37,7 +45,7 @@ function init(D) {
     const X = s => L + (Rr - L) * s / sMax, Y = v => mid - (mid - top) * Math.min(v, YMAX * 1.04) / YMAX;
     ctx.font = '11px JetBrains Mono, monospace'; ctx.textBaseline = 'middle';
     // axes
-    ctx.strokeStyle = 'rgba(255,255,255,.12)'; ctx.lineWidth = 1;
+    ctx.strokeStyle = GRID; ctx.lineWidth = 1;
     for (const v of [0, 0.25, 0.5, 0.75, 1]) {
       ctx.beginPath(); ctx.moveTo(L, Y(v)); ctx.lineTo(Rr, Y(v)); ctx.stroke();
       ctx.fillStyle = MUTED; ctx.textAlign = 'right'; ctx.fillText(v.toFixed(2), L - 6, Y(v));
@@ -59,7 +67,7 @@ function init(D) {
     };
     // 1: speed cap
     const k1 = Math.min(n - 1, Math.floor(n * Math.min(1, t / P1)));
-    line(capC, k1, 'rgba(200,210,235,.55)', 1.2, [4, 3]);
+    line(capC, k1, CAP, 1.2, [4, 3]);
     for (let i = 0; i <= k1; i++) if (D.binding[i] === 'curv') {
       ctx.fillStyle = RED; ctx.beginPath(); ctx.arc(X(S[i]), Y(capC[i]), 2.6, 0, 7); ctx.fill();
     }
@@ -81,14 +89,14 @@ function init(D) {
     if (t > P3) {
       const a = Math.min(1, (t - P3) / (P4 - P3));
       ctx.globalAlpha = a;
-      ctx.fillStyle = 'rgba(253,181,21,.13)'; ctx.beginPath(); ctx.moveTo(X(0), Y(0));
+      ctx.fillStyle = FILL; ctx.beginPath(); ctx.moveTo(X(0), Y(0));
       for (let i = 0; i < n; i++) ctx.lineTo(X(S[i]), Y(D.v[i]));
       ctx.lineTo(X(sMax), Y(0)); ctx.fill();
       line(D.v, undefined, GOLD, 2.6);
       ctx.globalAlpha = 1;
     }
     // legend
-    const lg = [['cap', 'rgba(200,210,235,.7)'], ['curvature-bound', RED], ['forward', BLUE], ['backward', CYAN], ['final', GOLD]];
+    const lg = [['cap', CAP], ['curvature-bound', RED], ['forward', BLUE], ['backward', CYAN], ['final', GOLD]];
     ctx.textAlign = 'left'; let lx = L, ly = 27;
     lg.forEach(([name, c]) => {
       const w = ctx.measureText(name).width + 24;
@@ -113,7 +121,7 @@ function init(D) {
       ctx.stroke();
     }
     ctx.globalAlpha = 1;
-    if (t > P4 && jt < D.duration) { ctx.strokeStyle = 'rgba(255,255,255,.5)'; ctx.beginPath(); ctx.moveTo(TX(jt), jtop); ctx.lineTo(TX(jt), bot); ctx.stroke(); }
+    if (t > P4 && jt < D.duration) { ctx.strokeStyle = CURSOR; ctx.beginPath(); ctx.moveTo(TX(jt), jtop); ctx.lineTo(TX(jt), bot); ctx.stroke(); }
     ctx.textAlign = 'right'; ctx.fillStyle = MUTED; ctx.fillText('t [s]', Rr, bot + 11);
   };
   fit();
@@ -122,11 +130,14 @@ function init(D) {
     if (!run) return;
     if (t0 === null) t0 = now;
     const t = (now - t0) / 1000;
-    draw(Math.min(t, END));
+    last = Math.min(t, END); draw(last);
     if (t < END) requestAnimationFrame(frame); else run = false;
   }
   function start() { if (run) return; run = true; t0 = null; requestAnimationFrame(frame); }
-  const FIX = new URLSearchParams(location.search).get('tst');
+  let last = 0;
+  onTheme(P => { colours(P); draw(FIXT != null ? +FIXT : last); });
+  const FIXT = new URLSearchParams(location.search).get('tst');
+  const FIX = FIXT;
   if (FIX) { draw(+FIX); new IntersectionObserver(() => fit()).observe(cv); return; }
   new IntersectionObserver(es => es.forEach(e => { fit(); if (e.isIntersecting && t0 === null) start(); }), { threshold: 0.3 }).observe(cv);
   const rb = document.querySelector('[data-replay="ts2"]');
