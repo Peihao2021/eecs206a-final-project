@@ -73,3 +73,5 @@ html[data-theme="light"] .tm-avatar{box-shadow:inset 0 0 0 1px rgba(255,255,255,
   .tm-matrix th,.tm-matrix td{padding:12px 8px;font-size:.9rem}
   .tm-thanks{padding:22px}
 }
+
+.tm-avatar.has-img{overflow:hidden;padding:0;background:var(--panel)}.tm-avatar.has-img img{width:100%;height:100%;object-fit:cover;display:block}
