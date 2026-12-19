@@ -43,7 +43,7 @@
 <section class="page-head">
   <div class="wrap">
     <span class="kicker">How it works</span>
-    <h1>From a drawing to a verified structure</h1>
+    <h1>System pipeline</h1>
     <p>Six stages, in the order the robot runs them. Each one shows output from our own code: recorded runs on the MuJoCo twin, real planner output and real check verdicts.</p>
   </div>
 </section>
@@ -60,16 +60,16 @@
 
 <div class="wrap how-layout">
   <nav class="stage-nav" id="stageNav" aria-label="Stages">
-      <a href="#stage-design" data-stage="stage-design"><b>1</b><span>Design & check</span></a>
-      <a href="#stage-calibrate" data-stage="stage-calibrate"><b>2</b><span>Calibrate</span></a>
-      <a href="#stage-see" data-stage="stage-see"><b>3</b><span>See the blocks</span></a>
-      <a href="#stage-plan" data-stage="stage-plan"><b>4</b><span>Plan the motion</span></a>
-      <a href="#stage-pick" data-stage="stage-pick"><b>5</b><span>Get it into pose</span></a>
-      <a href="#stage-check" data-stage="stage-check"><b>6</b><span>Check & repair</span></a>
+      <a href="#stage-design" data-stage="stage-design"><b>1</b><span>Design validation</span></a>
+      <a href="#stage-calibrate" data-stage="stage-calibrate"><b>2</b><span>Calibration</span></a>
+      <a href="#stage-see" data-stage="stage-see"><b>3</b><span>Block detection</span></a>
+      <a href="#stage-plan" data-stage="stage-plan"><b>4</b><span>Motion planning</span></a>
+      <a href="#stage-pick" data-stage="stage-pick"><b>5</b><span>Pick routes</span></a>
+      <a href="#stage-check" data-stage="stage-check"><b>6</b><span>Verification</span></a>
   </nav>
   <div class="stages">
     <section class="stage" id="stage-design">
-      <header class="st-head"><span class="st-n">1</span><div><span class="st-kicker">Stage 1 of 6</span><h2>Design it, then prove it can be built</h2></div></header>
+      <header class="st-head"><span class="st-n">1</span><div><span class="st-kicker">Stage 1 of 6</span><h2>Design validation</h2></div></header>
       
       <div class="st-card" id="card-buildable">
         
@@ -87,7 +87,7 @@
       <p class="st-next"><span>↓</span>An accepted design comes with a build order and a grasp for every block. Before the robot can follow it, it has to know exactly where its camera and fingertips are.</p>
     </section>
     <section class="stage" id="stage-calibrate">
-      <header class="st-head"><span class="st-n">2</span><div><span class="st-kicker">Stage 2 of 6</span><h2>Calibrate the camera and the fingertips</h2></div></header>
+      <header class="st-head"><span class="st-n">2</span><div><span class="st-kicker">Stage 2 of 6</span><h2>Calibration</h2></div></header>
       
       <div class="st-card" id="card-calibration">
         
@@ -108,7 +108,7 @@
       <p class="st-next"><span>↓</span>With the camera in the robot's frame, a depth image becomes measurements in millimetres.</p>
     </section>
     <section class="stage" id="stage-see">
-      <header class="st-head"><span class="st-n">3</span><div><span class="st-kicker">Stage 3 of 6</span><h2>Find every block on the table</h2></div></header>
+      <header class="st-head"><span class="st-n">3</span><div><span class="st-kicker">Stage 3 of 6</span><h2>Block detection</h2></div></header>
       
       <div class="st-card" id="card-perception">
         
@@ -131,10 +131,10 @@
       <p class="st-next"><span>↓</span>Now the robot knows where each block is and which block the next step needs. Next it has to plan how to move.</p>
     </section>
     <section class="stage" id="stage-plan">
-      <header class="st-head"><span class="st-n">4</span><div><span class="st-kicker">Stage 4 of 6</span><h2>Plan the whole motion before moving</h2></div></header>
+      <header class="st-head"><span class="st-n">4</span><div><span class="st-kicker">Stage 4 of 6</span><h2>Motion planning</h2></div></header>
       <p class="st-intro">Each pick-and-place is planned end to end before the arm moves, in four steps: where the joints must be (4a), what the arm must not touch (4b), a path between poses (4c), and how fast to follow it (4d). ROS 2 only carries the finished trajectory to the UR controller.</p>
       <div class="st-card" id="card-ik">
-        <h3 class="st-sub">4a · Joint angles for a gripper pose</h3>
+        <h3 class="st-sub">4a · Inverse kinematics</h3>
         <div class="st-text">
           <p class="st-problem"><span>The problem</span>A gripper pose has up to eight joint solutions, and picking the wrong one makes the arm swing through the workspace.</p>
           <p class="st-do"><span>What we do</span>We solve the UR7e's kinematics in <b>closed form</b>, check every solution with forward kinematics, drop branches outside the joint window or with the elbow folded past <b>155°</b>, and keep the one closest to where the arm already is.</p>
@@ -147,7 +147,7 @@
         <details class="math" open><summary>The math <span class="m-src">kinematics.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\mathbf p_{05} = T_{06}\,[0,\,0,\,-d_6,\,1]^\top,\quad r = \|\mathbf p_{05,xy}\|, \\[2pt] \theta_1 = \operatorname{atan2}(p_{05,y},\,p_{05,x}) \pm \arccos\frac{d_4}{r} + \frac{\pi}{2}\end{gathered}\]</div><p class="m-gloss">The wrist centre fixes the base joint: two branches.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\theta_5 = \pm\arccos\frac{x_{06}\sin\theta_1 - y_{06}\cos\theta_1 - d_4}{d_6}, \\[2pt] \theta_3 = \pm\arccos\frac{\|\mathbf p_{13}\|^2 - a_2^2 - a_3^2}{2\,a_2a_3}\end{gathered}\]</div><p class="m-gloss">Wrist and elbow each add a ± choice, so 2 × 2 × 2 = up to 8 exact solutions; each must satisfy FK(q) = T to 10⁻⁶.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}c(\mathbf q) = \max_j\,|\Delta q_j| + 0.2\sum_j |\Delta q_j|, \\[2pt] \Delta\mathbf q = \mathbf q - \mathbf q_{\text{seed}}\end{gathered}\]</div><p class="m-gloss">Solutions inside the joint window (elbow ≤ 155°) are ranked by this cost; the first collision-free one is used.</p></div></details>
       </div>
       <div class="st-card" id="card-collision">
-        <h3 class="st-sub">4b · A world model to check against</h3>
+        <h3 class="st-sub">4b · Collision checking</h3>
         <div class="st-text">
           <p class="st-problem"><span>The problem</span>The arm, the camera bracket and the block in the hand all have to stay clear of the table and of what is already built.</p>
           <p class="st-do"><span>What we do</span>A MuJoCo model of the arm, gripper, measured camera bracket, fitted table plane and every scanned block, with exact convex distances and a margin for each situation.</p>
@@ -167,7 +167,7 @@
         <details class="math" open><summary>The math <span class="m-src">world.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\text{skip pair }(a,b)\ \text{ if }\ \|\mathbf o_a - \mathbf o_b\| - \rho_a - \rho_b > d_{\max}\end{gathered}\]</div><p class="m-gloss">Broad phase: bounding spheres (centre o, radius ρ) rule out far-apart geometry pairs.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\operatorname{free}(\mathbf q) \iff \min_{(a,b)}\ d_{ab}(\mathbf q) \ge c_{ab}\end{gathered}\]</div><p class="m-gloss">Narrow phase: exact convex distance d from mj_geomDistance, against the margin c of that pair (table above).</p></div></details>
       </div>
       <div class="st-card" id="card-rrt">
-        <h3 class="st-sub">4c · A collision-free path</h3>
+        <h3 class="st-sub">4c · Path planning</h3>
         <div class="st-text">
           <p class="st-problem"><span>The problem</span>A straight move in joint space often cuts through the structure being built.</p>
           <p class="st-do"><span>What we do</span>If the straight line is free we take it; otherwise <b>RRT-Connect</b> grows two trees until they meet and <b>150 shortcut passes</b> smooth the result. Approach, lift and set-down are Cartesian straight lines in 4 mm steps.</p>
@@ -180,7 +180,7 @@
         <details class="math" open><summary>The math <span class="m-src">planner.py</span></summary><div class="m-row"><div class="m-eq">\[\begin{gathered}\|\Delta\mathbf q\|_W = \|W\Delta\mathbf q\|, \\[2pt] W = \operatorname{diag}(1,\,1,\,1,\,0.6,\,0.6,\,0.35)\end{gathered}\]</div><p class="m-gloss">Joint-space distance: the wrist joints move less of the arm, so they count less.</p></div><div class="m-row"><div class="m-eq">\[\begin{gathered}\mathbf q_{\text{new}} = \mathbf q_{\text{near}} + \Delta\mathbf q\cdot\min\!\Big(1,\ \frac{0.25}{\|\Delta\mathbf q\|_W}\Big), \\[2pt] \mathbf q_{\text{rand}} \sim \begin{cases}\mathcal U\big[\mathbf q_{\text{lo}}-0.8,\ \mathbf q_{\text{hi}}+0.8\big] & 70\%\\ \mathcal U[\text{joint limits}] & 30\%\end{cases}\end{gathered}\]</div><p class="m-gloss">Each tree extends 0.25 rad towards a sample, mostly drawn from the box spanned by start and goal (q_lo, q_hi) widened by 0.8 rad.</p></div></details>
       </div>
       <div class="st-card" id="card-ts">
-        <h3 class="st-sub">4d · Timing along the path</h3>
+        <h3 class="st-sub">4d · Time scaling</h3>
         <div class="st-text">
           <p class="st-problem"><span>The problem</span>A path is only geometry; the robot needs speeds that respect joint limits and stay gentle near contact.</p>
           <p class="st-do"><span>What we do</span>Every point gets a speed cap from joint speed and curvature; a forward and a backward pass enforce acceleration limits with zero speed at both ends. Contact moves are capped at 0.06 m/s.</p>
@@ -195,7 +195,7 @@
       <p class="st-next"><span>↓</span>The plan assumes the block can be held the way it must end up. Often it cannot, straight from the supply.</p>
     </section>
     <section class="stage" id="stage-pick">
-      <header class="st-head"><span class="st-n">5</span><div><span class="st-kicker">Stage 5 of 6</span><h2>Get the block into the pose the design needs</h2></div></header>
+      <header class="st-head"><span class="st-n">5</span><div><span class="st-kicker">Stage 5 of 6</span><h2>Pick routes</h2></div></header>
       
       <div class="st-card" id="card-routes">
         
@@ -217,7 +217,7 @@
       <p class="st-next"><span>↓</span>Once the block is released, the robot does not assume it landed where planned.</p>
     </section>
     <section class="stage" id="stage-check">
-      <header class="st-head"><span class="st-n">6</span><div><span class="st-kicker">Stage 6 of 6</span><h2>Check every placement, repair what moved</h2></div></header>
+      <header class="st-head"><span class="st-n">6</span><div><span class="st-kicker">Stage 6 of 6</span><h2>Placement verification and repair</h2></div></header>
       
       <div class="st-card" id="card-verify">
         

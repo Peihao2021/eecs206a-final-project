@@ -65,7 +65,7 @@
   <div class="wrap">
     <div class="section-head reveal">
       <span class="kicker">01 · Project motivation</span>
-      <h2>Build any structure a person draws</h2>
+      <h2>Turning user designs into physical structures</h2>
       <p class="lead-xl">Anyone should be able to design a 3D structure of thin and thick blocks in a web page and have a robot build it, without writing code or placing blocks for it. A UR7e with a Hand-E gripper and a wrist RGB-D camera finds the blocks scattered on the table, builds the design, and checks and repairs every placement.</p>
     </div>
     <div class="why-hard reveal">
@@ -89,7 +89,7 @@
   <div class="wrap">
     <div class="section-head reveal">
       <span class="kicker">02 · Demo</span>
-      <h2>From a click in the browser to blocks on the table</h2>
+      <h2>System demo</h2>
       <p>The full real-robot run first, then sped-up clips of each capability recorded in the lab. Every clip runs the same program: the web UI, the MuJoCo twin and the real robot share one executor.</p>
     </div>
 
@@ -146,25 +146,25 @@
   <div class="wrap">
     <div class="section-head reveal">
       <span class="kicker">03 · What we built</span>
-      <h2>Four pieces, all our own code</h2>
+      <h2>Technical approach</h2>
       <p class="lead-xl">The same program drives the MuJoCo twin and the real UR7e. Each piece below opens its detailed page with real outputs and the math behind it.</p>
     </div>
     <div class="wb-list">
       <a class="wb reveal" href="how.html#stage-design" data-fallback="card-buildable">
         <span class="wb-n">1</span>
-        <div><span class="wb-tag">Design check</span><h3>Check the design before anything moves</h3><p>Design rules, a build order the gripper can actually execute, and a physics test with every block misplaced by 2.5 mm. A design that fails is rejected with a plain-English reason.</p><i class="wb-go">How it works →</i></div>
+        <div><span class="wb-tag">Design check</span><h3>Design validation</h3><p>Design rules, a build order the gripper can actually execute, and a physics test with every block misplaced by 2.5 mm. A design that fails is rejected with a plain-English reason.</p><i class="wb-go">How it works →</i></div>
       </a>
       <a class="wb reveal" href="how.html#stage-see" data-fallback="card-perception">
         <span class="wb-n">2</span>
-        <div><span class="wb-tag">Calibration & perception</span><h3>Calibrate once, then find every block on the table</h3><p>One ArUco tag calibrates the wrist camera to the robot; a 1 mm height map then finds thin and thick blocks anywhere in the supply area.</p><i class="wb-go">How it works →</i></div>
+        <div><span class="wb-tag">Calibration & perception</span><h3>Calibration and perception</h3><p>One ArUco tag calibrates the wrist camera to the robot; a 1 mm height map then finds thin and thick blocks anywhere in the supply area.</p><i class="wb-go">How it works →</i></div>
       </a>
       <a class="wb reveal" href="how.html#stage-plan" data-fallback="card-ik">
         <span class="wb-n">3</span>
-        <div><span class="wb-tag">Motion planning</span><h3>Plan every motion ourselves</h3><p>Closed-form IK, a collision world built from the scan, RRT-Connect and our own time scaling. Each pick-and-place is planned in full before the arm moves.</p><i class="wb-go">How it works →</i></div>
+        <div><span class="wb-tag">Motion planning</span><h3>Motion planning</h3><p>Closed-form IK, a collision world built from the scan, RRT-Connect and our own time scaling. Each pick-and-place is planned in full before the arm moves.</p><i class="wb-go">How it works →</i></div>
       </a>
       <a class="wb reveal" href="how.html#stage-check" data-fallback="card-verify">
         <span class="wb-n">4</span>
-        <div><span class="wb-tag">Pick routes & verification</span><h3>Close the loop after every release</h3><p>Five pick routes bring a block into the pose the design needs; after each release the wrist camera checks it and repairs it when two views agree it is off.</p><i class="wb-go">How it works →</i></div>
+        <div><span class="wb-tag">Pick routes & verification</span><h3>Verification and recovery</h3><p>Five pick routes bring a block into the pose the design needs; after each release the wrist camera checks it and repairs it when two views agree it is off.</p><i class="wb-go">How it works →</i></div>
       </a>
     </div>
   </div>
