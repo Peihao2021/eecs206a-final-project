@@ -80,6 +80,17 @@
     if (fb) setTimeout(() => fb.scrollIntoView({ block: 'start' }), 60);
   }
   followHash(); addEventListener('hashchange', followHash);
+  /* keep a deep-linked target in place while images and canvases above it finish loading */
+  (function holdHash() {
+    const id = decodeURIComponent(location.hash.slice(1));
+    const el = id && (document.getElementById(id) || document.getElementById(STAGE_FALLBACK[id] || ''));
+    if (!el) return;
+    let user = false; const stop = () => { user = true; };
+    ['wheel', 'touchstart', 'keydown', 'mousedown'].forEach(ev => addEventListener(ev, stop, { once: true, passive: true }));
+    const fix = () => { if (!user) el.scrollIntoView({ block: 'start' }); };
+    [150, 500, 1000, 1800, 3000].forEach(t => setTimeout(fix, t));
+    addEventListener('load', fix);
+  })();
   lb.addEventListener('click', () => lb.classList.remove('open'));
   addEventListener('keydown', e => { if (e.key === 'Escape') lb.classList.remove('open'); });
 

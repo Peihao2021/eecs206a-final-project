@@ -673,3 +673,7 @@ html[data-theme="light"] .xmark{text-shadow:0 3px 12px rgba(255,255,255,.8)}
   .goal-res{padding:22px}.gr-head h3{font-size:1.6rem}.wb{padding:22px;gap:14px}.wb h3{font-size:1.25rem}.lead-xl{font-size:1.1rem!important}}
 @media (max-width:480px){.wh-grid,.gr-stats,.before-after{grid-template-columns:1fr}}
 .wb-list{grid-template-columns:repeat(3,1fr)}@media (max-width:1000px){.wb-list{grid-template-columns:1fr}}
+
+.goal-res[id]{scroll-margin-top:90px}
+.wb5{grid-template-columns:repeat(6,1fr)}.wb5>.wb{grid-column:span 2}.wb5>.wb:nth-child(4),.wb5>.wb:nth-child(5){grid-column:span 3}
+@media (max-width:1000px){.wb5{grid-template-columns:1fr}.wb5>.wb,.wb5>.wb:nth-child(4),.wb5>.wb:nth-child(5){grid-column:auto}}

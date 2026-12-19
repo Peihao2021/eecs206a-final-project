@@ -13,7 +13,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/style.css?v=202612190522">
+<link rel="stylesheet" href="css/style.css?v=202612190530">
 </head>
 <body data-page="home">
 <div class="progress" id="progress"></div>
@@ -141,26 +141,34 @@
   </div>
 </section>
 
-<!-- ============================== WHAT WE BUILT ============================== -->
+<!-- ============================== HIGHLIGHTS ============================== -->
 <section class="section" id="highlights">
   <div class="wrap">
     <div class="section-head reveal">
       <span class="kicker">03</span>
       <h2>Highlights</h2>
-      <p class="lead-xl">The three goals we set out with, and what the system does to meet each one.</p>
+      <p class="lead-xl">Five parts of the system worth a closer look. Each card opens the section where it is shown.</p>
     </div>
-    <div class="wb-list">
-      <a class="wb reveal" href="how.html#stage-design" data-fallback="card-buildable">
+    <div class="wb-list wb5">
+      <a class="wb reveal" href="how.html#card-buildable">
         <span class="wb-n">1</span>
-        <div><span class="wb-tag">Customizable</span><h3>Design any structure in the browser</h3><p>Lay out thin and thick blocks, stacked on several levels, in a 3D editor. Before anything moves, the system checks that the design can stand and that the gripper can actually build it, and explains why if not.</p><i class="wb-go">How it works →</i></div>
+        <div><span class="wb-tag">Design validation</span><h3>Every design is checked before planning</h3><p>Each design is tested for stability, for room for the gripper fingers, and for tolerance to 2.5 mm of placement error. A rejected design comes back with the reason, such as which block would tip over.</p><i class="wb-go">See it →</i></div>
       </a>
-      <a class="wb reveal" href="how.html#stage-plan" data-fallback="card-ik">
+      <a class="wb reveal" href="how.html#card-perception">
         <span class="wb-n">2</span>
-        <div><span class="wb-tag">Safe</span><h3>Rehearsed in simulation before the robot moves</h3><p>The build runs first in a MuJoCo twin of the scanned table. Every motion is planned and collision-checked in advance, so unsafe joint poses are ruled out before the real arm moves.</p><i class="wb-go">How it works →</i></div>
+        <div><span class="wb-tag">Block detection</span><h3>Finding the blocks with the wrist camera</h3><p>Depth from the wrist camera becomes a 1 mm height map, and each block gets a pose and a thin or thick label. Across 16 recorded supply layouts, 176 of 176 blocks were identified.</p><i class="wb-go">See it →</i></div>
       </a>
-      <a class="wb reveal" href="how.html#stage-check" data-fallback="card-verify">
+      <a class="wb reveal" href="how.html#card-routes">
         <span class="wb-n">3</span>
-        <div><span class="wb-tag">Resilient</span><h3>Finds and fixes its own mistakes</h3><p>After every release the wrist camera checks the block. Tilted, shifted or knocked-over blocks are corrected, including ones disturbed by hand during the build.</p><i class="wb-go">How it works →</i></div>
+        <div><span class="wb-tag">Pick routes</span><h3>Four ways to pick up a block</h3><p>A supply block rarely lies the way the design needs it. The executor picks it as it lies, turns it in the hand, knocks it over first, or sets it down and grasps it again.</p><i class="wb-go">See it →</i></div>
+      </a>
+      <a class="wb reveal" href="results.html#goal-safe">
+        <span class="wb-n">4</span>
+        <div><span class="wb-tag">Safe</span><h3>Checked and rehearsed before the robot moves</h3><p>Every pick-and-place cycle is planned and collision-checked against the scanned table before execution, and the whole build can be rehearsed first in a MuJoCo twin.</p><i class="wb-go">See it →</i></div>
+      </a>
+      <a class="wb reveal" href="results.html#goal-resilient">
+        <span class="wb-n">5</span>
+        <div><span class="wb-tag">Resilient</span><h3>Every release is checked and repaired</h3><p>After each release the wrist camera measures the block from two views. Shifted, tilted, fallen or missing blocks are re-placed, including a post knocked over by hand.</p><i class="wb-go">See it →</i></div>
       </a>
     </div>
   </div>
@@ -173,8 +181,8 @@
 
 <div class="lightbox" id="lightbox"><img alt=""><button aria-label="Close">×</button></div>
 
-<script src="js/main.js?v=202612190522"></script>
-<script type="module" src="js/theme.js?v=202612190522"></script>
-<script type="module" src="js/hero.js?v=202612190522"></script>
+<script src="js/main.js?v=202612190530"></script>
+<script type="module" src="js/theme.js?v=202612190530"></script>
+<script type="module" src="js/hero.js?v=202612190530"></script>
 </body>
 </html>
