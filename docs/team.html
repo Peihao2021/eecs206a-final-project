@@ -13,7 +13,8 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/style.css?v=202612190610">
+<link rel="stylesheet" href="css/style.css?v=202612190620">
+<link rel="stylesheet" href="css/team.css?v=202612190620">
 </head>
 <body data-page="team">
 <div class="progress" id="progress"></div>
@@ -56,19 +57,30 @@
 </section>
 
 <!-- ============================== RESOURCES ============================== -->
-<section class="section resources" id="resources">
+<section class="section tm-section" id="resources">
   <div class="wrap">
     <div class="section-head reveal">
-      <span class="kicker">Additional materials</span>
-      <h2>Code, figures and data</h2>
-      <p>Source code, figures, the demo video and the configuration we ran.</p>
+      <h2>Additional materials</h2>
+      <p>Everything needed to read, run or reproduce the project.</p>
     </div>
-    <div class="res-links reveal">
-      <a href="https://github.com/Peihao2021/eecs206a-final-project" target="_blank" rel="noopener"><b>GitHub repository</b><span>all source, config, launch commands and tests</span></a>
-      <a href="assets/img/pipeline.jpg" target="_blank"><b>Pipeline figure</b><span>full-resolution system diagram</span></a>
-      <a href="assets/img/pipeline-slide.jpg" target="_blank"><b>Pipeline overview</b><span>slide-level summary figure</span></a>
-      <a href="https://drive.google.com/file/d/12NB5J4uUrlxr_2vhk_Hmli5OaUqmkqz2/view" target="_blank" rel="noopener"><b>Real robot video</b><span>full execution run</span></a>
-      <a href="https://github.com/Peihao2021/eecs206a-final-project/blob/main/config/default.yaml" target="_blank" rel="noopener"><b>Configuration</b><span>robot, gripper, camera, block sets and motion parameters</span></a>
+    <div class="tm-res-grid">
+      <a class="tm-res reveal" href="https://github.com/Peihao2021/eecs206a-final-project" target="_blank" rel="noopener">
+        <span class="tm-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6l-6 6 6 6M16 6l6 6-6 6"/></g></svg></span>
+        <b>Source code</b><span class="tm-desc">GitHub repository: planner, perception, calibration, executor, web UI and tests.</span><span class="tm-go">Open ↗</span></a>
+      <a class="tm-res reveal" href="https://drive.google.com/file/d/12NB5J4uUrlxr_2vhk_Hmli5OaUqmkqz2/view" target="_blank" rel="noopener">
+        <span class="tm-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="14" height="14" rx="2"/><path d="M16.5 10l5-3v10l-5-3z"/></g></svg></span>
+        <b>Real-robot video</b><span class="tm-desc">The full demo run on the UR7e in the lab.</span><span class="tm-go">Open ↗</span></a>
+      <a class="tm-res reveal" href="assets/img/pipeline.jpg" target="_blank">
+        <span class="tm-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 15l3-4 3 3 2-2 3 3"/></g></svg></span>
+        <b>System pipeline figure</b><span class="tm-desc">Full-resolution diagram of the design → sim → robot pipeline.</span><span class="tm-go">View</span></a>
+      <a class="tm-res reveal" href="https://github.com/Peihao2021/eecs206a-final-project/blob/main/config/default.yaml" target="_blank" rel="noopener">
+        <span class="tm-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></g></svg></span>
+        <b>Configuration</b><span class="tm-desc">Robot, gripper, camera, block sets and motion parameters we ran with.</span><span class="tm-go">Open ↗</span></a>
+      
+    </div>
+    <div class="tm-thanks reveal">
+      <h3>Acknowledgments</h3>
+      <p>We thank the EECS C106A / 206A course staff for their guidance and feedback throughout the semester, and the lab for robot time, hardware and support.</p>
     </div>
   </div>
 </section>
@@ -80,7 +92,7 @@
 
 <div class="lightbox" id="lightbox"><img alt=""><button aria-label="Close">×</button></div>
 
-<script src="js/main.js?v=202612190610"></script>
-<script type="module" src="js/theme.js?v=202612190610"></script>
+<script src="js/main.js?v=202612190620"></script>
+<script type="module" src="js/theme.js?v=202612190620"></script>
 </body>
 </html>
